@@ -41,12 +41,12 @@ FModuleOp named(CircuitOp c, llvm::StringRef name) {
   for (auto m : c.getOps<FModuleOp>()) if (m.getName() == name) return m;
   throw std::runtime_error("missing module");
 }
-OwningOpRef<ModuleOp> tokenFixture(MLIRContext &ctx, unsigned retire = 1, unsigned latency = 1, unsigned wdata = 0) {
+OwningOpRef<ModuleOp> tokenFixture(MLIRContext &ctx, unsigned retire = 1, unsigned latency = 1, unsigned wdata = 0, unsigned pc=40, unsigned insn=32, unsigned cause=64, unsigned tval=40) {
   SmallVector<std::string> locals;SmallVector<unsigned> widths;
   auto add=[&](std::string name,unsigned width){locals.push_back(name);widths.push_back(width);};
   add("tiletrace_reset",1);
   for(unsigned lane=0;lane<retire;++lane)
-    for(auto f:{std::pair<StringRef,unsigned>{"valid",1},{"iaddr",40},{"insn",32},{"priv",3},{"exception",1},{"interrupt",1},{"cause",64},{"tval",40}}) {
+    for(auto f:{std::pair<StringRef,unsigned>{"valid",1},{"iaddr",pc},{"insn",insn},{"priv",3},{"exception",1},{"interrupt",1},{"cause",cause},{"tval",tval}}) {
       add("tiletrace_trace_retiredinsns_"+std::to_string(lane)+"_"+f.first.str(),f.second);
       if(wdata&&f.first=="insn")add("tiletrace_trace_retiredinsns_"+std::to_string(lane)+"_wdata",wdata);
     }
@@ -74,9 +74,9 @@ OwningOpRef<ModuleOp> tokenFixture(MLIRContext &ctx, unsigned retire = 1, unsign
   auto str = [&](llvm::StringRef n, llvm::StringRef v) { return b.getNamedAttr(n, b.getStringAttr(v)); };
   auto dict = [&](std::initializer_list<NamedAttribute> attrs) { return b.getDictionaryAttr(attrs); };
   auto key = dict({str("class", "firechip.bridgeinterfaces.TraceBundleWidths"),
-      b.getNamedAttr("retireWidth", b.getI64IntegerAttr(retire)), b.getNamedAttr("iaddrWidth", b.getI64IntegerAttr(40)),
-      b.getNamedAttr("insnWidth", b.getI64IntegerAttr(32)), b.getNamedAttr("causeWidth", b.getI64IntegerAttr(64)),
-      b.getNamedAttr("tvalWidth", b.getI64IntegerAttr(40))});
+      b.getNamedAttr("retireWidth", b.getI64IntegerAttr(retire)), b.getNamedAttr("iaddrWidth", b.getI64IntegerAttr(pc)),
+      b.getNamedAttr("insnWidth", b.getI64IntegerAttr(insn)), b.getNamedAttr("causeWidth", b.getI64IntegerAttr(cause)),
+      b.getNamedAttr("tvalWidth", b.getI64IntegerAttr(tval))});
   if(wdata){NamedAttrList fields(key);fields.set("wdataWidth",b.getI64IntegerAttr(wdata));key=fields.getDictionary(&ctx);}
   SmallVector<Attribute> all{dict({str("class", "firesim.lib.bridgeutils.BridgeIOAnnotation"),
       str("widgetClass", "firechip.goldengateimplementations.TracerVBridgeModule"),
@@ -94,8 +94,8 @@ OwningOpRef<ModuleOp> tokenFixture(MLIRContext &ctx, unsigned retire = 1, unsign
 }
 // Real token, trigger, stream queue and CPU transport transforms; only the
 // allocation graph is synthetic. Optional boundary mode exercises the complete compiler IR.
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0, unsigned driverIndex = 0, unsigned retire = 1, unsigned wdata = 0) {
-  auto root = tokenFixture(ctx,retire,1,wdata); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0, unsigned driverIndex = 0, unsigned retire = 1, unsigned wdata = 0, unsigned pc=40, unsigned insn=32, unsigned cause=64, unsigned tval=40) {
+  auto root = tokenFixture(ctx,retire,1,wdata,pc,insn,cause,tval); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addTracerVTokenEngine(c,error)),error);
   require(succeeded(goldengate::addTracerVTriggerConfig(c,error)),error);
   OpBuilder b(&ctx); auto loc = c.getLoc(); auto top = named(c,c.getName());
@@ -356,6 +356,11 @@ int main(int argc, char **argv) {
       auto wider=fixture(ctx,0,1,retire,retire==3||retire==4||retire==6?64:0);
       auto header=run(*wider->getOps<CircuitOp>().begin());
       require(StringRef(header).contains("},\n  2,\n  args,\n  1,\n  6144,\n  "+std::to_string(retire)+",\n"),"wide constructor driver retire width");
+    }
+    for(unsigned pc:{0u,16u,32u,34u,40u,63u}) {
+      auto varied=fixture(ctx,0,1,15,64,pc,pc==16?64:32,32,pc);
+      auto header=run(*varied->getOps<CircuitOp>().begin());
+      require(StringRef(header).contains("},\n  2,\n  args,\n  1,\n  6144,\n  15,\n"),"multi-arm constructor/variable trace widths changed driver ABI");
     }
     std::string error, before = dump(*root);
     require(failed(goldengate::prepareTracerVHeader(c,error)) && dump(*root) == before,"duplicate constructor changed IR");

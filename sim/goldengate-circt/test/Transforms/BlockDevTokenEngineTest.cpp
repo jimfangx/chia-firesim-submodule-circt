@@ -1,3 +1,4 @@
+#include "SelectedBoundaryChecks.h"
 // See LICENSE for license details.
 #include "goldengate/BlockDevTokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
@@ -21,7 +22,7 @@ FModuleOp named(CircuitOp c, llvm::StringRef name) {
   for (auto m : c.getOps<FModuleOp>()) if (m.getName() == name) return m;
   throw std::runtime_error("missing module");
 }
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false, bool withoutTSI = false) {
   auto root = parseSourceString<ModuleOp>("module { firrtl.circuit \"GGTSIBridgeBoundWrapper\" { firrtl.module @GGTSIBridgeBoundWrapper() {} } }", &ctx);
   require(bool(root), "fixture parse failed");
   auto c = *root->getOps<CircuitOp>().begin();
@@ -85,7 +86,15 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false) {
         b.getNamedAttr(j < 4 ? "sources" : "sinks", b.getArrayAttr(ends))}));
   }
   raw.push_back(dict({str("class", "test.Annotation"), str("target", "~GGTSIBridgeBoundWrapper|GGTSIBridgeBoundWrapper>other")}));
-  c->setAttr("rawAnnotations", b.getArrayAttr(raw)); return root;
+  c->setAttr("rawAnnotations", b.getArrayAttr(raw));
+  if(withoutTSI) {
+    c->setAttr("goldengate.tsiEnabled",b.getBoolAttr(false));
+    std::string text;llvm::raw_string_ostream out(text);root->print(out);out.flush();
+    const std::string oldName="GGTSIBridgeBoundWrapper",newName="GGSimulationMasterBoundWrapper";
+    for(size_t pos=0;(pos=text.find(oldName,pos))!=std::string::npos;pos+=newName.size())text.replace(pos,oldName.size(),newName);
+    return parseSourceString<ModuleOp>(text,&ctx);
+  }
+  return root;
 }
 struct Interpreter {
   FModuleOp module;
@@ -336,8 +345,8 @@ void writeTracker(MLIRContext &ctx) {
       << " count updates during reset, failures " << assertionFailures[0] << "/"
       << assertionFailures[1] << "/" << assertionFailures[2] << "\n";
 }
-void wiring(MLIRContext &ctx, bool normalized = false) {
-  auto root = fixture(ctx, normalized); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void wiring(MLIRContext &ctx, bool normalized = false, bool withoutTSI = false) {
+  auto root = fixture(ctx, normalized, withoutTSI); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addBlockDevTokenEngine(c, error)), error);
   auto wrapper = named(c, "GGBlockDevTokenWrapper"); Interpreter sim(wrapper);
   require(wrapper.getNumPorts() == 14, "incorrect wrapper boundary");
@@ -447,6 +456,24 @@ void annotationsAndRejection(MLIRContext &ctx) {
   llvm::outs() << "annotation retention/targets and 16 atomic rejection cases passed\n";
 }
 }
+void absentTSIRejection(MLIRContext &ctx) {
+  for(unsigned mode=0;mode<4;++mode) {
+    auto root=fixture(ctx,false,true);auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&ctx);
+    if(mode==0)c->removeAttr("goldengate.tsiEnabled");
+    if(mode==1)c->setAttr("goldengate.tsiEnabled",b.getBoolAttr(true));
+    if(mode==2)c->setAttr("goldengate.tsiEnabled",b.getStringAttr("false"));
+    if(mode==3) {
+      auto raw=c->getAttrOfType<ArrayAttr>("rawAnnotations");SmallVector<Attribute> rows(raw.begin(),raw.end());
+      rows.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::BridgeIO)),
+        b.getNamedAttr("widgetClass",b.getStringAttr("firechip.goldengateimplementations.TSIBridgeModule"))}));
+      c->setAttr("rawAnnotations",b.getArrayAttr(rows));
+    }
+    auto dump=[&](){std::string text;llvm::raw_string_ostream os(text);root->print(os);return os.str();};
+    auto before=dump();std::string error;
+    require(failed(goldengate::addBlockDevTokenEngine(c,error))&&!error.empty()&&dump()==before,
+            "inconsistent TSI-disabled BlockDev boundary accepted or mutated IR");
+  }
+}
 int main(int argc, char **argv) {
   MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
   // Clone the live production helpers for the complete SFC-widget differential.
@@ -472,6 +499,6 @@ int main(int argc, char **argv) {
     } catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
   }
   if (argc != 1) { llvm::errs() << "usage: goldengate-blockdev-token-test [scheduled.mlir helpers.mlir]\n"; return 1; }
-  try { behavior(ctx); writeTracker(ctx); wiring(ctx); wiring(ctx, true); annotationsAndRejection(ctx); return 0; }
+  try { goldengate::test::selectedBoundaryChecks(ctx,[&](){return fixture(ctx);},[](CircuitOp c,std::string &e){return goldengate::addBlockDevTokenEngine(c,e);},[](CircuitOp c,llvm::StringRef n,std::string &e){return goldengate::attachBlockDevTokenEngine(c,n,e);},"GGBlockDevTokenEngine"); behavior(ctx); writeTracker(ctx); wiring(ctx); wiring(ctx, true); wiring(ctx,false,true);wiring(ctx,true,true);absentTSIRejection(ctx); annotationsAndRejection(ctx); return 0; }
   catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

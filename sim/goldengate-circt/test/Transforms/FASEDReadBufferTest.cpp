@@ -108,10 +108,10 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context, unsigned variant = 0, bool s
   if (variant == 2)
     replace("idReuse = 1", "idReuse = 0");
   if (variant==3) replace("maxFlight = 10","maxFlight = 0");
-  if (variant==4) replace("addrBits = 35","addrBits = 34");
+  if (variant==4) replace("addrBits = 35","addrBits = 0");
   if (variant == 5)
     replace("dataBits = 64", "dataBits = 96");
-  if (variant==6) replace("idBits = 4","idBits = 5");
+  if (variant==6) replace("idBits = 4","idBits = 17");
   if (variant==7) replace("in %hostClock: !firrtl.clock","out %hostClock: !firrtl.clock");
   if (variant==8) replace("!firrtl.clock","!firrtl.uint<1>");
   if (variant==9) replace("out %fased_egress_reset","in %fased_egress_reset");
@@ -238,7 +238,7 @@ void rejection(MLIRContext &context, bool selected, unsigned reuse) {
   for (unsigned v=1;v<=25;++v) {
     auto root=fixture(context,v,selected,reuse);auto c=*root->getOps<CircuitOp>().begin();std::string error,before,after;
     {llvm::raw_string_ostream s(before);root->print(s);}
-    require(failed(goldengate::addFASEDReadBuffer(c,error))&&!error.empty(),"invalid boundary accepted");
+    require(failed(goldengate::addFASEDReadBuffer(c,error))&&!error.empty(),"invalid boundary accepted: "+std::to_string(v));
     {llvm::raw_string_ostream s(after);root->print(s);}
     require(before==after,"rejection mutated IR");
   }

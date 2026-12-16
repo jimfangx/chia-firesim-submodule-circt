@@ -1,3 +1,4 @@
+#include "SelectedBoundaryChecks.h"
 // See LICENSE for license details.
 #include "goldengate/BlockDevWriteLatency.h"
 #include "goldengate/TargetUtils.h"
@@ -267,6 +268,6 @@ void rejection(MLIRContext &ctx) {
 }
 int main() {
   MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
-  try { behavior(ctx); wiringAndAnnotations(ctx); rejection(ctx); return 0; }
+  try { goldengate::test::selectedBoundaryChecks(ctx,[&](){return fixture(ctx);},[](CircuitOp c,std::string &e){return goldengate::addBlockDevWriteLatency(c,e);},[](CircuitOp c,llvm::StringRef n,std::string &e){return goldengate::attachBlockDevWriteLatency(c,n,e);},"GGBlockDevWriteLatencyPipe"); behavior(ctx); wiringAndAnnotations(ctx); rejection(ctx); return 0; }
   catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

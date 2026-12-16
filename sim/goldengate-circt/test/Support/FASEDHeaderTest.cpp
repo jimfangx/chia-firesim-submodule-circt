@@ -1,5 +1,8 @@
 // See LICENSE for license details.
 #include "goldengate/FASEDHeader.h"
+#include "goldengate/FASEDModels.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/AnnotationEmission.h"
@@ -17,6 +20,10 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
+#include <vector>
+#include <set>
+#include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 namespace {
@@ -24,6 +31,29 @@ void require(bool ok, const std::string &message) {
   if (!ok)
     throw std::runtime_error(message);
 }
+// An exact structural snapshot avoids formatting huge production designs for
+// every atomicity check. Values, operation/block identities and locations are
+// retained as well as all types/attributes; this is not a hash comparison.
+struct IRState {
+  using OpState=std::tuple<Operation *,StringRef,DictionaryAttr,Location,Block *,
+      SmallVector<Value>,SmallVector<Type>,SmallVector<Block *>,unsigned>;
+  using BlockState=std::tuple<Block *,Region *,SmallVector<Type>,SmallVector<Location>>;
+  std::vector<OpState> operations;std::vector<BlockState> blocks;
+  explicit IRState(Operation *root) {
+    root->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      SmallVector<Value> operands;for(auto v:op->getOperands())operands.push_back(v);
+      SmallVector<Type> types;for(auto t:op->getResultTypes())types.push_back(t);
+      SmallVector<Block *> successors;for(auto *block:op->getSuccessors())successors.push_back(block);
+      operations.emplace_back(op,op->getName().getStringRef(),op->getAttrDictionary(),op->getLoc(),op->getBlock(),std::move(operands),std::move(types),std::move(successors),op->getNumRegions());
+      for(auto &region:op->getRegions())for(auto &block:region) {
+        SmallVector<Type> args;SmallVector<Location> locations;
+        for(auto arg:block.getArguments()){args.push_back(arg.getType());locations.push_back(arg.getLoc());}
+        blocks.emplace_back(&block,&region,std::move(args),std::move(locations));
+      }
+    });
+  }
+  bool operator==(const IRState &other)const{return operations==other.operations&&blocks==other.blocks;}
+};
 std::string dump(Operation *op) {
   std::string s;
   llvm::raw_string_ostream out(s);
@@ -179,7 +209,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,
   FModuleOp frfcfsBank;
   if (frfcfsFlight) {
     c->setAttr("goldengate.fasedBaseCapacity",
-               b.getI64IntegerAttr(profile == "fcfs" ? 16 : 32));
+               b.getI64IntegerAttr((profile == "fcfs" || profile == "fcfs-llc") ? 16 : 32));
     if (!profile.empty())
       c->setAttr("goldengate.fasedDRAMProfile", b.getStringAttr(profile));
     NamedAttrList constructor(key);
@@ -288,7 +318,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,
            "size",
            b.getI64IntegerAttr(
                frfcfsFlight
-                   ? ((profile.empty() || profile == "frfcfs-llc") ? 512 : 256)
+                   ? ((profile.empty() || profile == "frfcfs-llc" || profile == "fcfs-llc") ? 512 : 256)
                    : 128))});
   decoder->setAttr("goldengate.controlRegions", b.getArrayAttr({row}));
   auto bound = b.create<FModuleOp>(loc,
@@ -547,6 +577,10 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,
                b.getIntegerAttr(b.getIntegerType(128), APInt(128, 10)));
     if (bad == 43)
       edge.set("maxFlight", b.getStringAttr("10"));
+    // Omission now follows the source Option default. Keep this a malformed
+    // explicit value rather than rejecting a supported absent optional field.
+    if (bad == 44)
+      edge.set("maxFlight", b.getBoolAttr(true));
     update(engine,
            "goldengate.bridgeConstructor",
            "axi4Edge",
@@ -591,9 +625,9 @@ std::string normalizeFASED(StringRef header) {
 }
 std::string run(CircuitOp c) {
   auto before = c->getAttrOfType<ArrayAttr>("rawAnnotations");
-  SmallVector<std::string> modules;
+  std::vector<IRState> modules;
   for (auto m : c.getOps<FModuleLike>())
-    modules.push_back(dump(m.getOperation()));
+    modules.emplace_back(m.getOperation());
   std::string error;
   require(succeeded(goldengate::prepareFASEDHeader(c, error)), error);
   auto after = c->getAttrOfType<ArrayAttr>("rawAnnotations");
@@ -617,15 +651,18 @@ std::string run(CircuitOp c) {
   }
   require(changed == 1, "changed unrelated annotations");
   unsigned i = 0;
-  for (auto m : c.getOps<FModuleLike>())
-    require(modules[i++] == dump(m.getOperation()), "changed hardware");
+  for (auto m : c.getOps<FModuleLike>()) {
+    require(i<modules.size(),"header added a hardware module");
+    require(modules[i++] == IRState(m.getOperation()), "changed hardware");
+  }
+  require(i==modules.size(),"header removed a hardware module");
   return body;
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
     require(
-        argc == 1 || argc == 3 || argc == 5 || argc == 6,
+        argc == 1 || argc == 3 || argc == 4 || argc == 5 || argc == 6,
         "usage: FASEDHeaderTest [boundary.mlir output-directory | "
         "--frfcfs-goldens MegaBoom.const.h Shuttle.const.h Saturn.const.h | "
         "--selected-goldens Rocket.const.h MegaBoom.const.h Shuttle.const.h "
@@ -633,6 +670,83 @@ int main(int argc, char **argv) {
     MLIRContext ctx;
     ctx.disableMultithreading();
     ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
+    if(argc==4 && (StringRef(argv[1])=="--multi" || StringRef(argv[1])=="--project-fixture")) {
+      auto root=parseSourceFile<ModuleOp>(argv[2],&ctx);
+      require(bool(root)&&succeeded(verify(*root)),"invalid production header snapshot");
+      auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&ctx);std::string error;
+      unsigned count;require(succeeded(goldengate::getFASEDModelCount(c,count,error)),error);
+      if(StringRef(argv[1])=="--project-fixture") {
+        std::set<std::string> inspected,leaves,ancestors;
+        std::map<std::string,std::set<std::string>> parents;
+        for(unsigned i=0;i<count;++i) {
+          for(StringRef name:{"GGFASEDTokenEngine","GGFASEDFRFCFSMMIO","GGFASEDLatencyRegisters","GGFASEDRequestLimits","GGFASEDHistograms","GGFASEDStatistics","GGFASEDFunctionalModelRegister","GGFASEDResponseErrors"}) {
+            auto symbol=goldengate::indexedFASEDName(name,i);inspected.insert(symbol);leaves.insert(symbol);
+          }
+          inspected.insert(goldengate::indexedFASEDName("GGFASEDMCRFile",i));
+          for(StringRef prefix:{"GG","GGSelectedPrint"})for(StringRef stem:{"FASEDMMIOWrapper","FASEDBridgeControlWrapper","FASEDBridgeBoundWrapper"})
+            inspected.insert(prefix.str()+stem.str()+(i+1==count?"":"_"+std::to_string(i)));
+        }
+        inspected.insert("GGControlAddressDecode");leaves.insert("GGControlAddressDecode");
+        for(auto module:c.getOps<FModuleOp>())module.walk([&](InstanceOp instance){parents[instance.getModuleName().str()].insert(module.getName().str());});
+        ancestors=inspected;std::vector<std::string> pending(ancestors.begin(),ancestors.end());
+        while(!pending.empty()) {
+          auto child=pending.back();pending.pop_back();
+          for(auto &parent:parents[child])if(ancestors.insert(parent).second)pending.push_back(parent);
+        }
+        for(auto module:c.getOps<FModuleOp>())if(!ancestors.count(module.getName().str())||leaves.count(module.getName().str())) {
+          auto block=module.getBodyBlock();for(auto &op:*block)op.dropAllReferences();block->getOperations().clear();
+        }
+        require(succeeded(verify(*root)),"projected header control/interface fixture is invalid");
+        std::error_code ec;llvm::raw_fd_ostream out(argv[3],ec);require(!ec,"cannot write header interface fixture");root->print(out);out<<'\n';return 0;
+      }
+      auto raw=c->getAttrOfType<ArrayAttr>("rawAnnotations");SmallVector<Attribute> annotations;
+      for(auto attr:raw) {
+        auto row=dyn_cast<DictionaryAttr>(attr);
+        require(!row || row.getAs<StringAttr>("class")!=goldengate::AnnotationClasses::OutputFile || row.getAs<StringAttr>("fileSuffix")!=".const.h","unexpected existing header in snapshot");
+        annotations.push_back(attr);
+      }
+      annotations.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::OutputFile)),b.getNamedAttr("fileSuffix",b.getStringAttr(".const.h")),b.getNamedAttr("body",b.getStringAttr("// retained prefix\n"))}));
+      c->setAttr("rawAnnotations",b.getArrayAttr(annotations));
+      FModuleOp bound;
+      for(auto m:c.getOps<FModuleOp>())if(m.getName()=="GGFASEDBridgeBoundWrapper"||m.getName()=="GGSelectedPrintFASEDBridgeBoundWrapper")bound=m;
+      require(bool(bound),"missing last control binding");
+      auto attrName=goldengate::indexedFASEDName("goldengate.fasedSlave",count-1);
+      auto allocation=bound->getAttr(attrName);require(bool(allocation),"missing last source allocation");
+      auto responseBank=named(c,goldengate::indexedFASEDName(
+          c->hasAttr("goldengate.fasedDRAMProfile")?"GGFASEDFRFCFSMMIO":"GGFASEDResponseErrors",count-1));
+      auto bankIndex=responseBank->getAttr("goldengate.fasedModelIndex");require(bool(bankIndex),"missing source bank identity");
+      std::function<std::string(Value)> routeName=[&](Value v)->std::string {
+        if(auto field=v.getDefiningOp<SubfieldOp>())return routeName(field.getInput())+"."+field.getFieldName().str();
+        if(auto result=dyn_cast<OpResult>(v))if(auto instance=dyn_cast<InstanceOp>(result.getOwner()))return instance.getName().str()+"."+instance.getPortNameStr(result.getResultNumber()).str();
+        return {};
+      };
+      StrictConnectOp readyRoute;
+      for(auto connect:bound.getOps<StrictConnectOp>())if(routeName(connect.getDest())=="sim."+goldengate::indexedFASEDName("fasedBridge_ctrl",count-1)+".b.ready")readyRoute=connect;
+      require(bool(readyRoute),"missing last source response route");
+      unsigned rejections=0;
+      for(unsigned bad=0;bad<5;++bad) {
+        if(bad==0)bound->removeAttr(attrName);
+        if(bad==1)bound->setAttr(attrName,b.getI32IntegerAttr(0));
+        if(bad==2)bound->setAttr(attrName,b.getBoolAttr(true));
+        if(bad==3)responseBank->setAttr("goldengate.fasedModelIndex",b.getI32IntegerAttr(0));
+        Value savedSource;ConstantOp disconnected;
+        if(bad==4) {
+          savedSource=readyRoute.getSrc();b.setInsertionPoint(readyRoute);
+          disconnected=b.create<ConstantOp>(c.getLoc(),UIntType::get(&ctx,1,false),APInt(1,0));readyRoute->setOperand(1,disconnected.getResult());
+        }
+        auto before=IRState(root.get());
+        require(failed(goldengate::prepareFASEDHeader(c,error))&&!error.empty()&&IRState(root.get())==before,"late-model header rejection published partial output");
+        bound->setAttr(attrName,allocation);responseBank->setAttr("goldengate.fasedModelIndex",bankIndex);
+        if(bad==4){readyRoute->setOperand(1,savedSource);disconnected.erase();}
+        ++rejections;
+      }
+      auto body=run(c);unsigned constructors=0;StringRef rest(body);
+      while(rest.contains("registry.add_widget(new FASEDMemoryTimingModel(")){++constructors;rest=rest.drop_front(rest.find("registry.add_widget(new FASEDMemoryTimingModel(")+1);}
+      require(constructors==count,"missing or duplicated per-model driver constructor");
+      auto before=IRState(root.get());require(failed(goldengate::prepareFASEDHeader(c,error))&&IRState(root.get())==before,"repeated multi-model header changed IR");
+      std::ofstream output(argv[3]);require(bool(output),"cannot write generated multi-model header");output<<body;
+      llvm::outs()<<"Multi FASED header: "<<count<<" live constructors, 5 late-model atomic negatives and repeated-call rejection passed\n";return 0;
+    }
     auto root = fixture(ctx);
     require(succeeded(verify(*root)), "fixture verifier");
     auto c = *root->getOps<CircuitOp>().begin();
@@ -670,6 +784,23 @@ int main(int argc, char **argv) {
       engine->setAttr("goldengate.bridgeConstructor", key.getDictionary(&ctx));
       require(succeeded(verify(*varied)) && run(vc) == body,
               "maxFlight changed default FASED driver ABI");
+    }
+    {
+      auto latency = fixture(ctx);auto lc=*latency->getOps<CircuitOp>().begin();OpBuilder b(&ctx);
+      lc->setAttr("goldengate.fasedBaseCapacity",b.getI32IntegerAttr(32));
+      lc->setAttr("goldengate.fasedMemoryModel",b.getStringAttr("latency-pipe"));
+      require(succeeded(verify(*latency))&&run(lc)==body,
+              "explicit base32 latency pipe changed its 21-word driver ABI");
+      for(unsigned bad=0;bad<4;++bad) {
+        auto invalid=fixture(ctx);auto ic=*invalid->getOps<CircuitOp>().begin();
+        ic->setAttr("goldengate.fasedBaseCapacity",b.getI32IntegerAttr(32));
+        ic->setAttr("goldengate.fasedMemoryModel",bad==0?Attribute(b.getBoolAttr(true)):
+            bad==1?Attribute(b.getI32IntegerAttr(32)):Attribute(b.getStringAttr(bad==2?"ddr3":"latency-pipe")));
+        if(bad==3)ic->setAttr("goldengate.fasedDRAMProfile",b.getStringAttr("frfcfs"));
+        auto saved=dump(*invalid);std::string error;
+        require(failed(goldengate::prepareFASEDHeader(ic,error))&&saved==dump(*invalid),
+                "invalid latency-pipe profile changed header IR");
+      }
     }
     std::string before = dump(*root), error;
     require(failed(goldengate::prepareFASEDHeader(c, error)) &&
@@ -727,7 +858,17 @@ int main(int argc, char **argv) {
           require(count == (profile == "fcfs" ? 84 : 88),
                   "no-LLC read/write register ABI differs");
         }
-    for (StringRef profile : {"fcfs", "frfcfs", "frfcfs-llc"}) {
+    for (unsigned flight : {10U,20U}) for(bool selected : {false,true}) {
+      auto root=fixture(ctx,0,33,flight,"fcfs-llc");auto c=*root->getOps<CircuitOp>().begin();
+      if(selected)selectPrintNames(c);
+      require(succeeded(verify(*root)),"FCFS+LLC header fixture invalid");
+      auto generated=run(c);unsigned count=0;StringRef rest(generated);
+      while(rest.contains("{ std::string(")){rest=rest.drop_front(rest.find("{ std::string(")+1);++count;}
+      require(count==96&&StringRef(generated).contains("llc_activeMSHRs")&&
+          !StringRef(generated).contains("schedulerWindowSize")&&
+          !StringRef(generated).contains("transactionQueueDepth"),"FCFS+LLC header uses wrong register ABI");
+    }
+    for (StringRef profile : {"fcfs", "fcfs-llc", "frfcfs", "frfcfs-llc"}) {
       auto wide = fixture(ctx, 0, 35, 232, profile, 256, 2, 15);
       auto c = *wide->getOps<CircuitOp>().begin();
       require(succeeded(verify(*wide)), "wide DDR3 header fixture is invalid");

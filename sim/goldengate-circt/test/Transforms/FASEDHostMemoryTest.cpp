@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/FASEDHostMemory.h"
+#include "goldengate/FIRRTLModuleEquivalence.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -63,9 +64,50 @@ fixture(MLIRContext &ctx, unsigned bad = 0, unsigned width = 64) {
   return root;
 }
 }
+
+static void selectedBoundaries(MLIRContext &ctx) {
+  for(unsigned width:{64u,128u,256u,512u}) {
+    auto old=fixture(ctx,0,width),root=fixture(ctx,0,width);
+    auto legacy=*old->getOps<CircuitOp>().begin(),c=*root->getOps<CircuitOp>().begin();
+    std::string error;require(succeeded(goldengate::bindFASEDHostMemory(legacy,error)),error);
+    OpBuilder b(&ctx);std::string previous="GGControlMasterWrapper",selected="SelectedHostMemoryInput";
+    auto source=top(c,previous);source.setName(selected);c.setName(selected);
+    std::function<Attribute(Attribute)> rename=[&](Attribute attr)->Attribute {
+      if(auto text=dyn_cast<StringAttr>(attr)) {
+        auto value=text.getValue();std::string from="~"+previous+"|"+previous+">";
+        if(value.consume_front(from))return b.getStringAttr("~"+selected+"|"+selected+">"+value.str());
+        return attr;
+      }
+      if(auto array=dyn_cast<ArrayAttr>(attr)){SmallVector<Attribute> rows;for(auto value:array)rows.push_back(rename(value));return b.getArrayAttr(rows);}
+      if(auto dict=dyn_cast<DictionaryAttr>(attr)){NamedAttrList rows;for(auto value:dict)rows.set(value.getName(),rename(value.getValue()));return rows.getDictionary(&ctx);}
+      return attr;
+    };
+    auto raw=cast<ArrayAttr>(rename(c->getAttr("rawAnnotations")));SmallVector<Attribute> rows(raw.begin(),raw.end());
+    auto text=b.getStringAttr("~"+selected+"|"+selected+">hostClock");NamedAttrList marker;
+    marker.set("class",b.getStringAttr("test.HostMemoryLiterals"));marker.set("target",text);
+    for(auto name:{"body","format","name","globalName","localName","channelName"})marker.set(name,text);
+    for(auto name:{"widgetConstructorKey","clockInfo","channelMapping"})marker.set(name,b.getDictionaryAttr({b.getNamedAttr("name",text)}));
+    auto expected=marker.getDictionary(&ctx);rows.push_back(expected);c->setAttr("rawAnnotations",b.getArrayAttr(rows));
+    auto before=dump(*root);require(failed(goldengate::bindFASEDHostMemory(c,error))&&dump(*root)==before,"legacy host phase contract changed");
+    for(StringRef bad:{"","wrong-boundary"}){error.clear();require(failed(goldengate::attachFASEDHostMemory(c,bad,error))&&!error.empty()&&dump(*root)==before,"selected host boundary rejection was not atomic");}
+    require(succeeded(goldengate::attachFASEDHostMemory(c,selected,error)),error);
+    auto actual=top(c,"GGFASEDHostMemoryWrapper"),reference=top(legacy,"GGFASEDHostMemoryWrapper");
+    OwningOpRef<FModuleOp> normalized(cast<FModuleOp>(reference->clone()));
+    normalized->walk([&](InstanceOp i){if(i.getModuleName()==previous)i.setModuleNameAttr(FlatSymbolRefAttr::get(&ctx,selected));});
+    require(goldengate::haveEquivalentFIRRTLModuleDefinitions(actual,*normalized),"selected host wiring differs from legacy hardware");
+    if(width!=64)require(goldengate::haveEquivalentFIRRTLModuleDefinitions(top(c,"GGFASEDHostWidthAdapter"),top(legacy,"GGFASEDHostWidthAdapter")),"selected host data adaptation changed");
+    DictionaryAttr retained;for(auto attr:c->getAttrOfType<ArrayAttr>("rawAnnotations")){auto row=dyn_cast<DictionaryAttr>(attr);if(row&&row.getAs<StringAttr>("class")=="test.HostMemoryLiterals")retained=row;}
+    require(bool(retained),"selected host literal marker disappeared");
+    for(auto value:expected)if(value.getName().getValue()!="target")require(retained.get(value.getName().getValue())==value.getValue(),"selected host mapping changed literal constructor/clock/channel/header text");
+    require(retained.getAs<StringAttr>("target")=="~GGFASEDHostMemoryWrapper|GGFASEDHostMemoryWrapper>hostClock","selected host clock target did not transfer");
+    require(succeeded(verify(*root)),"selected host memory produced invalid FIRRTL");
+  }
+  llvm::outs()<<"Selected FASED host memory 64/128/256/512: unchanged wiring/width adaptation, literal preservation and atomic phase rejection passed\n";
+}
 int main(){
   MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();
   try {
+    selectedBoundaries(ctx);
     auto root=fixture(ctx);auto c=*root->getOps<CircuitOp>().begin();std::string error;
     auto inner=top(c,"GGControlMasterWrapper");auto before=dump(inner);
     require(succeeded(goldengate::bindFASEDHostMemory(c,error)),error);
@@ -117,7 +159,7 @@ int main(){
               "host data width adapter missing");
     }
     auto good=dump(*root);require(failed(goldengate::bindFASEDHostMemory(c,error))&&dump(*root)==good,"repeat mutated IR");
-    for(unsigned bad=1;bad<=11;++bad){auto r=fixture(ctx,bad);auto c=*r->getOps<CircuitOp>().begin();auto original=dump(*r);require(failed(goldengate::bindFASEDHostMemory(c,error)),"invalid boundary accepted");require(original==dump(*r),"rejection mutated IR");}
+    for(unsigned bad=1;bad<=11;++bad){auto r=fixture(ctx,bad);auto c=*r->getOps<CircuitOp>().begin();auto original=dump(*r);require(failed(goldengate::bindFASEDHostMemory(c,error)),"invalid boundary accepted");require(original==dump(*r),"rejection mutated IR");error.clear();require(failed(goldengate::attachFASEDHostMemory(c,c.getName(),error))&&!error.empty()&&original==dump(*r),"selected malformed host boundary was not atomic");}
     llvm::outs()<<"FASED host memory: 37 AXI leaves, two invalid users, target transfer and 12 atomic rejections passed\n";return 0;
   }catch(const std::exception &e){llvm::errs()<<e.what()<<'\n';return 1;}
 }

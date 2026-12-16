@@ -7,6 +7,7 @@
 // Functional ingress, egress, host outstanding counters and timing state remain
 // explicit boundaries for subsequent passes. The model enable is targetFire.
 // Oracle: FASEDMemoryTimingModel.scala 354-402; ingress excludes its own capacity.
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "goldengate/FASEDTokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/TargetUtils.h"
@@ -16,17 +17,34 @@
 #include <functional>
 #include <algorithm>
 #include <vector>
+#include <set>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &error) {
-  auto geometry = goldengate::getFASEDGeometry(circuit);
-  constexpr llvm::StringLiteral engineName = "GGFASEDTokenEngine";
-  bool selected = circuit.getName() == "GGSelectedPrintCPUStreamPlatformWrapper";
-  const llvm::StringRef wrapperName = selected ? "GGSelectedPrintFASEDTokenWrapper" : "GGFASEDTokenWrapper";
+static LogicalResult addFASEDTokenEngineOne(CircuitOp circuit, unsigned index,
+    unsigned count, bool selected, llvm::StringRef inputBoundary, bool validateOnly,
+    std::set<unsigned> *consumedPorts, std::string &error) {
+  using namespace goldengate;
+  const std::string engineStorage = goldengate::indexedFASEDName("GGFASEDTokenEngine", index);
+  const llvm::StringRef engineName = engineStorage;
+  const std::string wrapperBase = selected ? "GGSelectedPrintFASEDTokenWrapper" : "GGFASEDTokenWrapper";
+  const std::string wrapperStorage = index + 1 == count ? wrapperBase : wrapperBase + "_" + std::to_string(index);
+  const llvm::StringRef wrapperName = wrapperStorage;
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!selected && circuit.getName() != "GGBlockDevResponseSchedulerWrapper")
-    return reject("FASED token mapping requires the BlockDev scheduler or selected Print CPU platform wrapper");
+  auto blockDevEnabled = circuit->getAttrOfType<BoolAttr>("goldengate.blockDevEnabled");
+  auto tsiRaw = circuit->getAttr("goldengate.tsiEnabled");
+  auto tsiEnabled = dyn_cast_or_null<BoolAttr>(tsiRaw);
+  if (tsiRaw && !tsiEnabled)
+    return reject("FASED TSI selection must be Boolean");
+  bool withoutTSI = tsiEnabled && !tsiEnabled.getValue();
+  bool withoutBlockDev = blockDevEnabled && !blockDevEnabled.getValue() &&
+                        (!inputBoundary.empty() || circuit.getName() == (withoutTSI ? "GGSimulationMasterBoundWrapper"
+                                                        : "GGTSIBridgeBoundWrapper"));
+  if (!inputBoundary.empty() ? circuit.getName() != (index && !validateOnly
+          ? wrapperBase + "_" + std::to_string(index - 1) : inputBoundary.str()) :
+      index && !validateOnly ? circuit.getName() != wrapperBase + "_" + std::to_string(index - 1) :
+      !selected && !withoutBlockDev && circuit.getName() != "GGBlockDevResponseSchedulerWrapper")
+    return reject("FASED token mapping requires the BlockDev scheduler, BlockDev-disabled TSI binding, or selected Print CPU platform wrapper");
   FModuleOp inner;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == engineName || m.getModuleName() == wrapperName)
@@ -35,25 +53,44 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("FASED needs a top and retained annotations");
-  DictionaryAttr bridge; unsigned bridgeIndex = 0;
+  if (withoutTSI)
+    for (auto attr : raw) {
+      Annotation annotation(attr);
+      if (annotation.isClass(AnnotationClasses::BridgeIO) &&
+          annotation.getMember<StringAttr>("widgetClass") ==
+              "firechip.goldengateimplementations.TSIBridgeModule")
+        return reject("TSI-disabled boundary retains a TSI constructor");
+    }
+  if (withoutBlockDev)
+    for (auto attr : raw) {
+      Annotation annotation(attr);
+      if (annotation.isClass(AnnotationClasses::BridgeIO) &&
+          annotation.getMember<StringAttr>("widgetClass") ==
+              "firechip.goldengateimplementations.BlockDevBridgeModule")
+        return reject("BlockDev-disabled TSI boundary retains a BlockDev constructor");
+    }
+  DictionaryAttr bridge; unsigned bridgeIndex = 0, ordinal = 0;
   for (auto [i, attr] : llvm::enumerate(raw)) {
     Annotation a(attr); auto widget = a.getMember<StringAttr>("widgetClass");
     if (a.isClass(AnnotationClasses::BridgeIO) && widget &&
         widget.getValue() == "midas.models.FASEDMemoryTimingModel") {
-      if (bridge) return reject("multiple FASED constructors are unsupported");
-      bridge = cast<DictionaryAttr>(attr); bridgeIndex = i;
+      if (ordinal++ == index) { bridge = cast<DictionaryAttr>(attr); bridgeIndex = i; }
     }
   }
   auto key = bridge ? bridge.getAs<DictionaryAttr>("widgetConstructorKey") : DictionaryAttr();
+  auto geometry = goldengate::getFASEDGeometryFromConstructor(key, goldengate::getFASEDConfiguredCapacity(circuit));
   auto mapping = bridge ? bridge.getAs<DictionaryAttr>("channelMapping") : DictionaryAttr();
   auto keyClass = key ? key.getAs<StringAttr>("class") : StringAttr();
   auto widths = key ? key.getAs<DictionaryAttr>("axi4Widths") : DictionaryAttr();
-  auto hasWidth = [&](llvm::StringRef n, int w) { auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && a.getInt() == w; };
+  auto idWidth = widths ? widths.getAs<IntegerAttr>("idBits") : IntegerAttr();
+  unsigned idBits = idWidth && !isa<BoolAttr>(idWidth) && idWidth.getValue().getBitWidth() <= 64 &&
+      idWidth.getInt() > 0 && idWidth.getInt() <= 16 ? unsigned(idWidth.getInt()) : 0;
+  auto hasWidth = [&](llvm::StringRef n, int w) { auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth() <= 64 && a.getInt() == w; };
   if (!keyClass ||
       keyClass.getValue() != "firesim.lib.bridges.CompleteConfig" ||
-      !hasWidth("addrBits", 35) || !validFASEDGeometry(geometry) ||
-      !hasWidth("idBits", 4) || !mapping || mapping.size() != 11)
-    return reject("FASED requires the Rocket 35/64/4-bit constructor and eleven channels");
+      !hasWidth("addrBits", geometry.addrBits) || !hasWidth("dataBits", geometry.dataBits) || !goldengate::validFASEDGeometry(geometry) ||
+      !idBits || !mapping || mapping.size() != 11)
+    return reject("FASED requires bounded AXI geometry, 1..16-bit IDs and eleven channels");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx);
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
   auto bundle = [&](std::initializer_list<BundleType::BundleElement> e) { return BundleType::get(ctx, e); };
@@ -62,16 +99,16 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
     for (auto [n, w] : fields) e.push_back({b.getStringAttr(n), false, uint(w)});
     return BundleType::get(ctx, e);
   };
-  auto address = payload({{"user",1}, {"id",4}, {"region",4}, {"qos",4}, {"prot",3}, {"cache",4},
-      {"lock",1}, {"burst",2}, {"size",3}, {"len",8}, {"addr",35}});
+  auto address = payload({{"user",1}, {"id",idBits}, {"region",4}, {"qos",4}, {"prot",3}, {"cache",4},
+      {"lock",1}, {"burst",2}, {"size",3}, {"len",8}, {"addr",geometry.addrBits}});
   auto data = payload({{"user", 1},
                        {"strb", geometry.dataBits / 8},
-                       {"id", 4},
+                       {"id", idBits},
                        {"last", 1},
                        {"data", geometry.dataBits}});
-  auto response = payload({{"user",1}, {"id",4}, {"resp",2}});
+  auto response = payload({{"user",1}, {"id",idBits}, {"resp",2}});
   auto read = payload({{"user", 1},
-                       {"id", 4},
+                       {"id", idBits},
                        {"last", 1},
                        {"data", geometry.dataBits},
                        {"resp", 2}});
@@ -113,7 +150,7 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
       return reject("FASED needs eleven single-boundary Pipe/Decoupled channels");
     if (pipe) {
       auto latency = info.getAs<IntegerAttr>("latency");
-      if (!latency || latency.getInt() != 1) return reject("FASED pipes need latency one");
+      if (!latency || isa<BoolAttr>(latency) || latency.getValue().getBitWidth() > 64 || latency.getInt() != 1) return reject("FASED pipes need latency one");
     }
     auto channelClock = channel.get("clock");
     if (!channelClock || (clock && clock != channelClock)) return reject("FASED channels must share one clock");
@@ -171,6 +208,7 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
       if (!e || e->module != inner || e->port != port || e->fieldID != id)
         return reject("FASED payload endpoints are missing, shared or reordered");
     }
+    if (consumedPorts && !consumedPorts->insert(port).second) return reject("FASED models must consume distinct token ports");
     tokenPorts[j] = port; payloadFields.push_back(fields);
     for (unsigned k = 0; k < j; ++k) if (tokenPorts[k] == port) return reject("FASED token ports must be distinct");
   }
@@ -187,16 +225,19 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
         return reject("FASED forward descriptor disagrees with its handshake endpoints");
     }
   }
-  const llvm::StringRef boundary[]{"fased_timing", "fased_ingress", "fased_readiness", "fased_tfire",
-      "fased_ingress_reset", "fased_egress_reset", "fased_model_reset"};
+  const std::string boundary[]{goldengate::indexedFASEDName("fased_timing", index),
+      goldengate::indexedFASEDName("fased_ingress", index), goldengate::indexedFASEDName("fased_readiness", index),
+      goldengate::indexedFASEDName("fased_tfire", index), goldengate::indexedFASEDName("fased_ingress_reset", index),
+      goldengate::indexedFASEDName("fased_egress_reset", index), goldengate::indexedFASEDName("fased_model_reset", index)};
   std::optional<unsigned> hostClock, hostReset;
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) {
-    if (llvm::is_contained(boundary, p.name.getValue())) return reject("FASED boundary already exists");
+    if (llvm::any_of(boundary, [&](const auto &n) { return p.name == n; })) return reject("FASED boundary already exists");
     if (p.name == "hostClock" && p.direction == Direction::In && isa<ClockType>(p.type)) hostClock = i;
     if (p.name == "hostReset" && p.direction == Direction::In && p.type == bit) hostReset = i;
   }
   bool used = false; circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (!hostClock || !hostReset || used) return reject("FASED needs host controls and an uninstantiated top");
+  if (validateOnly) return success();
   Location loc = circuit.getLoc(); b.setInsertionPointToStart(circuit.getBodyBlock());
   auto field = [&](Value v, llvm::StringRef n) -> Value { return b.create<SubfieldOp>(loc, v, n); };
   auto path = [&](Value v, llvm::StringRef n) { SmallVector<llvm::StringRef> parts; n.split(parts, '.'); for (auto part : parts) v = field(v, part); return v; };
@@ -228,6 +269,7 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
       {b.getStringAttr("modelReset"), bit, Direction::Out}};
   auto engine = b.create<FModuleOp>(loc, b.getStringAttr(engineName), ConventionAttr::get(ctx, Convention::Internal), enginePorts);
   engine->setAttr("goldengate.bridgeConstructor", key);
+  if (count > 1) engine->setAttr("goldengate.fasedModelIndex", b.getI32IntegerAttr(index));
   b.setInsertionPointToStart(engine.getBodyBlock());
   auto arg = [&](unsigned i) { return engine.getBodyBlock()->getArgument(i); };
   Value hb = field(arg(2), "hBits"), th = field(arg(2), "toHost"), fh = field(arg(2), "fromHost");
@@ -258,7 +300,7 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
-  auto sim = b.create<InstanceOp>(loc, inner, "sim"), widget = b.create<InstanceOp>(loc, engine, "FASEDMemoryTimingModel_0");
+  auto sim = b.create<InstanceOp>(loc, inner, "sim"), widget = b.create<InstanceOp>(loc, engine, "FASEDMemoryTimingModel_" + std::to_string(index));
   for (auto [j, i] : llvm::enumerate(copied)) {
     auto p = inner.getPortDirection(i); Value external = wrapper.getBodyBlock()->getArgument(j);
     b.create<ConnectOp>(loc, p == Direction::In ? sim.getResult(i) : external, p == Direction::In ? external : sim.getResult(i));
@@ -304,7 +346,7 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
       SmallVector<Attribute> values; for (auto v : a) values.push_back(retarget(v)); return b.getArrayAttr(values);
     }
     if (auto d = dyn_cast<DictionaryAttr>(attr)) {
-      NamedAttrList values; for (auto v : d) values.set(v.getName(), retarget(v.getValue())); return values.getDictionary(ctx);
+      NamedAttrList values; for (auto v : d) values.set(v.getName(), goldengate::isRetainedAnnotationLiteral(v.getName().getValue()) ? v.getValue() : retarget(v.getValue())); return values.getDictionary(ctx);
     }
     return attr;
   };
@@ -321,4 +363,34 @@ LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &er
   }
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+static LogicalResult mapFASEDTokenEngines(CircuitOp circuit, llvm::StringRef inputBoundary, bool selected, std::string &error) {
+  unsigned count = 0;
+  if (auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
+    for (auto attr : raw) if (auto row = dyn_cast<DictionaryAttr>(attr))
+      if (row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+          row.getAs<StringAttr>("widgetClass") == "midas.models.FASEDMemoryTimingModel") ++count;
+  if (!count) { error = "FASED token mapping needs retained constructors"; return failure(); }
+  if (count > 1) {
+    std::set<unsigned> consumedPorts;
+    for (unsigned index = 0; index < count; ++index)
+      if (failed(addFASEDTokenEngineOne(circuit, index, count, selected, inputBoundary, true, &consumedPorts, error)))
+        return failure();
+  }
+  for (unsigned index = 0; index < count; ++index)
+    if (failed(addFASEDTokenEngineOne(circuit, index, count, selected, inputBoundary, false, nullptr, error)))
+      return failure();
+  return success();
+}
+
+LogicalResult goldengate::addFASEDTokenEngine(CircuitOp circuit, std::string &error) {
+  return mapFASEDTokenEngines(circuit, {}, circuit.getName() == "GGSelectedPrintCPUStreamPlatformWrapper", error);
+}
+LogicalResult goldengate::attachFASEDTokenEngine(CircuitOp circuit,
+    llvm::StringRef inputBoundary, std::string &error) {
+  if (inputBoundary.empty() || circuit.getName() != inputBoundary) {
+    error = "FASED token mapping requires the selected active boundary"; return failure();
+  }
+  return mapFASEDTokenEngines(circuit, inputBoundary, false, error);
 }

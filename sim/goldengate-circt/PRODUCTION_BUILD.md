@@ -61,6 +61,28 @@ Each recipe keeps its own `circt-ingestion` directory and
 - Every published RTL/header/constraint/metadata file and appended blackbox
   resource.
 
+Normal recipes invoke `tools/firesim_compile_resources.py`. It uses the existing
+native compiler bootstrap and publishes an audited resource payload alongside
+the native collateral. The receipt also binds the publication helpers, separate
+C/C++ sources, include headers, auxiliary assets and their original inputs.
+The original `firesim_compile.py` module retains its native-output inventory for
+consumers that inspect raw compiler results.
+
+Only Verilog and SystemVerilog compilation units are appended to the simulator
+RTL. Package providers are placed before their consumers, including dependencies
+between packages; source bodies remain intact. A guarded `FIRESIM` definition
+before the external units selects their supplied FireSim implementations.
+Include headers are copied beside the published RTL. C/C++ units are copied
+separately and listed by basename in `<base>.dpi-sources.f`; memory configuration
+files such as `custom.mems.conf` are retained as auxiliary assets.
+
+The Verilator, VCS and Xcelium recipes use the SDK's `Makefile.resources` wrapper.
+It reads the separate source list, adds those units to the simulator build,
+provides the generated include directory, and tracks resource/header changes
+as build dependencies. The underlying SDK `Makefile` is unchanged, and outputs
+without a separate source list remain usable. Resource packaging does not by
+itself establish external RTL behavior or FPGA correctness.
+
 Every Make invocation checks the native build dependencies and receipt.
 Matching content reuses the result without rewriting headers or rebuilding a
 current driver. Missing, modified or unreceipted outputs trigger compilation;
@@ -72,6 +94,8 @@ required collateral before publication. Input changes during compilation and
 missing outputs fail the build. Files are installed atomically and the complete
 receipt is written last under a recipe-specific lock. A disabled AutoILA rebuild
 removes that recipe's previous generated IP scripts.
+Switching to a target that drops a resource removes unchanged files owned by the
+previous receipt; a modified previous resource causes an error before removal.
 
 ## Validation and timing
 
@@ -110,3 +134,44 @@ publication; its duration is not a compiler-only measurement. Overlapped phase
 durations also must not be summed as end-to-end elapsed time. The separate
 verification checkout's `FIRESIM_BUILD_TIMING` implementation is not included in
 this repository; this helper does not invent a replacement schema for it.
+
+## PeekPoke widget regression
+
+`test/Support/PeekPokeMultiPortRTLTest.py` compares the complete native
+PeekPoke engine, STEP queue, register bank, and MCRFile against the unchanged
+original Scala widget. Generate the original references using
+`automation/config_matrix/reference/PeekPokeReference.scala --observe`, and
+export the native widgets using `test/Support/PeekPokeMultiPortBankProbe.cpp`
+with the same serialized constructors. The reference runner expects
+`source-reference-CASE/key.json`, `source-CASE/PeekPokeReference.v`, and
+`widget-CASE.sv`, respectively, for `gpio`, `wide-signed`, and `reset-only`.
+
+```sh
+python3 sims/firesim/sim/goldengate-circt/test/Support/PeekPokeMultiPortRTLTest.py \
+  --keys /path/to/constructors --original /path/to/original-widgets \
+  --native /path/to/native-widgets --output /path/to/replay
+```
+
+The runner enables Verilator assertions and applies identical independent
+AXI requests and target-channel traffic to both widgets. It checks wide and
+signed chunks, repeated and partial pokes, STEP queue backpressure, read/write
+response stalls, ignored byte strobes, status writes, and reset behavior. It
+compares at the original widget boundary; the surrounding HasWidgets control
+router is a separate assembly boundary. `differential.json` records commands
+and hashes for the RTL, testbench, and simulation executable. Full target
+compilation, platform control routing, driver SDK checks, and the broader
+configuration matrix remain separate checks.
+
+RAM modeling and model multithreading also exercise retained clock identities.
+When FAME internalizes a model clock output, its top observation port vanishes;
+channel metadata must follow the exact instance to the retained Clock wire.
+For example, `~Top|Top>observedClock` becomes
+`~Top|Top/model:Model>aliasClock`, with every instance/of-module edge checked.
+Missing, ambiguous, and UInt declarations must continue to reject. Run the
+PeekPoke cycle/header, FAME output selection, and FAME model graph CTests after
+changing this transfer. Include the repeated-aliases model graph case: shared
+definitions must preserve independent instance paths. Finally compile GPIO
+with `WithMultiCycleRamModels` and `WithModelMultiThreading` on both a CPU
+managed platform and Vitis, and compile the resulting headers against the
+actual runtime SDK. Passing local-clock unit tests alone does not validate
+this complete transformation sequence.

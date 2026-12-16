@@ -17,16 +17,13 @@
 #include "goldengate/FASEDHistograms.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDBankStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
 namespace {
 constexpr llvm::StringLiteral bankName="GGFASEDHistograms";
-llvm::StringRef wrapperName(CircuitOp circuit) {
-  return circuit.getName() == "GGSelectedPrintFASEDStatisticsWrapper"
-      ? "GGSelectedPrintFASEDHistogramsWrapper" : "GGFASEDHistogramsWrapper";
-}
 constexpr llvm::StringLiteral controlName="fased_histograms_mcr";
 SmallVector<PortInfo> histogramPorts(MLIRContext *ctx, unsigned width) {
   OpBuilder b(ctx);
@@ -44,21 +41,21 @@ SmallVector<PortInfo> histogramPorts(MLIRContext *ctx, unsigned width) {
   bankPorts.push_back({b.getStringAttr("mcr"),mcr,Direction::Out});
   return bankPorts;
 }
-LogicalResult attachmentBoundary(CircuitOp circuit, FModuleOp &inner,
+LogicalResult attachmentBoundary(CircuitOp circuit,const goldengate::FASEDModelStage &stage, FModuleOp &inner,
     unsigned (&indices)[6], std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   auto reject=[&](llvm::StringRef why){error=why.str();return failure();};
-  if(circuit.getName()!="GGFASEDStatisticsWrapper" &&
-      circuit.getName()!="GGSelectedPrintFASEDStatisticsWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED histograms require the active statistics wrapper");
   for(auto m:circuit.getOps<FModuleLike>()) {
-    if(m.getName()==wrapperName(circuit))
+    if(m.getName()==stage.wrapper)
       return reject("FASED histogram wrapper already exists");
     if(m.getName()==circuit.getName())inner=dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(!inner || !raw)return reject("FASED histograms need a top and retained annotations");
   unsigned limit, width;
-  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, limit, width, error))) return failure();
+  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, goldengate::getFASEDStageConstructor(circuit,stage), limit, width, error))) return failure();
   auto *ctx=circuit.getContext();OpBuilder b(ctx);
   auto uint=[&](unsigned w){return UIntType::get(ctx,w,false);};auto bit=uint(1);
   auto reads=BundleType::get(ctx,{{b.getStringAttr("value"),false,uint(width)},
@@ -66,8 +63,8 @@ LogicalResult attachmentBoundary(CircuitOp circuit, FModuleOp &inner,
   auto writes=BundleType::get(ctx,{{b.getStringAttr("awValue"),false,uint(width)},
       {b.getStringAttr("wValue"),false,uint(width)},{b.getStringAttr("awFull"),false,bit},
       {b.getStringAttr("wFull"),false,bit}});
-  const llvm::StringRef names[]{"hostClock","hostReset","fased_model_reset","fased_tfire",
-      "fased_pending_reads","fased_pending_writes"};
+  const std::string names[]{"hostClock","hostReset",modelName("fased_model_reset"),modelName("fased_tfire"),
+      modelName("fased_pending_reads"),modelName("fased_pending_writes")};
   const Type types[]{ClockType::get(ctx),bit,bit,bit,reads,writes};
   const Direction directions[]{Direction::In,Direction::In,Direction::Out,
       Direction::Out,Direction::Out,Direction::Out};
@@ -78,7 +75,7 @@ LogicalResult attachmentBoundary(CircuitOp circuit, FModuleOp &inner,
     if(!index)return reject("FASED histograms need exact clock/reset/fire and pending read/write ports");
     indices[j]=*index;
   }
-  for(auto p:inner.getPorts())if(p.name==controlName)
+  for(auto p:inner.getPorts())if(p.name==modelName(controlName))
     return reject("FASED histogram MCR boundary already exists");
   bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==inner.getName();});
   if(used)return reject("FASED histograms need an uninstantiated top");
@@ -145,22 +142,23 @@ LogicalResult goldengate::materializeFASEDHistograms(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::attachFASEDHistograms(CircuitOp circuit,
-    FModuleOp bank, std::string &error) {
+static LogicalResult attachFASEDHistogramsOne(CircuitOp circuit,
+    FModuleOp bank,const goldengate::FASEDModelStage &stage,std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   FModuleOp inner; unsigned indices[6];
-  if (failed(attachmentBoundary(circuit, inner, indices, error))) return failure();
+  if (failed(attachmentBoundary(circuit,stage,inner,indices,error))) return failure();
   auto reject=[&](llvm::StringRef why){error=why.str();return failure();};
-  if (!bank || bank->getParentOp()!=circuit.getOperation() || bank.getName()!=bankName)
+  if (!bank || (bank->getParentOp()!=circuit.getOperation() && !stage.validateOnly) || bank.getName()!=modelName(bankName))
     return reject("FASED histogram attachment requires its materialized bank in this circuit");
   auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
   unsigned limit, width;
-  if (failed(getFASEDRequestLimitProfile(circuit, limit, width, error))) return failure();
+  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, goldengate::getFASEDStageConstructor(circuit,stage), limit, width, error))) return failure();
   auto expected=histogramPorts(ctx, width); auto actual=bank.getPorts();
   if (actual.size()!=expected.size()) return reject("FASED histogram bank needs exactly seven ports");
   for (auto [i,p]:llvm::enumerate(actual))
     if (p.name!=expected[i].name || p.type!=expected[i].type || p.direction!=expected[i].direction)
       return reject("FASED histogram bank port identity, type or direction differs");
-  bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==bankName;});
+  bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==bank.getName();});
   if (used) return reject("FASED histogram bank is already instantiated");
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   auto mcr=expected.back().type;
@@ -170,9 +168,10 @@ LogicalResult goldengate::attachFASEDHistograms(CircuitOp circuit,
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) {
     copied.push_back(i); ports.push_back(port);
   }
-  ports.push_back({b.getStringAttr(controlName), mcr, Direction::Out});
+  ports.push_back({b.getStringAttr(modelName(controlName)), mcr, Direction::Out});
+  if(stage.validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
-  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName(circuit)), inner.getConventionAttr(), ports);
+  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(llvm::StringRef(stage.wrapper)), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
   auto sim = b.create<InstanceOp>(loc, inner, "sim"), mmio = b.create<InstanceOp>(loc, bank, "histograms");
   auto outer = [&](unsigned i) { return wrapper.getBodyBlock()->getArgument(llvm::find(copied, i) - copied.begin()); };
@@ -189,7 +188,7 @@ LogicalResult goldengate::attachFASEDHistograms(CircuitOp circuit,
   connect(mmio.getResult(5),field(sim.getResult(indices[5]),"awValue"));
   b.create<ConnectOp>(loc,wrapper.getArguments().back(),mmio.getResult(6));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName(circuit).str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + llvm::StringRef(stage.wrapper).str();
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute a) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(a)) {
@@ -200,7 +199,7 @@ LogicalResult goldengate::attachFASEDHistograms(CircuitOp circuit,
       if (ref.consume_front(modulePrefix)) {
         auto local = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (local == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName(circuit).str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + llvm::StringRef(stage.wrapper).str() + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -209,13 +208,13 @@ LogicalResult goldengate::attachFASEDHistograms(CircuitOp circuit,
     if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), retarget(v.getValue())); return vs.getDictionary(ctx); }
     return a;
   };
-  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(wrapperName(circuit));
+  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(llvm::StringRef(stage.wrapper));
   return success();
 }
 
-LogicalResult goldengate::addFASEDHistograms(CircuitOp circuit, std::string &error) {
-  FModuleOp inner, bank; unsigned indices[6];
-  if (failed(attachmentBoundary(circuit, inner, indices, error)) ||
-      failed(materializeFASEDHistograms(circuit, bank, error))) return failure();
-  return attachFASEDHistograms(circuit, bank, error);
+LogicalResult goldengate::attachFASEDHistograms(CircuitOp circuit,FModuleOp bank,std::string &error) {
+  return runFASEDBankStage(circuit,bank,bankName,"FASEDStatisticsWrapper","FASEDHistogramsWrapper",attachFASEDHistogramsOne,error);
+}
+LogicalResult goldengate::addFASEDHistograms(CircuitOp circuit,std::string &error) {
+  return runFASEDBankStage(circuit,FModuleOp(),bankName,"FASEDStatisticsWrapper","FASEDHistogramsWrapper",attachFASEDHistogramsOne,error,materializeFASEDHistograms);
 }

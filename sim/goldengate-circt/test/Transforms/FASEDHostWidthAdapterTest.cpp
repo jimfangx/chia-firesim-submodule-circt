@@ -11,9 +11,10 @@ using namespace mlir;
 using namespace circt::firrtl;
 int main(int argc, char **argv) {
   try {
-    unsigned width = 256;
-    if (argc != 3 || StringRef(argv[1]).getAsInteger(10, width))
-      throw std::runtime_error("usage: test target-data-width output.mlir");
+    unsigned width = 256, idBits = 4;
+    if ((argc != 3 && argc != 4) || StringRef(argv[1]).getAsInteger(10, width) ||
+        (argc==4 && (StringRef(argv[3]).getAsInteger(10,idBits)||idBits<1||idBits>16)))
+      throw std::runtime_error("usage: test target-data-width output.mlir [id-bits]");
     MLIRContext ctx;
     ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
     auto root = parseSourceString<ModuleOp>(
@@ -28,7 +29,7 @@ int main(int argc, char **argv) {
         b.getDictionaryAttr(
             {b.getNamedAttr("axi4Widths",
                             b.getDictionaryAttr({b.getNamedAttr(
-                                "dataBits", b.getI64IntegerAttr(width))})),
+                                "dataBits", b.getI64IntegerAttr(width)),b.getNamedAttr("idBits",b.getI64IntegerAttr(idBits))})),
              b.getNamedAttr(
                  "axi4Edge",
                  b.getDictionaryAttr(
@@ -54,7 +55,7 @@ int main(int argc, char **argv) {
                                    BundleType::get(&ctx, members)}});
         };
     auto bus = [&](unsigned bits) {
-      auto address = token({{"id", 4},
+      auto address = token({{"id", idBits},
                             {"qos", 4},
                             {"prot", 3},
                             {"cache", 4},
@@ -69,11 +70,11 @@ int main(int argc, char **argv) {
            {b.getStringAttr("w"),
             false,
             token({{"strb", bits / 8}, {"last", 1}, {"data", bits}})},
-           {b.getStringAttr("b"), true, token({{"id", 4}, {"resp", 2}})},
+           {b.getStringAttr("b"), true, token({{"id", idBits}, {"resp", 2}})},
            {b.getStringAttr("ar"), false, address},
            {b.getStringAttr("r"),
             true,
-            token({{"id", 4}, {"last", 1}, {"data", bits}, {"resp", 2}})}});
+            token({{"id", idBits}, {"last", 1}, {"data", bits}, {"resp", 2}})}});
     };
     FModuleOp helper;
     std::string error;

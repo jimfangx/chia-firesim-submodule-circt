@@ -61,7 +61,7 @@ LogicalResult validatePrintfEvents(
         annotation.getMember<StringAttr>("clock") != StringAttr::get(circuit.getContext(), event.clockTarget) ||
         annotation.getMember<StringAttr>("reset") != StringAttr::get(circuit.getContext(), event.resetTarget) ||
         annotation.getMember<StringAttr>("label") != StringAttr::get(circuit.getContext(), event.label) ||
-        !matchesValue(circuit, event.target, event.event) ||
+        goldengate::resolveAutoCounterSource(circuit, module, event.target, error) != event.event ||
         !matchesValue(circuit, event.clockTarget, event.clock) ||
         !matchesValue(circuit, event.resetTarget, event.reset)) {
       error = "AutoCounter printf selection no longer matches retained targets: " + event.target;

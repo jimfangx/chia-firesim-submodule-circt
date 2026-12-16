@@ -20,7 +20,9 @@ using namespace circt::firrtl;
 namespace {
 bool selected = false;
 int64_t maxFlight = 10;
-unsigned limit() { return std::min<int64_t>(16, maxFlight); }
+unsigned configuredCapacity = 16;
+bool explicitLatencyPipe = false;
+unsigned limit() { return std::min<int64_t>(configuredCapacity, maxFlight); }
 unsigned limitWidth() { return llvm::Log2_64_Ceil(limit() + 1); }
 std::string profile(llvm::StringRef input) {
   std::string result = input.str();
@@ -99,6 +101,10 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context) {
   }
   auto root = parseSourceString<ModuleOp>(text, &context);
   require(bool(root), "fixture parse failed"); auto c = *root->getOps<CircuitOp>().begin(); OpBuilder b(&context);
+  if (explicitLatencyPipe) {
+    c->setAttr("goldengate.fasedBaseCapacity", b.getI32IntegerAttr(configuredCapacity));
+    c->setAttr("goldengate.fasedMemoryModel", b.getStringAttr("latency-pipe"));
+  }
   named(c, "GGFASEDTokenEngine")->setAttr("goldengate.bridgeConstructor", b.getDictionaryAttr({
     b.getNamedAttr("axi4Edge", b.getDictionaryAttr({b.getNamedAttr("maxFlight", b.getI64IntegerAttr(maxFlight))}))}));
   SmallVector<Attribute> annos;
@@ -117,6 +123,10 @@ void phases(MLIRContext &context) {
   } })", &context);
   require(bool(early), "early fixture parse failed");
   auto c = *early->getOps<CircuitOp>().begin(); OpBuilder b(&context);
+  if (explicitLatencyPipe) {
+    c->setAttr("goldengate.fasedBaseCapacity", b.getI32IntegerAttr(configuredCapacity));
+    c->setAttr("goldengate.fasedMemoryModel", b.getStringAttr("latency-pipe"));
+  }
   c->setAttr("rawAnnotations", b.getArrayAttr({b.getDictionaryAttr({
       b.getNamedAttr("class", b.getStringAttr("test.Target")),
       b.getNamedAttr("target", b.getStringAttr("~GGControlErrorWrapper|GGControlErrorWrapper>other"))})}));
@@ -241,8 +251,10 @@ void behavior(MLIRContext &context) {
     resetWrites += reset && mask; zeroStrobeWrites += !strobe && mask; highBits += bool(data[0] & 0x80000000U);
     sim.edge(); sim.memo.clear(); expected = next; check();
   }
+  uint64_t allValues = limitWidth()==6 ? UINT64_MAX :
+      ((uint64_t(1) << (1U << limitWidth())) - 1);
   require(resetWrites && zeroStrobeWrites && highBits &&
-      observed[0] == ((uint64_t(1) << (1U << limitWidth())) - 1) && observed[0] == observed[1],
+      observed[0] == allValues && observed[0] == observed[1],
       "reset/write/upper-bit/all-admission-values coverage missing");
 }
 void mapping(MLIRContext &context) {
@@ -421,20 +433,51 @@ void exportProduction(MLIRContext &ctx,const char *input,const char *output,bool
 int main(int argc,char **argv) {
   try {
     MLIRContext context; context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
-    require(argc==1||argc==3||(argc==4&&llvm::StringRef(argv[1])=="--materialized-bank"),"usage: goldengate-fased-request-limits-test [boundary.mlir probe.mlir]");
+    require(argc==1||argc==3||(argc==4&&llvm::StringRef(argv[1])=="--materialized-bank")||
+        (argc==5&&llvm::StringRef(argv[1])=="--bank"),
+        "usage: goldengate-fased-request-limits-test [boundary.mlir probe.mlir | --bank output.mlir capacity maxFlight]");
+    if(argc==5) {
+      configuredCapacity=std::stoul(argv[3]);maxFlight=std::stoll(argv[4]);
+      require((configuredCapacity==16||configuredCapacity==32)&&maxFlight>0,"invalid bank geometry");
+      explicitLatencyPipe=configuredCapacity==32;
+      auto root=fixture(context);auto c=*root->getOps<CircuitOp>().begin();FModuleOp bank;std::string error;
+      require(succeeded(goldengate::materializeFASEDRequestLimits(c,bank,error)),error);
+      SmallVector<FModuleOp> remove;
+      for(auto m:c.getOps<FModuleOp>())if(m!=bank)remove.push_back(m);
+      for(auto m:remove)m.erase();
+      c.setName(bank.getName());bank.setPublic();
+      c->setAttr("rawAnnotations",ArrayAttr::get(&context,{}));
+      require(succeeded(verify(*root)),"invalid isolated native bank");
+      std::error_code ec;llvm::raw_fd_ostream out(argv[2],ec);require(!ec,"cannot export native bank");
+      root->print(out);out<<'\n';return 0;
+    }
     if(argc==3){exportProduction(context,argv[1],argv[2]);return 0;}
     if(argc==4){exportProduction(context,argv[2],argv[3],true);return 0;}
     unsigned profiles = 0;
+    for (bool latency32 : {false, true}) {
+    explicitLatencyPipe = latency32; configuredCapacity = latency32 ? 32 : 16;
     for (bool selectedProfile : {false, true}) {
       selected = selectedProfile;
       for (int64_t flight : {int64_t(1), int64_t(2), int64_t(3), int64_t(7), int64_t(8),
-          int64_t(10), int64_t(15), int64_t(16), int64_t(20), INT64_MAX}) {
+          int64_t(10), int64_t(15), int64_t(16), int64_t(20), int64_t(31), int64_t(32), int64_t(64), INT64_MAX}) {
         maxFlight = flight; ++profiles;
         phases(context); behavior(context); mapping(context); rejections(context);
       }
     }
+    }
+    for (unsigned bad=0;bad<5;++bad) {
+      auto root=fixture(context);auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&context);
+      if(bad==0)c->setAttr("goldengate.fasedMemoryModel",b.getStringAttr("ddr3"));
+      if(bad==1)c->setAttr("goldengate.fasedMemoryModel",b.getBoolAttr(true));
+      if(bad==2)c->setAttr("goldengate.fasedMemoryModel",b.getI32IntegerAttr(32));
+      if(bad==3)c->setAttr("goldengate.fasedDRAMProfile",b.getStringAttr("frfcfs"));
+      if(bad==4)c->removeAttr("goldengate.fasedMemoryModel");
+      auto before=dump(*root);FModuleOp bank;std::string error;
+      require(failed(goldengate::materializeFASEDRequestLimits(c,bank,error))&&
+          !bank&&before==dump(*root),"malformed or implicit base32 latency selection accepted or mutated IR");
+    }
     llvm::outs() << "FASED request limits: " << profiles * 32768 << " cycles across " << profiles
-        << " constructor/root profiles, 1-5 bit admission, reset/write priority, bindings, targets and 900 atomic rejections passed\n";
+        << " constructor/root profiles, 1-6 bit admission, reset/write priority, bindings, targets and atomic rejections passed\n";
     return 0;
   } catch (const std::exception &e) { llvm::errs() << e.what() << "\n"; return 1; }
 }

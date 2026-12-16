@@ -5,7 +5,7 @@
 
 namespace goldengate {
 // Read the existing boundary type before building forwarding adapters. Keep
-// addresses intact across U250 (25 bits) and F2 (32 bits); subsequent exact
+// addresses intact at the configured width; subsequent exact
 // schema checks also validate all peer ports and field directions.
 inline std::optional<unsigned> controlPortWidth(
     circt::firrtl::FModuleOp module, llvm::StringRef path) {
@@ -23,7 +23,7 @@ inline std::optional<unsigned> controlPortWidth(
   }
   auto uint = mlir::dyn_cast_or_null<circt::firrtl::UIntType>(type);
   if (!uint || !uint.getWidth() ||
-      (*uint.getWidth() != 25 && *uint.getWidth() != 32)) return std::nullopt;
+      *uint.getWidth() < 3 || *uint.getWidth() > 63) return std::nullopt;
   return unsigned(*uint.getWidth());
 }
 } // namespace goldengate

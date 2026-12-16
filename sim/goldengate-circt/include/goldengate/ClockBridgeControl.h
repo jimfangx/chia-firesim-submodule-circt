@@ -19,6 +19,10 @@ mlir::LogicalResult mapResetPulseBridgeControl(circt::firrtl::CircuitOp circuit,
 mlir::LogicalResult mapUARTBridgeControl(circt::firrtl::CircuitOp circuit,
                                         unsigned addressBits, unsigned idBits,
                                         std::string &error);
+// GroundTest's single sampled-success word aliases every local address.
+mlir::LogicalResult mapGroundTestBridgeControl(circt::firrtl::CircuitOp circuit,
+                                              unsigned addressBits, unsigned idBits,
+                                              std::string &error);
 // PeekPoke's seven-word bank includes a backpressured STEP sink. Index seven
 // aliases read word zero and cannot commit a write, matching SFC MCRFile_1.
 mlir::LogicalResult mapPeekPokeBridgeControl(circt::firrtl::CircuitOp circuit,
@@ -55,7 +59,7 @@ mlir::LogicalResult mapTSIBridgeControl(circt::firrtl::CircuitOp circuit,
 // a lane handshake; invalid writes never commit, matching SFC MCRFile_3.
 mlir::LogicalResult mapBlockDevBridgeControl(circt::firrtl::CircuitOp circuit,
                                            unsigned addressBits, unsigned idBits,
-                                           std::string &error);
+                                           std::string &error, unsigned index = 0);
 // FASED derives its lane count and local index width from the assembled MMIO
 // registry and validates the matching bank type before mutation. Invalid reads
 // alias word zero; invalid writes never commit. Platform binding is separate.

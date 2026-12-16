@@ -5,6 +5,7 @@
 #include "goldengate/AnnotationEmission.h"
 #include "goldengate/AnnotationClasses.h"
 #include "circt/Dialect/FIRRTL/CHIRRTLDialect.h"
+#include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
@@ -72,6 +73,36 @@ int main(int argc, char **argv) {
     ctx.loadDialect<FIRRTLDialect, circt::chirrtl::CHIRRTLDialect,
                     circt::hw::HWDialect>();
     std::string error; unsigned count;
+    // Grouping leaves a dead source definition and a protected live copy.
+    // Both references must resolve before the native inliner removes dead IR.
+    {
+      auto root = fixture(ctx, 3);
+      auto c = *root->getOps<CircuitOp>().begin();
+      OpBuilder b(&ctx);
+      FModuleOp target;
+      for (auto m : c.getOps<FModuleOp>())
+        if (m.getName() == "Target") target = m;
+      b.setInsertionPointAfter(target);
+      auto dead = cast<FModuleOp>(b.clone(*target));
+      SymbolTable::setSymbolName(dead, "Original");
+      auto protect = [&](StringRef ref) {
+        return b.getDictionaryAttr({
+            b.getNamedAttr("class", b.getStringAttr(goldengate::AnnotationClasses::DontTouch)),
+            b.getNamedAttr("target", b.getStringAttr(ref))});
+      };
+      c->setAttr("rawAnnotations", b.getArrayAttr({
+          protect("~FPGATop|Original>state"), protect("~FPGATop|Target>state")}));
+      require(succeeded(goldengate::normalizeHostHierarchy(
+          *root, "/tmp/host-hierarchy-test.sv", count, error)), error);
+      auto live = cast<FModuleOp>(SymbolTable::lookupSymbolIn(c, "Target"));
+      auto state = *live.getOps<RegOp>().begin();
+      require(!SymbolTable::lookupSymbolIn(c, "Original") &&
+                  llvm::any_of(state.getAnnotations(), [](Attribute attr) {
+                    return Annotation(attr).isClass(goldengate::AnnotationClasses::DontTouch);
+                  }) &&
+                  c->getAttrOfType<ArrayAttr>("rawAnnotations").empty(),
+              "inlining lost live protection or retained a stale source directive");
+    }
     for (bool numbered : {false, true}) {
     for (unsigned depth : {1u, 3u, 98u}) {
       auto root = fixture(ctx, depth, numbered);

@@ -20,7 +20,7 @@ inline std::optional<unsigned> printControlAddressBits(
     if (!metadata || metadata.getValue().getBitWidth() > 64 ||
         !aw || !ar || *aw != *ar ||
         metadata.getInt() != *aw || (selected && *selected != *aw)) {
-      error = "Print control requires consistent typed 25/32-bit AW/AR host boundaries and address metadata";
+      error = "Print control requires consistent typed AW/AR host boundaries and address metadata";
       return std::nullopt;
     }
     selected = aw;

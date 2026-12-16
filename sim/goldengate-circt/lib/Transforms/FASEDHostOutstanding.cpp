@@ -12,35 +12,42 @@
 // Target reset and targetFire never gate or clear host transactions.
 #include "goldengate/FASEDHostOutstanding.h"
 #include "goldengate/FASEDRequestLimits.h"
+#include "goldengate/FASEDTokenEngine.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDHostOutstanding(CircuitOp circuit, std::string &error) {
-  constexpr llvm::StringLiteral helperName = "GGFASEDHostOutstanding";
-  const bool selected = circuit.getName() == "GGSelectedPrintFASEDTokenWrapper";
-  const llvm::StringRef wrapperName = selected ? "GGSelectedPrintFASEDHostOutstandingWrapper" : "GGFASEDHostOutstandingWrapper";
+static LogicalResult addFASEDHostOutstandingOne(CircuitOp circuit, unsigned index,
+    unsigned count, bool selected, bool validateOnly, std::string &error) {
+  using namespace goldengate;
+  const std::string helperStorage=indexedFASEDName("GGFASEDHostOutstanding",index);
+  const llvm::StringRef helperName=helperStorage;
+  const std::string wrapperBase=selected?"GGSelectedPrintFASEDHostOutstandingWrapper":"GGFASEDHostOutstandingWrapper";
+  const std::string wrapperStorage=index+1==count?wrapperBase:wrapperBase+"_"+std::to_string(index);
+  const llvm::StringRef wrapperName=wrapperStorage;
+  auto portName=[&](llvm::StringRef base){return indexedFASEDName(base,index);};
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (!selected && circuit.getName() != "GGFASEDTokenWrapper")
+  if (index && !validateOnly ? circuit.getName()!=wrapperBase+"_"+std::to_string(index-1) :
+      circuit.getName()!=(selected?"GGSelectedPrintFASEDTokenWrapper":"GGFASEDTokenWrapper"))
     return reject("FASED host outstanding needs the active FASED token wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == helperName || m.getModuleName() == wrapperName)
       return reject("FASED host outstanding helper or wrapper already exists");
     if (m.getModuleName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName() == indexedFASEDName("GGFASEDTokenEngine",index)) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw) return reject("FASED host outstanding needs top, token engine and annotations");
   unsigned limit, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, limit, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"), limit, countWidth, error)))
     return failure();
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto bit = UIntType::get(ctx, 1, false), countType = UIntType::get(ctx, countWidth, false);
   auto readiness = BundleType::get(ctx, {{b.getStringAttr("readValid"), false, bit},
       {b.getStringAttr("writeValid"), false, bit}, {b.getStringAttr("hostMemIdle"), false, bit}});
-  const llvm::StringRef required[]{"hostClock", "hostReset", "fased_readiness"};
+  const std::string required[]{"hostClock", "hostReset", portName("fased_readiness")};
   const Type types[]{ClockType::get(ctx), bit, readiness};
   unsigned indices[3];
   for (unsigned j = 0; j < 3; ++j) {
@@ -51,12 +58,13 @@ LogicalResult goldengate::addFASEDHostOutstanding(CircuitOp circuit, std::string
     indices[j] = *index;
   }
   for (auto p : inner.getPorts())
-    if (p.name == "fased_egress_readiness" || p.name == "fased_host_transactions" ||
-        p.name == "fased_host_mem_idle" || p.name == "fased_host_read_inflight")
+    if (p.name == portName("fased_egress_readiness") || p.name == portName("fased_host_transactions") ||
+        p.name == portName("fased_host_mem_idle") || p.name == portName("fased_host_read_inflight"))
       return reject("FASED host outstanding output boundary already exists");
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("FASED host outstanding needs an uninstantiated top");
+  if (validateOnly) return success();
   SmallVector<BundleType::BundleElement> handshakes;
   for (auto name : {"arReady", "arValid", "rReady", "rValid", "rLast", "awReady", "awValid", "bReady", "bValid"})
     handshakes.push_back({b.getStringAttr(name), false, bit});
@@ -97,10 +105,10 @@ LogicalResult goldengate::addFASEDHostOutstanding(CircuitOp circuit, std::string
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) if (i != indices[2]) { copied.push_back(i); ports.push_back(p); }
   unsigned added = ports.size();
   auto egressReadiness = BundleType::get(ctx, {{b.getStringAttr("readValid"), false, bit}, {b.getStringAttr("writeValid"), false, bit}});
-  ports.push_back({b.getStringAttr("fased_egress_readiness"), egressReadiness, Direction::In});
-  ports.push_back({b.getStringAttr("fased_host_transactions"), transactions, Direction::In});
-  ports.push_back({b.getStringAttr("fased_host_mem_idle"), bit, Direction::Out});
-  ports.push_back({b.getStringAttr("fased_host_read_inflight"), bit, Direction::Out});
+  ports.push_back({b.getStringAttr(portName("fased_egress_readiness")), egressReadiness, Direction::In});
+  ports.push_back({b.getStringAttr(portName("fased_host_transactions")), transactions, Direction::In});
+  ports.push_back({b.getStringAttr(portName("fased_host_mem_idle")), bit, Direction::Out});
+  ports.push_back({b.getStringAttr(portName("fased_host_read_inflight")), bit, Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -134,10 +142,10 @@ LogicalResult goldengate::addFASEDHostOutstanding(CircuitOp circuit, std::string
         }
         // Leaf identities now refer to the egress boundary or counter output;
         // a whole readiness bundle identity remains on the inner simulator.
-        if (ref == "fased_readiness.readValid" || ref == "fased_readiness.writeValid")
-          suffix = "|" + wrapperName.str() + ">fased_egress_readiness." + ref.drop_front(16).str();
-        else if (ref == "fased_readiness.hostMemIdle")
-          suffix = "|" + wrapperName.str() + ">fased_host_mem_idle";
+        if (ref == portName("fased_readiness")+".readValid" || ref == portName("fased_readiness")+".writeValid")
+          suffix = "|" + wrapperName.str() + ">" + portName("fased_egress_readiness") + "." + ref.drop_front(portName("fased_readiness").size()+1).str();
+        else if (ref == portName("fased_readiness")+".hostMemIdle")
+          suffix = "|" + wrapperName.str() + ">" + portName("fased_host_mem_idle");
       }
       return b.getStringAttr(newPrefix + suffix);
     }
@@ -151,5 +159,16 @@ LogicalResult goldengate::addFASEDHostOutstanding(CircuitOp circuit, std::string
   };
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::addFASEDHostOutstanding(CircuitOp circuit, std::string &error) {
+  unsigned count;
+  if (failed(getFASEDModelCount(circuit,count,error))) return failure();
+  bool selected=circuit.getName()=="GGSelectedPrintFASEDTokenWrapper";
+  if (count>1) for (unsigned i=0;i<count;++i)
+    if (failed(addFASEDHostOutstandingOne(circuit,i,count,selected,true,error))) return failure();
+  for (unsigned i=0;i<count;++i)
+    if (failed(addFASEDHostOutstandingOne(circuit,i,count,selected,false,error))) return failure();
   return success();
 }

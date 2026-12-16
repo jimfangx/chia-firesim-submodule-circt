@@ -5,6 +5,42 @@
 
 using namespace circt::firrtl;
 
+// A debug widget consumes tokens without supplying any model input. Waiting
+// for every input on such a branch cannot create a token dependency cycle.
+// Check every consumer of a shared producer, including its global aliases.
+static bool isDebugSink(goldengate::PreparedFAMEAnalysis &prepared,
+                        const std::string &name) {
+  using namespace goldengate;
+  auto channels = prepared.channels();
+  auto channel = llvm::find_if(channels, [&](const auto &c) {
+    return c.name == name;
+  });
+  if (channel == channels.end() || channel->kind != ChannelKind::Pipe ||
+      !channel->sinks.empty())
+    return false;
+  bool found = false;
+  auto raw = prepared.circuit()->getAttrOfType<mlir::ArrayAttr>("rawAnnotations");
+  for (auto attr : raw) {
+    auto anno = mlir::dyn_cast<mlir::DictionaryAttr>(attr);
+    if (!anno || anno.getAs<mlir::StringAttr>("class") != AnnotationClasses::BridgeIO)
+      continue;
+    auto mapping = anno.getAs<mlir::DictionaryAttr>("channelMapping");
+    if (!mapping)
+      continue;
+    for (auto entry : mapping) {
+      auto global = mlir::dyn_cast<mlir::StringAttr>(entry.getValue());
+      if (!global || global.getValue() != name)
+        continue;
+      auto widget = anno.getAs<mlir::StringAttr>("widgetClass");
+      if (widget != AnnotationClasses::PrintBridgeModule &&
+          widget != "midas.widgets.AssertBridgeModule")
+        return false;
+      found = true;
+    }
+  }
+  return found;
+}
+
 std::optional<goldengate::FAMEDataSelection>
 goldengate::analyzeFAMEDataSelection(CircuitOp circuit, FModuleOp model,
                                     std::string &error) {
@@ -129,6 +165,18 @@ goldengate::analyzeFAMEDataSelection(PreparedFAMEAnalysis &prepared,
     if (dependency == dependencies.end()) {
       error = "no dependencies for FAME output: " + output.localName;
       return std::nullopt;
+    }
+    if (dependency->onlyOpaqueSources &&
+        isDebugSink(prepared, output.globalName) &&
+        llvm::all_of(output.globalAliases, [&](const auto &alias) {
+          return isDebugSink(prepared, alias.name);
+        })) {
+      // Never infer independence through an opaque source. Use the same
+      // token set the model needs to advance, excluding the clock channel.
+      output.dependency.outputChannel = output.localName;
+      for (const auto &input : selection.inputs)
+        output.dependency.inputChannels.push_back(input.localName);
+      continue;
     }
     if (!dependency->unresolvedPorts.empty() ||
         !dependency->unresolvedCauses.empty()) {

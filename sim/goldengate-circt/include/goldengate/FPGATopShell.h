@@ -7,7 +7,9 @@ namespace goldengate {
 /// identities; does not infer or fabricate annotations from port names.
 mlir::LogicalResult attachFPGATopShell(circt::firrtl::CircuitOp circuit,
                                      llvm::StringRef inputBoundary,
-                                     std::string &error, bool isF2 = false);
+                                     std::string &error, bool isF2 = false,
+                                     unsigned controlAddressBits = 0);
 mlir::LogicalResult assembleFPGATopShell(circt::firrtl::CircuitOp circuit,
-                                       std::string &error, bool isF2 = false);
+                                       std::string &error, bool isF2 = false,
+                                       unsigned controlAddressBits = 0);
 }

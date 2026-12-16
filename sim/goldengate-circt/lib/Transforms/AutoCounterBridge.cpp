@@ -190,8 +190,8 @@ FModuleOp buildBank(CircuitOp circuit, const Constructor &c, llvm::StringRef nam
 LogicalResult goldengate::materializeAutoCounterBridgeHosts(CircuitOp circuit,
     unsigned addressBits, unsigned idBits, SmallVectorImpl<FModuleOp> &hosts,
     std::string &error) {
-  if ((addressBits != 25 && addressBits != 32) || idBits != 12) {
-    error = "AutoCounter host requires the supported 25/32-bit, ID12 control platform"; return failure();
+  if (addressBits < 3 || addressBits > 63 || (idBits != 12 && idBits != 1)) {
+    error = "AutoCounter host requires3..63 address bits and ID1 or ID12 control"; return failure();
   }
   SmallVector<Constructor> constructors;
   if (failed(parseConstructors(circuit, constructors, error))) return failure();

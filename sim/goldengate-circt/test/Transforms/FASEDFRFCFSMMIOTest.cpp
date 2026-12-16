@@ -2,17 +2,18 @@
 #include "goldengate/FASEDFRFCFSMMIO.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
-#include <array>
 #include <fstream>
 #include <map>
 #include <random>
 #include <stdexcept>
+#include <vector>
 using namespace mlir;
 using namespace circt::firrtl;
 namespace {
@@ -87,10 +88,32 @@ std::string boundary(const goldengate::FASEDFRFCFSMMIORegister &r) {
     p += "_" + r.field;
   return p;
 }
-void exercise(MLIRContext &ctx, const std::string &output) {
+void selectProfile(CircuitOp circuit,StringRef profile,unsigned flight) {
+  auto *ctx=circuit.getContext();OpBuilder b(ctx);
+  if(profile=="latency-pipe-llc") {
+    circuit->setAttr("goldengate.fasedMemoryModel",b.getStringAttr(profile));
+    circuit->setAttr("goldengate.fasedBaseCapacity",b.getI32IntegerAttr(32));
+    b.setInsertionPointToEnd(circuit.getBodyBlock());
+    auto engine=b.create<FModuleOp>(circuit.getLoc(),b.getStringAttr("GGFASEDTokenEngine"),
+        ConventionAttr::get(ctx,Convention::Internal),ArrayRef<PortInfo>{});
+    engine->setAttr("goldengate.bridgeConstructor",b.getDictionaryAttr({
+      b.getNamedAttr("axi4Widths",b.getDictionaryAttr({b.getNamedAttr("addrBits",b.getI32IntegerAttr(35)),
+        b.getNamedAttr("dataBits",b.getI32IntegerAttr(64)),b.getNamedAttr("idBits",b.getI32IntegerAttr(4))})),
+      b.getNamedAttr("axi4Edge",b.getDictionaryAttr({b.getNamedAttr("maxReadTransfer",b.getI32IntegerAttr(8)),
+        b.getNamedAttr("maxWriteTransfer",b.getI32IntegerAttr(8)),b.getNamedAttr("idReuse",b.getI32IntegerAttr(1)),
+        b.getNamedAttr("maxFlight",b.getI32IntegerAttr(flight))}))}));
+  }else if(!profile.empty())circuit->setAttr("goldengate.fasedDRAMProfile",b.getStringAttr(profile));
+}
+void exercise(MLIRContext &ctx, const std::string &output, StringRef profile, unsigned sizeBits=34, unsigned banks=1,unsigned flight=10) {
   auto root = parseSourceString<ModuleOp>(
       "module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }", &ctx);
   auto circuit = *root->getOps<CircuitOp>().begin();
+  if(sizeBits!=34) {
+    OpBuilder b(&ctx);
+    circuit->setAttr("goldengate.fasedDRAMSizeBits",b.getI32IntegerAttr(sizeBits));
+  }
+  selectProfile(circuit,profile,flight);
+  if(banks!=1)circuit->setAttr("goldengate.fasedLLCBanks",IntegerAttr::get(IntegerType::get(&ctx,32),banks));
   auto top = *circuit.getOps<FModuleOp>().begin();
   auto before = print(top);
   FModuleOp bank;
@@ -100,8 +123,11 @@ void exercise(MLIRContext &ctx, const std::string &output) {
       error);
   require(succeeded(verify(*root)), "invalid MMIO IR");
   require(print(top) == before && circuit.getName() == "Top", "changed top");
-  auto rows = goldengate::getFASEDFRFCFSMMIORegisters();
-  require(rows.size() == 68, "catalogue size");
+  auto rows = goldengate::getFASEDFRFCFSMMIORegisters(circuit);
+  bool fcfs = profile == "fcfs" || profile == "fcfs-llc";
+  bool llc = profile.empty() || profile == "frfcfs-llc" || profile == "fcfs-llc";
+  unsigned words = profile=="latency-pipe-llc" ? 29 : (fcfs ? 58 : 60) + (llc ? 8 : 0);
+  require(rows.size() == words, "catalogue size");
   auto registry = bank->getAttrOfType<ArrayAttr>("goldengate.mmioRegisters");
   unsigned rw = 0;
   for (auto [i, r] : llvm::enumerate(rows)) {
@@ -111,11 +137,12 @@ void exercise(MLIRContext &ctx, const std::string &output) {
                 d.getAs<BoolAttr>("readable").getValue() &&
                 d.getAs<BoolAttr>("writeable").getValue() == r.writeable,
             "catalogue registry mismatch");
+    if(StringRef(r.name)=="llc_setBits")require(r.initial==(banks==2?11u:12u),"source LLC sets-per-bank default differs");
     rw += r.writeable;
   }
-  require(rw == 32, "RW count");
+  require(rw == (profile=="latency-pipe-llc" ? 9 : (fcfs ? 26 : 28) + (llc ? 4 : 0)), "RW count");
   require(std::distance(bank.getOps<PrintFOp>().begin(),
-                        bank.getOps<PrintFOp>().end()) == 36,
+                        bank.getOps<PrintFOp>().end()) == words - rw,
           "RO diagnostic count");
   std::map<std::string, uint32_t> state;
   SmallVector<RegResetOp> regs;
@@ -123,12 +150,13 @@ void exercise(MLIRContext &ctx, const std::string &output) {
     regs.push_back(r);
     state["reg_" + r.getName().str()] = 0;
   }
-  require(regs.size() == 34, "register count");
+  require(regs.size() == rw + 2, "register count");
   Interpreter sim(bank);
   std::mt19937 rng(0xFA5ED68);
-  std::array<uint32_t, 68> expected{};
+  std::vector<uint32_t> expected(words);
   uint32_t errors[2]{};
   unsigned writes = 0, captures = 0, resets = 0;
+  std::vector<unsigned> wordWrites(words,0);
   for (unsigned cycle = 0; cycle < 2048; ++cycle) {
     bool reset = cycle == 0 || cycle % 127 == 0;
     resets += reset;
@@ -145,18 +173,18 @@ void exercise(MLIRContext &ctx, const std::string &output) {
     sim.values["rResp"] = rp;
     sim.values["bResp"] = bp;
     sim.values["mcr_wstrb"] = rng() % 16;
-    std::array<bool, 68> valid;
-    std::array<uint32_t, 68> data;
+    std::vector<bool> valid(words);
+    std::vector<uint32_t> data(words);
     for (auto [i, r] : llvm::enumerate(rows)) {
-      valid[i] = cycle < 68 ? i == cycle : rng() % 4 == 0;
+      valid[i] = cycle < words ? i == cycle : rng() % 4 == 0;
       data[i] = rng();
       sim.values["mcr_write_" + std::to_string(i) + "_valid"] = valid[i];
       sim.values["mcr_write_" + std::to_string(i) + "_bits"] = data[i];
       sim.values["mcr_read_" + std::to_string(i) + "_ready"] = rng() % 2;
-      if (!r.writeable && i < 66)
+      if (!r.writeable && i < words - 2)
         sim.values[boundary(r)] = rng() & ((uint64_t(1) << r.width) - 1);
       uint32_t want = r.writeable ? expected[i]
-                      : i >= 66   ? errors[i - 66]
+                      : i >= words - 2 ? errors[i - (words - 2)]
                                   : sim.values[boundary(r)];
       require(sim.named("mcr_read_" + std::to_string(i) + "_bits") == want,
               "readback mismatch");
@@ -180,6 +208,7 @@ void exercise(MLIRContext &ctx, const std::string &output) {
         else if (valid[i]) {
           expected[i] = data[i];
           ++writes;
+          ++wordWrites[i];
         }
       }
     if (reset)
@@ -196,8 +225,10 @@ void exercise(MLIRContext &ctx, const std::string &output) {
     }
     state = next;
   }
-  require(writes > 10000 && captures > 500 && resets > 10,
+  require((profile=="latency-pipe-llc" || writes > 10000) && captures > 500 && resets > 10,
           "insufficient behavior coverage");
+  for(auto [i,r]:llvm::enumerate(rows))
+    if(r.writeable)require(wordWrites[i]>400,"insufficient writes to an individual configuration word");
   // Symbol rejection preserves both circuit and output handle.
   auto all = print(circuit);
   auto unchanged = bank;
@@ -213,17 +244,38 @@ void exercise(MLIRContext &ctx, const std::string &output) {
     require(!ec, "fixture open failed");
     root->print(out);
   }
-  llvm::outs() << "FRFCFS MMIO: 68 words, 32 RW, 2048 host cycles, " << writes
+  llvm::outs() << "FASED MMIO " << profile << ": " << words << " words, " << rw
+               << " RW, 2048 host cycles, " << writes
                << " writes, " << captures << " error captures, " << resets
                << " resets pass\n";
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
-    if (argc == 3 && StringRef(argv[1]) == "--catalogue") {
+    MLIRContext ctx;
+    ctx.getOrLoadDialect<FIRRTLDialect>();
+    ctx.getOrLoadDialect<circt::hw::HWDialect>();
+    StringRef profile = argc >= 4 ? argv[3] : "";
+    unsigned sizeBits=argc>=5?std::stoul(argv[4]):34;
+    unsigned banks=argc>=6?std::stoul(argv[5]):1;
+    unsigned flight=argc>=7?std::stoul(argv[6]):10;
+    require(sizeBits==33||sizeBits==34||sizeBits==36,"unsupported DRAM organization");
+    require(profile.empty() || profile == "fcfs" || profile == "fcfs-llc" ||
+                profile == "frfcfs" || profile == "frfcfs-llc" || profile == "latency-pipe-llc",
+            "unknown profile");
+    if ((argc>=3&&argc<=7) && StringRef(argv[1]) == "--catalogue") {
+      auto root = parseSourceString<ModuleOp>(
+          "module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }", &ctx);
+      auto circuit = *root->getOps<CircuitOp>().begin();
+      if(sizeBits!=34) {
+        OpBuilder b(&ctx);
+        circuit->setAttr("goldengate.fasedDRAMSizeBits",b.getI32IntegerAttr(sizeBits));
+      }
+      selectProfile(circuit,profile,flight);
+      if(banks!=1)circuit->setAttr("goldengate.fasedLLCBanks",IntegerAttr::get(IntegerType::get(&ctx,32),banks));
       llvm::json::Array a;
       for (auto [i, r] :
-           llvm::enumerate(goldengate::getFASEDFRFCFSMMIORegisters()))
+           llvm::enumerate(goldengate::getFASEDFRFCFSMMIORegisters(circuit)))
         a.push_back(llvm::json::Object{{"name", r.name},
                                        {"index", int64_t(i)},
                                        {"width", int64_t(r.width)},
@@ -237,15 +289,38 @@ int main(int argc, char **argv) {
       return 0;
     }
     std::string output;
-    if (argc == 3 && StringRef(argv[1]) == "--fixture")
+    if ((argc>=3&&argc<=7) && StringRef(argv[1]) == "--fixture")
       output = argv[2];
     else
       require(argc == 1,
-              "usage: [--fixture output.mlir | --catalogue output.json]");
-    MLIRContext ctx;
-    ctx.getOrLoadDialect<FIRRTLDialect>();
-    ctx.getOrLoadDialect<circt::hw::HWDialect>();
-    exercise(ctx, output);
+              "usage: [--fixture output.mlir [profile [size-bits]] | --catalogue output.json [profile [size-bits]]]");
+    if (output.empty()) {
+      for(unsigned bits:{33u,34u,36u})
+        for (StringRef p : {"", "fcfs", "fcfs-llc", "frfcfs", "frfcfs-llc"})
+          exercise(ctx, "", p,bits);
+      exercise(ctx,"","frfcfs-llc",34,2);exercise(ctx,"","frfcfs-llc",36,2);
+      for(unsigned flight:{1,10,32})exercise(ctx,"","latency-pipe-llc",34,1,flight);
+      OpBuilder b(&ctx);
+      for(auto value:SmallVector<Attribute>{b.getStringAttr("two"),b.getBoolAttr(true),b.getI32IntegerAttr(0),b.getI32IntegerAttr(3)}) {
+        auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
+        auto c=*root->getOps<CircuitOp>().begin();c->setAttr("goldengate.fasedLLCBanks",value);
+        auto before=print(root->getOperation());FModuleOp result=*c.getOps<FModuleOp>().begin(),original=result;std::string error;
+        require(goldengate::getFASEDFRFCFSMMIORegisters(c).empty(),"malformed bank selection has a catalogue");
+        require(failed(goldengate::materializeFASEDFRFCFSMMIO(c,result,error))&&!error.empty()&&result==original&&print(root->getOperation())==before,"invalid LLC banks mutated IR or were accepted");
+      }
+      for(auto value:SmallVector<Attribute>{b.getStringAttr("36"),b.getBoolAttr(true),b.getI32IntegerAttr(0),
+          b.getI32IntegerAttr(-1),b.getI32IntegerAttr(32),b.getI32IntegerAttr(35),b.getI32IntegerAttr(37),
+          b.getIntegerAttr(b.getIntegerType(128),APInt(128,36))}) {
+        auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
+        auto c=*root->getOps<CircuitOp>().begin();c->setAttr("goldengate.fasedDRAMSizeBits",value);
+        auto before=print(root->getOperation());FModuleOp sentinel=*c.getOps<FModuleOp>().begin(),saved=sentinel;std::string error;
+        require(goldengate::getFASEDFRFCFSMMIORegisters(c).empty(),"invalid organization has a register catalogue");
+        require(failed(goldengate::materializeFASEDFRFCFSMMIO(c,sentinel,error))&&!error.empty(),"invalid organization bank accepted");
+        require(before==print(root->getOperation())&&sentinel==saved,"invalid bank organization changed IR/result");
+      }
+    }
+    else
+      exercise(ctx, output, profile,sizeBits,banks,flight);
     return 0;
   } catch (const std::exception &e) {
     llvm::errs() << e.what() << "\n";

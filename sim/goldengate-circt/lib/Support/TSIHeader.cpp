@@ -1,7 +1,9 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Oracle: TSIBridgeModule.genHeader and Widget.genConstructor.
 // Derive addresses, instance number and memory offset from live FIRRTL operations.
 #include "goldengate/TSIHeader.h"
+#include "goldengate/TSITokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "mlir/IR/Builders.h"
@@ -14,8 +16,11 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareTSIHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult prepareTSIHeaderOne(CircuitOp circuit, unsigned index, unsigned count,
+    const goldengate::detail::AllocatedWidgetHeaderControl *allocated,
+    std::string &result, std::string &error) {
+  using namespace goldengate;
+  auto phaseName=[&](StringRef base) {return index+1==count?base.str():base.str()+"_"+std::to_string(index);};
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("TSIBridge header needs retained annotations");
@@ -58,13 +63,14 @@ LogicalResult goldengate::prepareTSIHeader(
     if (count(top) != 1 || recursive) return {};
     return dyn_cast<FModuleOp>(target->getModule().getOperation());
   };
-  auto bank = liveModule("GGTSIMMIOBank");
+  auto bank = liveModule(indexedTSIName("GGTSIMMIOBank",index));
   auto decoder = liveModule("GGControlAddressDecode");
-  auto binding = liveModule("GGTSIBridgeBoundWrapper");
-  if (!bank || !decoder || !binding)
+  auto binding = liveModule(phaseName("GGTSIBridgeBoundWrapper"));
+  if (!bank || (!allocated && (!decoder || !binding)))
     return reject("TSI bank, decoder and control binding need unique live instance paths");
-  auto slave = binding->getAttrOfType<IntegerAttr>("goldengate.tsiSlave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto allocationBinding=allocated?allocated->binding(indexedTSIName("tsiBridge_ctrl",index)):DictionaryAttr{};
+  auto slave=allocated?(allocationBinding?allocationBinding.getAs<IntegerAttr>("slave"):IntegerAttr{}):binding->getAttrOfType<IntegerAttr>("goldengate.tsiSlave");
+  auto regions=allocated?allocated->regions:decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing TSIBridge control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -78,7 +84,7 @@ LogicalResult goldengate::prepareTSIHeader(
       identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 36)
     return reject("invalid TSIBridge widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address=allocated?UIntType::get(circuit.getContext(),allocated->addressBits):(decoder.getNumPorts()?dyn_cast<UIntType>(decoder.getPortType(0)):UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -97,15 +103,31 @@ LogicalResult goldengate::prepareTSIHeader(
          uint64_t(start.getInt()) < uint64_t(otherStart.getInt()) + otherSize.getInt()))
       return reject("ambiguous TSIBridge MMIO allocation");
   }
-  auto engine = liveModule("GGTSITokenEngine");
+  auto engine = liveModule(indexedTSIName("GGTSITokenEngine",index));
   auto key = engine ? engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor") : DictionaryAttr();
-  auto cls = key ? key.getAs<StringAttr>("class") : StringAttr();
+  bool hasMemory;
+  if(failed(getTSIMemoryMode(key,hasMemory,error)))return failure();
   auto regionName = key ? key.getAs<StringAttr>("memoryRegionNameOpt") : StringAttr();
   auto loadMemHeader = output.getAs<BoolAttr>("goldengate.loadMemHeader");
-  if (!engine || !liveModule("GGTSIWordQueuesWrapper") || !cls ||
-      cls != "firechip.bridgeinterfaces.TSIBridgeParams" || !regionName || regionName != "MainMemory_0" ||
-      !loadMemHeader || !loadMemHeader.getValue())
-    return reject("TSI header needs its live token engine, MainMemory_0 key, word queues and LoadMem header");
+  if (!engine || !liveModule(phaseName("GGTSIWordQueuesWrapper")) ||
+      (hasMemory && (!loadMemHeader || !loadMemHeader.getValue())))
+    return reject("TSI header needs its live token engine, word queues and any requested LoadMem header");
+  if(count>1) {
+    DictionaryAttr original;unsigned ordinal=0;
+    for(auto attr:raw)if(auto row=dyn_cast<DictionaryAttr>(attr)) {
+      auto cls=row.getAs<StringAttr>("class"),widget=row.getAs<StringAttr>("widgetClass");
+      if(cls && cls.getValue()==AnnotationClasses::BridgeIO && widget &&
+          widget.getValue()=="firechip.goldengateimplementations.TSIBridgeModule" && ordinal++==index)
+        original=row.getAs<DictionaryAttr>("widgetConstructorKey");
+    }
+    auto bankIndex=bank->getAttrOfType<IntegerAttr>("goldengate.tsiIndex");
+    if(widgetIndex!=index || !original || original!=key || !bankIndex || isa<BoolAttr>(bankIndex) ||
+        bankIndex.getValue().getBitWidth()>64 || bankIndex.getInt()!=index)
+      return reject("TSI driver instances must retain their own bank and constructor order");
+    if(!liveModule(indexedTSIName("GGTSIMCRFile",index)))
+      return reject("TSI driver needs its own unique live MCRFile");
+  }
+
   auto uint = [&](unsigned w) { return UIntType::get(circuit.getContext(), w, false); };
   auto fieldType = [](Type t, StringRef name) -> Type {
     auto bundle = dyn_cast_or_null<BundleType>(t);
@@ -114,13 +136,31 @@ LogicalResult goldengate::prepareTSIHeader(
   };
   // FPGATop passes hostBase - virtualBase to TSIBridge.genHeader. Check the
   // retained allocation against both actual AXI address translation drivers.
-  auto translation = liveModule("GGFASEDAddressTranslation");
+  int64_t memoryOffset=0;
+  if(hasMemory) {
+  SmallVector<FModuleOp> translations;
+  for(auto module:circuit.getOps<FModuleOp>()) {
+    if(!module.getName().starts_with("GGFASEDAddressTranslation"))continue;
+    auto region=module->getAttrOfType<DictionaryAttr>("goldengate.memoryRegion");
+    if(region && region.getAs<StringAttr>("name")==regionName) {
+      auto live=liveModule(module.getName());
+      if(!live)return reject("TSI memory region needs uniquely instantiated address translations");
+      translations.push_back(live);
+    }
+  }
+  if(translations.empty())return reject("TSI memory region has no live address translation");
+  DictionaryAttr commonRegion;
+  for(auto translation:translations) {
   auto region = translation ? translation->getAttrOfType<DictionaryAttr>("goldengate.memoryRegion") : DictionaryAttr();
+  if(commonRegion && commonRegion!=region)return reject("TSI shared-region address translations disagree");
+  commonRegion=region;
   auto base = region ? region.getAs<IntegerAttr>("virtualBase") : IntegerAttr();
   auto bound = region ? region.getAs<IntegerAttr>("virtualBound") : IntegerAttr();
   auto host = region ? region.getAs<IntegerAttr>("hostBase") : IntegerAttr();
   auto offset = region ? region.getAs<IntegerAttr>("offset") : IntegerAttr();
+  auto bounded=[](IntegerAttr a){return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth()<=64;};
   if (!translation || !region || region.getAs<StringAttr>("name") != regionName ||
+      !bounded(base) || !bounded(bound) || !bounded(host) || !bounded(offset) ||
       !base || base.getInt() < 0 || !bound || bound.getInt() < base.getInt() ||
       !host || host.getInt() < 0 || !offset || offset.getInt() != host.getInt() - base.getInt() ||
       translation.getNumPorts() != 4 || translation.getPortDirection(2) != Direction::In ||
@@ -139,7 +179,7 @@ LogicalResult goldengate::prepareTSIHeader(
     auto in = dyn_cast_or_null<UIntType>(fieldType(fieldType(fieldType(translation.getPortType(2),channel),"bits"),"addr"));
     auto out = dyn_cast_or_null<UIntType>(fieldType(fieldType(fieldType(translation.getPortType(3),channel),"bits"),"addr"));
     if (!in || !out || !in.getWidth() || !out.getWidth() || *out.getWidth() < 1 ||
-        *out.getWidth() > 62 || *in.getWidth() != *out.getWidth() + 1)
+        *out.getWidth() > 62 || *in.getWidth() < 1 || *in.getWidth() > 62)
       return reject("TSI memory allocation needs the implemented AXI address widths");
     uint64_t capacity = uint64_t(1) << *out.getWidth();
     uint64_t span = uint64_t(bound.getInt()) - base.getInt() + 1;
@@ -152,14 +192,19 @@ LogicalResult goldengate::prepareTSIHeader(
       auto bits = connect.getSrc().getDefiningOp<BitsPrimOp>();
       auto add = bits ? bits.getInput().getDefiningOp<AddPrimOp>() : AddPrimOp();
       auto shift = add ? add.getRhs().getDefiningOp<ConstantOp>() : ConstantOp();
+      auto arithmeticBits = std::max(*in.getWidth(), *out.getWidth()+1);
       if (!bits || bits.getLo() != 0 || bits.getHi() != *out.getWidth()-1 || !add ||
           !isAddress(add.getLhs(),2,channel) || !shift ||
-          shift.getResult().getType() != in ||
-          static_cast<const APInt &>(shift.getValue()) != APInt(*in.getWidth(), uint64_t(offset.getInt()) & (capacity-1)))
+          shift.getResult().getType() != uint(arithmeticBits) ||
+          (static_cast<const APInt &>(shift.getValue()).getZExtValue() & (capacity-1)) !=
+              (uint64_t(offset.getInt()) & (capacity-1)))
         return reject("TSI driver offset differs from the actual AXI translation");
       ++drivers;
     }
     if (drivers != 1) return reject("TSI memory address translation is missing or ambiguous");
+  }
+  memoryOffset=offset.getInt();
+  }
   }
   auto registers = bank->getAttrOfType<ArrayAttr>("goldengate.mmioRegisters");
   if (!registers || registers.size() != 9 || bank.getNumPorts() != 6 ||
@@ -270,16 +315,46 @@ LogicalResult goldengate::prepareTSIHeader(
         << i << " * sizeof(uint64_t), \"invalid " << words[i] << "\");\n";
   out << "static_assert(sizeof(TSIBRIDGEMODULE_struct) == 9 * sizeof(uint64_t), \"invalid structure\");\n"
          "#endif // TSIBRIDGEMODULE_checks\n#ifdef GET_BRIDGE_CONSTRUCTOR\n"
-         "registry.add_widget(new tsibridge_t(\n  simif,\n  registry.get_widget<loadmem_t>(),\nTSIBRIDGEMODULE_struct{\n";
+         "registry.add_widget(new tsibridge_t(\n  simif,\n";
+  if(hasMemory)out << "  registry.get_widget<loadmem_t>(),\n";
+  out << "TSIBRIDGEMODULE_struct{\n";
   for (unsigned i = 0; i < 9; ++i) out << "    ." << words[i] << " = " << addresses[i] << ",\n";
   // Match bridgeutils.UInt64: negative offsets retain the oracle's ULL
   // spelling; tsibridge_t consumes the resulting two's complement int64_t.
-  out << "},\n  " << widgetIndex << ",\n  args,\n  true,\n  " << offset.getInt() << "ULL\n));\n#endif // GET_BRIDGE_CONSTRUCTOR\n";
-  out.flush(); OpBuilder b(circuit.getContext()); NamedAttrList updated(output);
-  updated.set("body", b.getStringAttr(previous.getValue().str() + snippet));
-  updated.set("goldengate.tsiHeader", b.getBoolAttr(true));
-  SmallVector<Attribute> annotations(raw.begin(), raw.end());
-  annotations[outputIndex] = updated.getDictionary(circuit.getContext());
-  circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations));
-  return success();
+  out << "},\n  " << widgetIndex << ",\n  args,\n  " << (hasMemory?"true":"false") << ",\n  " << memoryOffset << "ULL\n));\n#endif // GET_BRIDGE_CONSTRUCTOR\n";
+  out.flush();result=std::move(snippet);return success();
+}
+static LogicalResult prepareTSIHeaderImpl(CircuitOp circuit,
+    const goldengate::detail::AllocatedWidgetHeaderControl *allocated,std::string &error) {
+  using namespace goldengate;
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI header requires an enabled bridge";return failure();}
+  std::string additions;
+  for(unsigned i=0;i<count;++i) {
+    std::string snippet;
+    if(failed(prepareTSIHeaderOne(circuit,i,count,allocated,snippet,error)))return failure();
+    additions+=snippet;
+  }
+  auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  unsigned outputIndex=0;DictionaryAttr output;
+  for(auto [i,attr]:llvm::enumerate(raw))if(auto row=dyn_cast<DictionaryAttr>(attr))
+    {
+      auto cls=row.getAs<StringAttr>("class"),suffix=row.getAs<StringAttr>("fileSuffix");
+      if(cls && cls.getValue()==AnnotationClasses::OutputFile && suffix && suffix.getValue()==".const.h") {
+        outputIndex=i;output=row;
+      }
+    }
+  auto previous=output.getAs<StringAttr>("body");OpBuilder b(circuit.getContext());NamedAttrList updated(output);
+  updated.set("body",b.getStringAttr(previous.getValue().str()+additions));
+  updated.set("goldengate.tsiHeader",b.getBoolAttr(true));
+  SmallVector<Attribute> annotations(raw.begin(),raw.end());annotations[outputIndex]=updated.getDictionary(circuit.getContext());
+  circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));return success();
+}
+
+LogicalResult goldengate::prepareTSIHeader(CircuitOp circuit,std::string &error) {
+  return prepareTSIHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedTSIHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareTSIHeaderImpl(circuit,&control,error);
 }

@@ -2,14 +2,14 @@
 #pragma once
 #include "mlir/IR/BuiltinAttributes.h"
 #include "llvm/ADT/SmallVector.h"
+#include <limits>
 #include <string>
 
 namespace goldengate {
-// TracerVBridge.scala packs up to seven retiring instructions into one beat.
-// The four selected target families fit one arm. Reject wider/multi-arm
-// constructors until the corresponding counter scheduling is implemented.
+// TracerVBridge.scala packs seven retiring instructions per 512-bit beat.
 struct TracerVConfig {
-  unsigned retireWidth = 0, wdataWidth = 0;
+  unsigned retireWidth = 0, wdataWidth = 0, iaddrWidth = 0, insnWidth = 0,
+           causeWidth = 0, tvalWidth = 0;
   llvm::SmallVector<std::string> names;
   llvm::SmallVector<unsigned> widths;
   unsigned inputs() const { return names.size() - 2; }
@@ -22,28 +22,32 @@ struct TracerVConfig {
   bool parse(mlir::DictionaryAttr key) {
     retireWidth=0;wdataWidth=0;names.clear();widths.clear();
     if (!key || key.getAs<mlir::StringAttr>("class") != "firechip.bridgeinterfaces.TraceBundleWidths") return false;
-    auto width = [&](llvm::StringRef n, int64_t expected) {
-      auto v = key.getAs<mlir::IntegerAttr>(n); return v && v.getValue().getBitWidth()<=64 && v.getInt() == expected;
+    auto width = [&](llvm::StringRef n, unsigned &result, unsigned maximum = std::numeric_limits<int>::max()) {
+      auto v = key.getAs<mlir::IntegerAttr>(n);
+      if (!v || v.getValue().getBitWidth()>64 || v.getInt()<0 || uint64_t(v.getInt())>maximum) return false;
+      result=v.getInt();return true;
     };
     auto retire = key.getAs<mlir::IntegerAttr>("retireWidth");
-    if (!retire || retire.getValue().getBitWidth()>64 || retire.getInt() < 1 || retire.getInt() > 7 ||
-        !width("iaddrWidth",40) || !width("insnWidth",32) ||
-        !width("causeWidth",64) || !width("tvalWidth",40)) return false;
+    if (!retire || retire.getValue().getBitWidth()>64 || retire.getInt() < 1 ||
+        retire.getInt()>std::numeric_limits<int>::max() ||
+        !width("iaddrWidth",iaddrWidth,63) || !width("insnWidth",insnWidth) ||
+        !width("causeWidth",causeWidth) || !width("tvalWidth",tvalWidth)) return false;
     retireWidth = retire.getInt();
     // CIRCT's JSON importer represents an absent Scala Option (null) as UnitAttr.
+    bool hasWdata=false;
     if (auto raw = key.get("wdataWidth"); raw && !mlir::isa<mlir::UnitAttr>(raw)) {
       auto data=mlir::dyn_cast<mlir::IntegerAttr>(raw);
-      if (!data || data.getValue().getBitWidth()>64 || data.getInt() < 1 || data.getInt() > 64) return false;
-      wdataWidth = data.getInt();
+      if (!data || data.getValue().getBitWidth()>64 || data.getInt() < 0 || data.getInt() > std::numeric_limits<int>::max()) return false;
+      wdataWidth = data.getInt();hasWdata=true;
     }
     auto add = [&](std::string n, unsigned w) { names.push_back(std::move(n)); widths.push_back(w); };
     add("tiletrace_reset",1);
     for (unsigned i=0;i<retireWidth;++i) {
-      for (auto field : {std::pair<llvm::StringRef,unsigned>{"valid",1},{"iaddr",40},{"insn",32},
-                        {"priv",3},{"exception",1},{"interrupt",1},{"cause",64},{"tval",40}})
+      for (auto field : {std::pair<llvm::StringRef,unsigned>{"valid",1},{"iaddr",iaddrWidth},{"insn",insnWidth},
+                        {"priv",3},{"exception",1},{"interrupt",1},{"cause",causeWidth},{"tval",tvalWidth}})
       {
         add(lane(i,field.first),field.second);
-        if(field.first=="insn" && wdataWidth) add(lane(i,"wdata"),wdataWidth);
+        if(field.first=="insn" && hasWdata) add(lane(i,"wdata"),wdataWidth);
       }
     }
     add("tiletrace_trace_time",64);add("triggerCredit",1);add("triggerDebit",1);

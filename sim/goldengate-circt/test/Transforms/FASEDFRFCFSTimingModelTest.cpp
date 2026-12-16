@@ -1,7 +1,13 @@
 // See LICENSE for license details.
 #include "goldengate/FASEDFRFCFSTimingModel.h"
+#include "goldengate/FASEDBankStateTracker.h"
+#include "goldengate/FASEDRankStateTracker.h"
+#include "goldengate/FASEDCollapsingBuffer.h"
+#include "goldengate/FASEDFRFCFSCommandScheduler.h"
+#include "goldengate/FASEDFRFCFSController.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/APSInt.h"
@@ -10,6 +16,7 @@
 #include <functional>
 #include <random>
 #include <stdexcept>
+#include <vector>
 using namespace mlir;
 using namespace circt::firrtl;
 
@@ -134,14 +141,89 @@ static void checkWiringAndAssertions(FModuleOp model) {
     }
   }
 }
+static OwningOpRef<ModuleOp> organizationFixture(MLIRContext &ctx, unsigned size,
+                                                StringRef profile, unsigned capacity,
+                                                unsigned guestBits=37) {
+  auto root=parseSourceString<ModuleOp>(
+      "module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
+  auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&ctx);
+  c->setAttr("goldengate.fasedDRAMSizeBits",b.getI32IntegerAttr(size));
+  c->setAttr("goldengate.fasedDRAMProfile",b.getStringAttr(profile));
+  auto key=b.getDictionaryAttr({
+      b.getNamedAttr("axi4Widths",b.getDictionaryAttr({
+          b.getNamedAttr("addrBits",b.getI32IntegerAttr(guestBits)),
+          b.getNamedAttr("dataBits",b.getI32IntegerAttr(64)),
+          b.getNamedAttr("idBits",b.getI32IntegerAttr(4))})),
+      b.getNamedAttr("axi4Edge",b.getDictionaryAttr({
+          b.getNamedAttr("maxFlight",b.getI32IntegerAttr(capacity)),
+          b.getNamedAttr("maxReadTransfer",b.getI32IntegerAttr(8)),
+          b.getNamedAttr("maxWriteTransfer",b.getI32IntegerAttr(8)),
+          b.getNamedAttr("idReuse",b.getI32IntegerAttr(1))}))});
+  c->setAttr("rawAnnotations",b.getArrayAttr({b.getDictionaryAttr({
+      b.getNamedAttr("widgetClass",b.getStringAttr("midas.models.FASEDMemoryTimingModel")),
+      b.getNamedAttr("widgetConstructorKey",key)})}));
+  return root;
+}
+static void checkOrganizations(MLIRContext &ctx) {
+  for(unsigned size:{33u,34u,36u})
+    for(StringRef profile:{"fcfs","fcfs-llc","frfcfs","frfcfs-llc"})
+      for(unsigned guestBits:{24u,37u}) {
+        auto root=organizationFixture(ctx,size,profile,4,guestBits);
+        auto c=*root->getOps<CircuitOp>().begin();FModuleOp helper;std::string error;
+        require(succeeded(goldengate::materializeFASEDFRFCFSTimingModel(c,4,helper,error)),error);
+        require(succeeded(verify(*root)),"invalid organization/guest-width composition");
+        unsigned fields=0;
+        for(auto m:c.getOps<FModuleOp>())
+          for(auto p:m.getPorts())
+            if(p.getName()=="cmdRow"||p.getName()=="openRow"||p.getName()=="rowAddrMask") {
+              require(p.type==UIntType::get(&ctx,size-8,false),"DDR row field did not follow source organization");
+              ++fields;
+            }
+        require(fields>=6,"row fields were omitted from composed pipeline");
+      }
+  OpBuilder b(&ctx);unsigned rejected=0;
+  for(auto value:SmallVector<Attribute>{b.getStringAttr("33"),b.getBoolAttr(true),
+      b.getI32IntegerAttr(-1),b.getI32IntegerAttr(0),b.getI32IntegerAttr(32),
+      b.getI32IntegerAttr(35),b.getI32IntegerAttr(37),b.getI32IntegerAttr(63),
+      b.getIntegerAttr(b.getIntegerType(128),APInt(128,33))})
+    for(auto create:std::vector<std::function<LogicalResult(CircuitOp,FModuleOp&,std::string&)>>{
+        goldengate::materializeFASEDBankStateTracker,goldengate::materializeFASEDRankStateTracker,
+        goldengate::materializeFASEDCollapsingBuffer,goldengate::materializeFASEDFRFCFSCommandScheduler,
+        [](CircuitOp c,FModuleOp &m,std::string &e){return goldengate::materializeFASEDFRFCFSController(c,4,m,e);},
+        [](CircuitOp c,FModuleOp &m,std::string &e){return goldengate::materializeFASEDFRFCFSTimingModel(c,4,m,e);}}) {
+      auto root=organizationFixture(ctx,34,"frfcfs-llc",4);auto c=*root->getOps<CircuitOp>().begin();
+      c->setAttr("goldengate.fasedDRAMSizeBits",value);auto before=print(root->getOperation());
+      FModuleOp sentinel=*c.getOps<FModuleOp>().begin(),saved=sentinel;std::string error;
+      require(failed(create(c,sentinel,error))&&!error.empty(),"malformed DRAM organization accepted");
+      require(before==print(root->getOperation())&&sentinel==saved,"invalid organization mutated IR/result");
+      ++rejected;
+    }
+  llvm::outs()<<"DDR organizations: 24 scheduler/LLC/guest-width compositions, "<<rejected<<" atomic attribute rejections\n";
+}
 int main(int argc, char **argv) {
   try {
+    if ((argc==6||argc==7)&&StringRef(argv[1])=="--organization") {
+      MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();
+      unsigned size=std::stoul(argv[3]),capacity=std::stoul(argv[5]);StringRef profile(argv[4]);
+      require((size==33||size==34||size==36)&&capacity>0&&capacity<=32,"invalid organization fixture parameters");
+      require(profile=="fcfs"||profile=="fcfs-llc"||profile=="frfcfs"||profile=="frfcfs-llc","invalid organization profile");
+      auto root=organizationFixture(ctx,size,profile,capacity,argc==7?std::stoul(argv[6]):37);
+      auto c=*root->getOps<CircuitOp>().begin();FModuleOp helper;std::string error;
+      require(succeeded(goldengate::materializeFASEDFRFCFSTimingModel(c,capacity,helper,error)),error);
+      require(succeeded(verify(*root)),"invalid organization fixture");c.setName(helper.getName());
+      // The synthetic constructor has served its purpose; it is not an
+      // importer annotation for firtool to consume in this standalone fixture.
+      c->removeAttr("rawAnnotations");
+      std::error_code ec;llvm::raw_fd_ostream out(argv[2],ec);require(!ec,"fixture output failed");root->print(out);out<<"\n";
+      return 0;
+    }
     require(argc == 1 || argc == 3, "usage: test [10|20 output.mlir]");
     unsigned selected = argc == 3 ? std::stoul(argv[1]) : 0;
     require(!selected || selected == 10 || selected == 20,
             "unsupported selected capacity");
     MLIRContext ctx;
     ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
+    if(argc==1)checkOrganizations(ctx);
     for (unsigned capacity : {10, 20}) {
       if (selected && capacity != selected)
         continue;

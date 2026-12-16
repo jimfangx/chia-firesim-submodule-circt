@@ -1,3 +1,4 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Required input: a single live clock bridge, decoder, read/write bindings and
 // an existing .const.h output annotation. Oracle: ClockBridge.scala.genHeader,
@@ -20,8 +21,9 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareClockBridgeHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult prepareClockBridgeHeaderImpl(
+    CircuitOp circuit, const goldengate::detail::AllocatedWidgetHeaderControl *allocated, std::string &error) {
+  using namespace goldengate;
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("ClockBridge header needs retained annotations");
@@ -68,7 +70,7 @@ LogicalResult goldengate::prepareClockBridgeHeader(
   auto decoder = liveModule("GGControlAddressDecode");
   auto writes = liveModule("GGControlWidgetWriteWrapper");
   auto reads = liveModule("GGControlReadDispatchWrapper");
-  if (!bank || !decoder || !writes || !reads)
+  if (!bank || (!allocated && (!decoder || !writes || !reads)))
     return reject("ClockBridge bank, decoder and read/write bindings need unique live instance paths");
   auto findBinding = [&](FModuleOp module, StringRef attribute) -> DictionaryAttr {
     auto bindings = module->getAttrOfType<ArrayAttr>(attribute);
@@ -83,11 +85,11 @@ LogicalResult goldengate::prepareClockBridgeHeader(
     }
     return found;
   };
-  auto binding = findBinding(writes, "goldengate.controlWriteBindings");
-  if (!binding || binding != findBinding(reads, "goldengate.controlReadBindings"))
+  auto binding = allocated ? allocated->binding("clockBridge_ctrl") : findBinding(writes, "goldengate.controlWriteBindings");
+  if (!binding || (!allocated && binding != findBinding(reads, "goldengate.controlReadBindings")))
     return reject("ClockBridge read and write control identities differ");
   auto slave = binding.getAs<IntegerAttr>("slave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto regions = allocated ? allocated->regions : decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing ClockBridge control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -101,7 +103,7 @@ LogicalResult goldengate::prepareClockBridgeHeader(
       identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 24)
     return reject("invalid ClockBridge widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address = allocated ? UIntType::get(circuit.getContext(), allocated->addressBits) : (decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -209,4 +211,12 @@ LogicalResult goldengate::prepareClockBridgeHeader(
   annotations[outputIndex] = updated.getDictionary(circuit.getContext());
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations));
   return success();
+}
+
+LogicalResult goldengate::prepareClockBridgeHeader(CircuitOp circuit, std::string &error) {
+  return prepareClockBridgeHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedClockBridgeHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareClockBridgeHeaderImpl(circuit,&control,error);
 }

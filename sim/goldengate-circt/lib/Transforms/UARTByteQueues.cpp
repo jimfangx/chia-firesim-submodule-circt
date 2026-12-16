@@ -6,11 +6,14 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addUARTByteQueues(CircuitOp circuit, std::string &error) {
-  constexpr llvm::StringLiteral queueName = "GGUARTByteQueue128";
-  constexpr llvm::StringLiteral wrapperName = "GGUARTQueueWrapper";
+static LogicalResult addUARTByteQueuesOne(CircuitOp circuit, unsigned index, unsigned count,
+    bool validateOnly, std::string &error) {
+  auto queueName = goldengate::indexedUARTName("GGUARTByteQueue128", index);
+  auto wrapperName = index + 1 == count ? std::string("GGUARTQueueWrapper") :
+      "GGUARTQueueWrapper_" + std::to_string(index);
   auto reject = [&](llvm::StringRef reason) { error = reason.str(); return failure(); };
-  if (circuit.getName() != "GGUARTSerialWrapper")
+  if (circuit.getName() != (validateOnly || index == 0 ? std::string("GGUARTSerialWrapper") :
+      "GGUARTQueueWrapper_" + std::to_string(index - 1)))
     return reject("UART byte queues require the active UART serial wrapper");
   FModuleOp inner;
   for (auto &op : circuit.getBodyBlock()->getOperations()) {
@@ -33,13 +36,15 @@ LogicalResult goldengate::addUARTByteQueues(CircuitOp circuit, std::string &erro
     return std::nullopt;
   };
   auto clock = port("hostClock", ClockType::get(context), Direction::In);
-  auto tx = port("uart_tx", token, Direction::Out), rx = port("uart_rx", token, Direction::In);
-  auto reset = port("uart_fifoReset", bit, Direction::Out);
+  auto tx = port(goldengate::indexedUARTName("uart_tx", index), token, Direction::Out), rx = port(goldengate::indexedUARTName("uart_rx", index), token, Direction::In);
+  auto reset = port(goldengate::indexedUARTName("uart_fifoReset", index), bit, Direction::Out);
   if (!clock || !tx || !rx || !reset)
     return reject("UART byte queues need hostClock, TX/RX Decoupled bytes and fifoReset");
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("UART byte queues need an uninstantiated top");
+
+  if (validateOnly) return success();
 
   // Create hardware only after all boundary invariants have been checked.
   Location loc = circuit.getLoc();
@@ -112,7 +117,7 @@ LogicalResult goldengate::addUARTByteQueues(CircuitOp circuit, std::string &erro
   b.create<ConnectOp>(loc, rxfifo.getResult(2), outer(*rx));
   b.create<ConnectOp>(loc, sim.getResult(*rx), rxfifo.getResult(3));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName.str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName;
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute attr) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(attr)) {
@@ -123,7 +128,7 @@ LogicalResult goldengate::addUARTByteQueues(CircuitOp circuit, std::string &erro
       if (ref.consume_front(modulePrefix)) {
         auto name = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (name == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName.str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + wrapperName + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -138,5 +143,16 @@ LogicalResult goldengate::addUARTByteQueues(CircuitOp circuit, std::string &erro
   };
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::addUARTByteQueues(CircuitOp circuit, std::string &error) {
+  unsigned count;
+  if (failed(getUARTBridgeCount(circuit, count, error))) return failure();
+  if (!count) { error = "UART mapping requires enabled constructors"; return failure(); }
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(addUARTByteQueuesOne(circuit, i, count, true, error))) return failure();
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(addUARTByteQueuesOne(circuit, i, count, false, error))) return failure();
   return success();
 }

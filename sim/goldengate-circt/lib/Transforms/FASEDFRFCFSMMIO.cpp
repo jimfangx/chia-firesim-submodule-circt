@@ -5,6 +5,10 @@
 #include "goldengate/FASEDFRFCFSMMIO.h"
 #include "mlir/IR/Builders.h"
 #include "goldengate/FASEDDRAMProfile.h"
+#include "goldengate/FASEDGeometry.h"
+#include "llvm/Support/MathExtras.h"
+#include <array>
+#include <algorithm>
 #include <vector>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -12,7 +16,7 @@ using namespace circt::firrtl;
 llvm::ArrayRef<goldengate::FASEDFRFCFSMMIORegister>
 goldengate::getFASEDFRFCFSMMIORegisters() {
   static const FASEDFRFCFSMMIORegister rows[]{
-      {"transactionQueueDepth", "transactionQueueDepth", "", -1, 32, 8, true},
+      {"transactionQueueDepth", "transactionQueueDepth", "", -1, 3, 8, true},
       {"schedulerWindowSize", "schedulerWindowSize", "", -1, 3, 8, true},
       {"rankPower_0_numACT", "rankPower", "numACT", 0, 32, 0, false},
       {"rankPower_0_numCASW", "rankPower", "numCASW", 0, 32, 0, false},
@@ -169,30 +173,71 @@ goldengate::getFASEDFRFCFSMMIORegisters() {
 }
 
 llvm::ArrayRef<goldengate::FASEDFRFCFSMMIORegister>
-goldengate::getFASEDFRFCFSMMIORegisters(CircuitOp circuit) {
-  static const auto noLLC = [] {
-    std::vector<FASEDFRFCFSMMIORegister> result;
-    for (const auto &r : getFASEDFRFCFSMMIORegisters())
-      if (!StringRef(r.name).starts_with("llc_"))
-        result.push_back(r);
+goldengate::getFASEDFRFCFSMMIORegisters(CircuitOp circuit,DictionaryAttr constructor) {
+  if (isFASEDLatencyPipeLLC(circuit)) {
+    auto geometry=constructor?getFASEDGeometryFromConstructor(constructor,getFASEDConfiguredCapacity(circuit))
+                             :getFASEDGeometry(circuit);
+    if(!validFASEDGeometry(geometry))return {};
+    unsigned capacity=std::min<uint64_t>(32,geometry.maxFlight);
+    // References remain stable across per-model schema queries. The raw edge
+    // remains untouched; effective maxFlight caps the source BaseParams(32,32).
+    static const auto catalogs=[] {
+      std::array<std::vector<FASEDFRFCFSMMIORegister>,32> result;
+      for(unsigned capacity=1;capacity<=32;++capacity) {
+        auto &rows=result[capacity-1];unsigned width=llvm::Log2_64_Ceil(capacity+1);
+        rows={{"writeLatency","writeLatency","",-1,32,30,true},
+              {"readLatency","readLatency","",-1,32,30,true},
+              {"writeMaxReqs","writeMaxReqs","",-1,width,capacity,true},
+              {"readMaxReqs","readMaxReqs","",-1,width,capacity,true}};
+        for(auto stem:{"writeOutstandingHistogram","readOutstandingHistogram"})
+          for(unsigned i=0;i<5;++i)rows.push_back({std::string(stem)+"_"+std::to_string(i),stem,"",int(i),32,0,false});
+        for(auto row:getFASEDFRFCFSMMIORegisters())
+          if(StringRef(row.name).starts_with("llc_")||row.name=="totalWriteBeats"||
+             row.name=="totalReadBeats"||row.name=="totalWrites"||row.name=="totalReads"||
+             row.name=="relaxFunctionalModel"||row.name=="rrespError"||row.name=="brespError")
+            rows.push_back(row);
+      }
+      return result;
+    }();
+    return catalogs[capacity-1];
+  }
+  FASEDDRAMGeometry organization;
+  std::string error;
+  FASEDLLCConfiguration llc;
+  if (failed(getFASEDDRAMGeometry(circuit, organization, error)) ||
+      failed(getFASEDLLCConfiguration(circuit,llc,error))) return {};
+  // Keep references stable for consumers constructing port/driver catalogs.
+  static const auto catalogs = [] {
+    std::array<std::array<std::array<std::vector<FASEDFRFCFSMMIORegister>, 4>, 3>, 2> result;
+    const unsigned sizes[]{33, 34, 36};
+    for(unsigned banked=0;banked<2;++banked)
+     for (unsigned size = 0; size < 3; ++size)
+      for (unsigned profile = 0; profile < 4; ++profile)
+        for (auto row : getFASEDFRFCFSMMIORegisters()) {
+          if (!(profile & 1) && StringRef(row.name).starts_with("llc_")) continue;
+          if (profile < 2 && (row.name == "schedulerWindowSize" || row.name == "transactionQueueDepth")) continue;
+          if (row.name == "rowAddr_mask") {
+            FASEDDRAMGeometry geometry{sizes[size]};
+            row.width = geometry.rowBits();
+            row.initial = geometry.defaultRowMask();
+          }
+          if(row.name=="llc_setBits")row.initial=banked?11:12;
+          result[banked][size][profile].push_back(std::move(row));
+        }
     return result;
   }();
-  static const auto fcfs = [] {
-    std::vector<FASEDFRFCFSMMIORegister> result;
-    for (const auto &r : noLLC)
-      if (r.name != "schedulerWindowSize" && r.name != "transactionQueueDepth")
-        result.push_back(r);
-    return result;
-  }();
-  if (isFASEDFCFS(circuit))
-    return fcfs;
-  return hasFASEDLLC(circuit) ? getFASEDFRFCFSMMIORegisters()
-                              : llvm::ArrayRef<FASEDFRFCFSMMIORegister>(noLLC);
+  unsigned size = organization.sizeBits == 33 ? 0 : organization.sizeBits == 34 ? 1 : 2;
+  unsigned profile = (isFASEDFCFS(circuit) ? 0 : 2) + (hasFASEDLLC(circuit) ? 1 : 0);
+  return catalogs[llc.banks-1][size][profile];
 }
 
 LogicalResult goldengate::materializeFASEDFRFCFSMMIO(CircuitOp circuit,
                                                      FModuleOp &result,
                                                      std::string &error) {
+  FASEDDRAMGeometry organization;
+  FASEDLLCConfiguration llc;
+  if (failed(getFASEDDRAMGeometry(circuit, organization, error)) ||
+      failed(getFASEDLLCConfiguration(circuit,llc,error))) return failure();
   constexpr llvm::StringLiteral name = "GGFASEDFRFCFSMMIO";
   for (auto m : circuit.getOps<FModuleLike>())
     if (m.getModuleName() == name) {

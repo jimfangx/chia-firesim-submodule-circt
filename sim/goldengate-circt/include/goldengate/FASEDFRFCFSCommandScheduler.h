@@ -7,7 +7,7 @@ namespace goldengate {
 // Compose the selected FIFO MAS or FirstReadyFCFSModel scheduler: four rank
 // trackers and refresh arbitration, with one pipelined FIFO head for FCFS or
 // an eight-entry collapsing reference window for FRFCFS.
-// nextBits is decoded metadata {id:4,len:8,isWrite:1,rowAddr:26,bankAddrOH:8,
+// nextBits is decoded metadata {id:4,len:8,isWrite:1,rowAddr:rowBits,bankAddrOH:8,
 // bankAddr:3,rankAddrOH:4,rankAddr:2}. The core computes incoming
 // isReady/mayPRE itself, including broadcasts from commands issued in the
 // enqueue cycle. State/reset advance only on targetFire. The three-bit

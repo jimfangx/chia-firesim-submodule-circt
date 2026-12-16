@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/ModelAnalysis.h"
+#include "goldengate/AnnotationTargetIndex.h"
 #include "goldengate/AnnotationClasses.h"
 #include "llvm/ADT/DenseMap.h"
 #include <algorithm>
@@ -10,7 +11,8 @@ using namespace circt::firrtl;
 
 std::optional<goldengate::ModelPortGroup>
 goldengate::analyzeModelPortGroup(CircuitOp circuit, Annotation annotation,
-                                 std::string &error) {
+                                 std::string &error,
+                                 AnnotationTargetIndex *targets) {
   auto name = annotation.getMember<mlir::StringAttr>("localName");
   auto portTargets = annotation.getMember<mlir::ArrayAttr>("ports");
   if (!name || !portTargets || portTargets.empty()) {
@@ -27,7 +29,8 @@ goldengate::analyzeModelPortGroup(CircuitOp circuit, Annotation annotation,
       error = "channel port target is not a string";
       return std::nullopt;
     }
-    auto target = resolveAnnotationTarget(circuit, spelling.getValue(), error);
+    auto target = targets ? targets->resolve(spelling.getValue(), error)
+                          : resolveAnnotationTarget(circuit, spelling.getValue(), error);
     if (!target || !target->port) {
       if (error.empty()) error = "channel target is not a module port";
       return std::nullopt;
@@ -47,7 +50,8 @@ goldengate::analyzeModelPortGroup(CircuitOp circuit, Annotation annotation,
   }
   group.direction = *direction;
   if (auto clock = annotation.getMember<mlir::StringAttr>("clockPort")) {
-    auto target = resolveAnnotationTarget(circuit, clock.getValue(), error);
+    auto target = targets ? targets->resolve(clock.getValue(), error)
+                          : resolveAnnotationTarget(circuit, clock.getValue(), error);
     if (!target || !target->port || target->module != group.module) {
       if (error.empty()) error = "invalid channel clock port target";
       return std::nullopt;
@@ -238,17 +242,18 @@ goldengate::PreparedFAMEAnalysis::create(CircuitOp circuit, std::string &error) 
   auto impl = std::make_unique<Impl>();
   impl->circuit = circuit;
   impl->hierarchy = std::move(*hierarchy);
+  AnnotationTargetIndex targets(circuit);
   for (auto attr : raw) {
     Annotation annotation(attr);
     if (!annotation.isClass(AnnotationClasses::ChannelPorts)) continue;
-    auto group = analyzeModelPortGroup(circuit, annotation, error);
+    auto group = analyzeModelPortGroup(circuit, annotation, error, &targets);
     if (!group) return nullptr;
     impl->groups.push_back(std::move(*group));
   }
   for (auto attr : raw) {
     Annotation annotation(attr);
     if (!annotation.isClass(AnnotationClasses::ChannelConnection)) continue;
-    auto channel = analyzeChannelConnection(circuit, annotation, error);
+    auto channel = analyzeChannelConnection(circuit, annotation, error, &targets);
     if (!channel) return nullptr;
     impl->channels.push_back(std::move(*channel));
   }

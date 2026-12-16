@@ -8,6 +8,7 @@
 #include "goldengate/TargetUtils.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
 #include "mlir/IR/Builders.h"
+#include "PeekPokeMultiPortBinding.h"
 #include <functional>
 
 using namespace mlir;
@@ -19,8 +20,14 @@ LogicalResult goldengate::addPeekPokeCycleEngine(CircuitOp circuit,
   constexpr llvm::StringLiteral wrapperName = "GGPeekPokeCycleWrapper";
   constexpr llvm::StringLiteral controlName = "peekPokeBridge_cycle";
   auto reject = [&](llvm::StringRef reason) { error = reason.str(); return failure(); };
-  if (circuit.getName() != "GGUARTBridgeControlWrapper")
-    return reject("PeekPoke cycle engine requires the active UART control wrapper");
+  auto uartRaw = circuit->getAttr("goldengate.uartEnabled");
+  auto uartEnabled = dyn_cast_or_null<BoolAttr>(uartRaw);
+  if (uartRaw && !uartEnabled)
+    return reject("PeekPoke UART selection must be Boolean");
+  bool withoutUART = uartEnabled && !uartEnabled.getValue();
+  if (circuit.getName() != (withoutUART ? "GGResetPulseBridgeControlWrapper"
+                                      : "GGUARTBridgeControlWrapper"))
+    return reject("PeekPoke cycle engine requires the active UART control wrapper or explicitly UART-disabled ResetPulse boundary");
   FModuleOp inner;
   for (auto &op : circuit.getBodyBlock()->getOperations()) {
     auto module = dyn_cast<FModuleLike>(&op);
@@ -31,6 +38,14 @@ LogicalResult goldengate::addPeekPokeCycleEngine(CircuitOp circuit,
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("PeekPoke cycle engine requires a top and retained annotations");
+  if (withoutUART)
+    for (auto attr : raw) {
+      Annotation anno(attr);
+      if (anno.isClass(AnnotationClasses::BridgeIO) &&
+          anno.getMember<StringAttr>("widgetClass") ==
+              "firechip.goldengateimplementations.UARTBridgeModule")
+        return reject("UART-disabled boundary retains a UART constructor");
+    }
   DictionaryAttr bridge, channel;
   unsigned bridgeIndex = 0, channelIndex = 0;
   for (auto [i, attr] : llvm::enumerate(raw)) {
@@ -51,6 +66,12 @@ LogicalResult goldengate::addPeekPokeCycleEngine(CircuitOp circuit,
   auto type = poke ? poke.getAs<DictionaryAttr>("tpe") : DictionaryAttr();
   auto mapping = bridge.getAs<DictionaryAttr>("channelMapping");
   auto channelName = mapping ? mapping.getAs<StringAttr>("reset") : StringAttr();
+  if ((pokes && pokes.size() != 1) || (peeks && !peeks.empty()) ||
+      (maximum && maximum.getInt() > 2) ||
+      (poke && poke.getAs<StringAttr>("name") && poke.getAs<StringAttr>("name") != "reset") ||
+      (type && type.getAs<StringAttr>("typeString") && type.getAs<StringAttr>("typeString") != "UInt") ||
+      (width && width.getInt() > 1))
+    return bindMultiPortPeekPoke(circuit, inner, raw, bridge, bridgeIndex, error);
   // This stage implements the Rocket constructor. More channels need the
   // reduction across their decoupling flags, rather than a single flag.
   if (!key || key.getAs<StringAttr>("class") != "firesim.lib.bridges.PeekPokeKey" ||

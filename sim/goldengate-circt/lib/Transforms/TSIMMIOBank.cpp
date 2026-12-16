@@ -11,15 +11,14 @@
 // No analyses required/preserved. Create FIRRTL bank operations, then attach
 // exactly once through a wrapper. Combined API retains atomic failure behavior.
 #include "goldengate/TSIMMIOBank.h"
+#include "goldengate/TSITokenEngine.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
 namespace {
-constexpr llvm::StringLiteral bankName = "GGTSIMMIOBank";
-constexpr llvm::StringLiteral wrapperName = "GGTSIMMIOWrapper";
-constexpr llvm::StringLiteral controlName = "tsiBridge_mcr";
+
 SmallVector<PortInfo> tsiBankPorts(MLIRContext *ctx) {
   OpBuilder b(ctx);
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); };
@@ -38,12 +37,14 @@ SmallVector<PortInfo> tsiBankPorts(MLIRContext *ctx) {
       {b.getStringAttr("control"), control, Direction::In},
       {b.getStringAttr("mcr"), mcr, Direction::Out}};
 }
-LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
+LogicalResult attachmentTop(CircuitOp circuit, unsigned index, unsigned count, bool initial, FModuleOp &inner,
     std::optional<unsigned> &clock, std::optional<unsigned> &reset,
     std::optional<unsigned> &input, std::optional<unsigned> &output,
     std::optional<unsigned> &scheduler, std::string &error) {
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGTSIWordQueuesWrapper")
+  auto wrapperName=index+1==count?std::string("GGTSIMMIOWrapper"):"GGTSIMMIOWrapper_"+std::to_string(index);
+  auto controlName=goldengate::indexedTSIName("tsiBridge_mcr",index);
+  if (circuit.getName() != (initial || index==0?std::string("GGTSIWordQueuesWrapper"):"GGTSIMMIOWrapper_"+std::to_string(index-1)))
     return reject("TSI MMIO requires the active TSI word queue wrapper");
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getName() == wrapperName) return reject("TSI MMIO wrapper already exists");
@@ -57,9 +58,9 @@ LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
     if (p.name == controlName) return reject("TSI decoded MCR port already exists");
     if (p.name == "hostClock" && isa<ClockType>(p.type) && p.direction == Direction::In) clock = i;
     if (p.name == "hostReset" && p.type == bit && p.direction == Direction::In) reset = i;
-    if (p.name == "tsi_in_enq" && p.type == wordToken && p.direction == Direction::In) input = i;
-    if (p.name == "tsi_out_deq" && p.type == wordToken && p.direction == Direction::Out) output = i;
-    if (p.name == "tsi_control" && p.type == control && p.direction == Direction::Out) scheduler = i;
+    if (p.name == goldengate::indexedTSIName("tsi_in_enq",index) && p.type == wordToken && p.direction == Direction::In) input = i;
+    if (p.name == goldengate::indexedTSIName("tsi_out_deq",index) && p.type == wordToken && p.direction == Direction::Out) output = i;
+    if (p.name == goldengate::indexedTSIName("tsi_control",index) && p.type == control && p.direction == Direction::Out) scheduler = i;
   }
   if (!clock || !reset || !input || !output || !scheduler)
     return reject("TSI MMIO needs hostClock/hostReset and Decoupled word queues and scheduler control");
@@ -71,8 +72,9 @@ LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
 }
 } // namespace
 
-LogicalResult goldengate::materializeTSIMMIOBank(CircuitOp circuit,
+static LogicalResult materializeTSIMMIOBankOne(CircuitOp circuit, unsigned index, unsigned count,
     FModuleOp &result, std::string &error) {
+  auto bankName=goldengate::indexedTSIName("GGTSIMMIOBank",index);
   for (auto module : circuit.getOps<FModuleLike>())
     if (module.getName() == bankName) {
       error = "TSI MMIO bank module already exists";
@@ -94,6 +96,7 @@ LogicalResult goldengate::materializeTSIMMIOBank(CircuitOp circuit,
         b.getNamedAttr("offset", b.getI32IntegerAttr(4 * i)),
         b.getNamedAttr("readable", b.getBoolAttr(true)), b.getNamedAttr("writeable", b.getBoolAttr(true))}));
   bank->setAttr("goldengate.mmioRegisters", b.getArrayAttr(registers));
+  if(count>1)bank->setAttr("goldengate.tsiIndex",b.getI32IntegerAttr(index));
   b.setInsertionPointToStart(bank.getBodyBlock());
   auto arg = [&](unsigned i) { return bank.getBodyBlock()->getArgument(i); };
   auto field = [&](Value v, llvm::StringRef n) -> Value { return b.create<SubfieldOp>(loc, v, n); };
@@ -126,11 +129,15 @@ LogicalResult goldengate::materializeTSIMMIOBank(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::attachTSIMMIOBank(CircuitOp circuit,
-    FModuleOp bank, std::string &error) {
+static LogicalResult attachTSIMMIOBankOne(CircuitOp circuit, FModuleOp bank,
+    unsigned index, unsigned count, bool validateOnly, std::string &error) {
+  auto bankStorage=goldengate::indexedTSIName("GGTSIMMIOBank",index);
+  auto wrapperStorage=index+1==count?std::string("GGTSIMMIOWrapper"):"GGTSIMMIOWrapper_"+std::to_string(index);
+  auto controlStorage=goldengate::indexedTSIName("tsiBridge_mcr",index);
+  llvm::StringRef bankName=bankStorage,wrapperName=wrapperStorage,controlName=controlStorage;
   FModuleOp inner;
   std::optional<unsigned> clock, reset, input, output, scheduler;
-  if (failed(attachmentTop(circuit, inner, clock, reset, input, output, scheduler, error)))
+  if (failed(attachmentTop(circuit,index,count,validateOnly,inner,clock,reset,input,output,scheduler,error)))
     return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
   if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
@@ -146,6 +153,7 @@ LogicalResult goldengate::attachTSIMMIOBank(CircuitOp circuit,
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == bank.getName(); });
   if (used) return reject("TSI MMIO attachment requires an uninstantiated bank");
+  if(validateOnly)return success();
   auto mcr = expected[5].type;
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   auto connect = [&](Value dest, Value src) { b.create<StrictConnectOp>(loc, dest, src); };
@@ -195,11 +203,45 @@ LogicalResult goldengate::attachTSIMMIOBank(CircuitOp circuit,
   return success();
 }
 
+
+LogicalResult goldengate::materializeTSIMMIOBank(CircuitOp circuit,
+    FModuleOp &result, std::string &error) {
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI MMIO requires an enabled bridge";return failure();}
+  for(unsigned i=0;i<count;++i)for(auto m:circuit.getOps<FModuleLike>())
+    if(m.getModuleName()==indexedTSIName("GGTSIMMIOBank",i)) {
+      error="TSI MMIO bank module already exists";return failure();
+    }
+  FModuleOp first;
+  for(unsigned i=0;i<count;++i) {
+    FModuleOp bank;if(failed(materializeTSIMMIOBankOne(circuit,i,count,bank,error)))return failure();
+    if(!i)first=bank;
+  }
+  result=first;return success();
+}
+LogicalResult goldengate::attachTSIMMIOBank(CircuitOp circuit,
+    FModuleOp first, std::string &error) {
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI MMIO requires an enabled bridge";return failure();}
+  SmallVector<FModuleOp> banks;
+  for(unsigned i=0;i<count;++i) {
+    FModuleOp bank;
+    for(auto m:circuit.getOps<FModuleOp>())if(m.getName()==indexedTSIName("GGTSIMMIOBank",i))bank=m;
+    if(!i && first!=bank){error="TSI MMIO attachment requires its materialized bank in this circuit";return failure();}
+    if(failed(attachTSIMMIOBankOne(circuit,bank,i,count,true,error)))return failure();
+    banks.push_back(bank);
+  }
+  for(unsigned i=0;i<count;++i)if(failed(attachTSIMMIOBankOne(circuit,banks[i],i,count,false,error)))return failure();
+  return success();
+}
 LogicalResult goldengate::addTSIMMIOBank(CircuitOp circuit, std::string &error) {
-  FModuleOp inner, bank;
-  std::optional<unsigned> clock, reset, input, output, scheduler;
-  // Preflight the top before constructing a bank to preserve atomic rejection.
-  if (failed(attachmentTop(circuit, inner, clock, reset, input, output, scheduler, error)) ||
-      failed(materializeTSIMMIOBank(circuit, bank, error))) return failure();
-  return attachTSIMMIOBank(circuit, bank, error);
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI MMIO requires an enabled bridge";return failure();}
+  for(unsigned i=0;i<count;++i) {
+    FModuleOp inner;std::optional<unsigned> clock,reset,input,output,scheduler;
+    if(failed(attachmentTop(circuit,i,count,true,inner,clock,reset,input,output,scheduler,error)))return failure();
+  }
+  FModuleOp bank;
+  if(failed(materializeTSIMMIOBank(circuit,bank,error)))return failure();
+  return attachTSIMMIOBank(circuit,bank,error);
 }

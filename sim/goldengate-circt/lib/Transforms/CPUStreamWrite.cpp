@@ -14,6 +14,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 #include <limits>
 using namespace mlir;
@@ -21,6 +22,9 @@ using namespace circt::firrtl;
 
 LogicalResult goldengate::addCPUStreamWrite(
     CircuitOp circuit, ArrayRef<CPUStreamSourcePort> sinks, std::string &error) {
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   constexpr llvm::StringLiteral helperName = "GGCPUStreamWrite";
   constexpr llvm::StringLiteral wrapperName = "GGCPUStreamWriteWrapper";
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
@@ -87,12 +91,12 @@ LogicalResult goldengate::addCPUStreamWrite(
     helperPorts.push_back({b.getStringAttr(n), uint(w), d});
   };
   append("aw_ready", 1, Direction::Out); append("aw_valid", 1, Direction::In);
-  append("aw_bits_id", 16, Direction::In); append("aw_bits_addr", 64, Direction::In);
+  append("aw_bits_id", cpuIDBits, Direction::In); append("aw_bits_addr", 64, Direction::In);
   append("aw_bits_len", 8, Direction::In); append("aw_bits_size", 3, Direction::In);
   append("w_ready", 1, Direction::Out); append("w_valid", 1, Direction::In);
-  append("w_bits_data", 512, Direction::In); append("w_bits_strb", 64, Direction::In);
+  append("w_bits_data", cpuDataBits, Direction::In); append("w_bits_strb", cpuDataBits / 8, Direction::In);
   append("b_ready", 1, Direction::In); append("b_valid", 1, Direction::Out);
-  append("b_bits_id", 16, Direction::Out); append("b_bits_resp", 2, Direction::Out);
+  append("b_bits_id", cpuIDBits, Direction::Out); append("b_bits_resp", 2, Direction::Out);
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto helper = b.create<FModuleOp>(loc, b.getStringAttr(helperName), ConventionAttr::get(context, Convention::Internal), helperPorts);
   b.setInsertionPointToStart(helper.getBodyBlock());
@@ -112,7 +116,64 @@ LogicalResult goldengate::addCPUStreamWrite(
     return b.create<BitsPrimOp>(loc, v, hi, lo);
   };
   auto neg = [&](Value v) -> Value { return b.create<NotPrimOp>(loc, v); };
-  for (unsigned i = 0; i < sinks.size(); ++i) {
+  if (cpuDataBits < 512) {
+    unsigned slices = 512 / cpuDataBits;
+    unsigned sliceBits = llvm::Log2_32(slices);
+    for (unsigned i = 0; i < sinks.size(); ++i) {
+      auto name = [&](StringRef base) {
+        return sinks.size() == 1 ? base.str() : base.str() + "_" + std::to_string(i);
+      };
+      auto reg = [&](unsigned width, StringRef base) -> Value {
+        return b.create<RegResetOp>(loc, uint(width), arg(0), arg(1),
+            constant(width, 0), name(base)).getResult();
+      };
+      Value beats = reg(9, "writeBeatCounter");
+      Value slice = reg(sliceBits, "narrow_beats");
+      Value finalSlice = b.create<EQPrimOp>(loc, slice, constant(sliceBits, slices - 1));
+      Value grant = b.create<EQPrimOp>(loc, bits(axi(3), 63, addressSpaceBits),
+          constant(64 - addressSpaceBits, i));
+      Value last = b.create<EQPrimOp>(loc, beats, b.create<PadPrimOp>(loc, axi(4), 9));
+      Value narrowReady = mux(finalSlice, field(arg(2 + i), "ready"), constant(1, 1));
+      Value inputValid = both(grant, both(axi(1), both(axi(7), axi(10))));
+      Value fire = both(inputValid, narrowReady);
+      Value selectedWReady = both(grant, both(axi(1), both(axi(10), narrowReady)));
+      Value selectedAWReady = both(grant, both(axi(7), both(axi(10), both(narrowReady, last))));
+      Value selectedBValid = both(grant, both(axi(1), both(axi(7), both(narrowReady, last))));
+      wReady = b.create<OrPrimOp>(loc, wReady, selectedWReady);
+      awReady = b.create<OrPrimOp>(loc, awReady, selectedAWReady);
+      bValid = b.create<OrPrimOp>(loc, bValid, selectedBValid);
+      SmallVector<Value> stored;
+      for (unsigned n = 0; n + 1 < slices; ++n) {
+        Value data = b.create<RegOp>(loc, uint(cpuDataBits), arg(0),
+            name("narrow_data_" + std::to_string(n))).getResult();
+        connect(data, mux(both(fire, b.create<EQPrimOp>(loc, slice,
+            constant(sliceBits, n))), axi(8), data));
+        stored.push_back(data);
+      }
+      Value payload = stored.front();
+      for (Value data : ArrayRef<Value>(stored).drop_front())
+        payload = b.create<CatPrimOp>(loc, data, payload);
+      payload = b.create<CatPrimOp>(loc, axi(8), payload);
+      connect(field(arg(2 + i), "valid"), both(finalSlice, inputValid));
+      connect(field(arg(2 + i), "bits"), payload);
+      Value nextBeat = mux(last, constant(9, 0), bits(
+          b.create<AddPrimOp>(loc, beats, constant(9, 1)), 8, 0));
+      connect(beats, mux(fire, nextBeat, beats));
+      Value nextSlice = mux(finalSlice, constant(sliceBits, 0), bits(
+          b.create<AddPrimOp>(loc, slice, constant(sliceBits, 1)), sliceBits - 1, 0));
+      connect(slice, mux(fire, nextSlice, slice));
+    }
+    auto assertValid = [&](unsigned valid, Value predicate, StringRef message) {
+      Value permitted = b.create<OrPrimOp>(loc, neg(axi(valid)), predicate);
+      b.create<AssertOp>(loc, arg(0), permitted, neg(arg(1)), message, ValueRange{}, "");
+    };
+    assertValid(1, b.create<EQPrimOp>(loc, axi(5),
+        constant(3, llvm::Log2_32(cpuDataBits / 8))),
+        "CPUManagedStreamEngine write beat size differs from its platform");
+    assertValid(7, b.create<EQPrimOp>(loc, axi(9),
+        constant(cpuDataBits / 8, (uint64_t(1) << (cpuDataBits / 8)) - 1)),
+        "CPUManagedStreamEngine requires all write strobes");
+  } else for (unsigned i = 0; i < sinks.size(); ++i) {
     auto stateName = [&](StringRef name) {
       return sinks.size() == 1 ? name.str() : name.str() + "_" + std::to_string(i);
     };

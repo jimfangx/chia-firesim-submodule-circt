@@ -17,6 +17,7 @@
 //   backpressure follows only the selected sink; AR/R remain separate.
 #include "goldengate/HostMemoryWriteResponses.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 #include <map>
@@ -25,6 +26,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::routeHostMemoryWriteResponses(CircuitOp circuit,
                                                         std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr StringLiteral oldName="GGHostMemoryWriteWrapper";
   constexpr StringLiteral newName="GGHostMemoryWriteResponseWrapper";
   constexpr StringLiteral helperName="GGHostMemoryWriteResponseRouter";
@@ -37,7 +40,7 @@ LogicalResult goldengate::routeHostMemoryWriteResponses(CircuitOp circuit,
     if(n==oldName)inner=f;
     if(n=="GGHostMemoryWriteArbiter")arbiter=f;
     if(auto key=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(key.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+      if(goldengate::getFASEDEffectiveEdge(circuit, key)){engine=f;++engines;}
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(circuit.getName()!=oldName||!inner||!arbiter||!engine||engines!=1||!raw)
@@ -55,9 +58,9 @@ LogicalResult goldengate::routeHostMemoryWriteResponses(CircuitOp circuit,
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
     return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   if (engine.getName() != "GGFASEDTokenEngine" ||
-      !has(widths, "addrBits", 35) ||
+      !has(widths, "addrBits", goldengate::getFASEDGeometry(circuit).addrBits) ||
       !validFASEDGeometry(getFASEDGeometry(circuit)) ||
       !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
@@ -70,7 +73,7 @@ LogicalResult goldengate::routeHostMemoryWriteResponses(CircuitOp circuit,
       {b.getStringAttr("valid"),false,uint(1)},{b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
   auto address=[&](unsigned id){return token({{"id",id},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
-    {"burst",2},{"size",3},{"len",8},{"addr",34}});};
+    {"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});};
   auto data=token({{"strb",8},{"last",1},{"data",64}});
   auto response=[&](unsigned id){return token({{"id",id},{"resp",2}});};
   auto write=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address(5)},{b.getStringAttr("w"),false,data}});

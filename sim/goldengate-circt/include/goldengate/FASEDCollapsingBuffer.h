@@ -7,7 +7,7 @@ namespace goldengate {
 // Eight-entry selected FRFCFS request buffer (Util.scala CollapsingBuffer).
 // Ports: clock/reset/targetFire, enqValid/enqReady/enqBits, entries/updates,
 // programmableDepth: UInt<4>. Each entry is valid plus bits containing
-// id:4,len:8,isWrite:1,rowAddr:26,bankAddrOH:8,bankAddr:3,rankAddrOH:4,
+// id:4,len:8,isWrite:1,rowAddr:rowBits,bankAddrOH:8,bankAddr:3,rankAddrOH:4,
 // rankAddr:2,isReady:1,mayPRE:1. The request fields flatten xaction metadata.
 // Updates must be driven to entries by default, as in the Scala companion.
 // State and synchronous valid reset advance only on targetFire; bits are

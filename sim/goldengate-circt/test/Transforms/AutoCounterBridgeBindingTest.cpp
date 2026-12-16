@@ -28,7 +28,7 @@ struct Fixture {
     DefaultTimingManager timer;auto scope=timer.getRootScope();FIRParserOptions options;options.numAnnotationFiles=1;
     root=importFIRFile(manager,&ctx,scope,options);require(bool(root),"fixture import");
     circuit=*root->getOps<CircuitOp>().begin();std::string error;
-    require(succeeded(goldengate::materializeAutoCounterBridgeHosts(circuit,width,12,hosts,error)),error);
+    require(succeeded(goldengate::materializeAutoCounterBridgeHosts(circuit,width,width==12?1:12,hosts,error)),error);
     require(hosts.size()==2,"fixture constructor count");
   }
 };
@@ -39,7 +39,16 @@ void rewrite(Fixture &f,unsigned index,StringRef field,Attribute value) {
 }
 void positive(MLIRContext &ctx,StringRef path,unsigned width,const char *output) {
   Fixture f(ctx,path,width);std::string error;auto oldTop=*f.circuit.getOps<FModuleOp>().begin();auto arg=oldTop.getArgument(0);
+  Builder literalBuilder(&ctx);
+  auto original=f.circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  SmallVector<Attribute> kept(original.begin(),original.end());
+  auto literal=literalBuilder.getDictionaryAttr({literalBuilder.getNamedAttr("class",literalBuilder.getStringAttr("test.Literal")),
+      literalBuilder.getNamedAttr("name",literalBuilder.getStringAttr("~Top|Top>literal name")),
+      literalBuilder.getNamedAttr("body",literalBuilder.getStringAttr("~Top|Top>literal body"))});
+  kept.push_back(literal);f.circuit->setAttr("rawAnnotations",literalBuilder.getArrayAttr(kept));
   require(succeeded(goldengate::bindAutoCounterBridgeHosts(f.circuit,f.hosts,error)),error);
+  require(f.circuit->getAttrOfType<ArrayAttr>("rawAnnotations")[kept.size()-1]==literal,
+      "counter binding changed literal annotation strings");
   require(succeeded(verify(*f.root)),"bound circuit verification");
   require(f.circuit.getName()=="GGAutoCounterBridgeHostWrapper"&&oldTop.getArgument(0)==arg,"top transition or SSA preservation");
   FModuleOp wrapper;for(auto m:f.circuit.getOps<FModuleOp>())if(m.getName()==f.circuit.getName())wrapper=m;
@@ -115,6 +124,6 @@ void negative(MLIRContext &ctx,StringRef path) {
 }
 }
 int main(int argc,char **argv) {
- try {require(argc==2||argc==3,"usage fixture-basename [output.mlir]");MLIRContext ctx;ctx.getOrLoadDialect<FIRRTLDialect>();ctx.getOrLoadDialect<circt::hw::HWDialect>();positive(ctx,argv[1],25,nullptr);positive(ctx,argv[1],32,argc==3?argv[2]:nullptr);negative(ctx,argv[1]);llvm::outs()<<"PASS constructor-ordered two-widget CSV host-token binding, independent rational clocks, F1/F2 AXI and retained metadata\n";}
+ try {require(argc==2||argc==3,"usage fixture-basename [output.mlir]");MLIRContext ctx;ctx.getOrLoadDialect<FIRRTLDialect>();ctx.getOrLoadDialect<circt::hw::HWDialect>();positive(ctx,argv[1],12,nullptr);positive(ctx,argv[1],25,nullptr);positive(ctx,argv[1],32,argc==3?argv[2]:nullptr);negative(ctx,argv[1]);llvm::outs()<<"PASS constructor-ordered two-widget CSV host-token binding, independent rational clocks, F1/F2 AXI and retained metadata\n";}
  catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}return 0;
 }

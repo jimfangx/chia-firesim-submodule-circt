@@ -7,6 +7,7 @@
 // AR and responses retain their existing boundaries for subsequent porting.
 #include "goldengate/HostMemoryWriteArbiter.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 #include <map>
@@ -16,6 +17,12 @@ using namespace circt::firrtl;
 
 LogicalResult goldengate::addHostMemoryWriteArbiter(CircuitOp circuit,
                                                    std::string &error) {
+  for(auto module:circuit.getOps<FModuleOp>())if(module.getName().starts_with("GGFASEDTokenEngine_")) {
+    error="multiple FASED host-memory source arbitration is unsupported";return failure();
+  }
+
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   const StringRef oldName=circuit.getName();
   const bool printBoundary=oldName=="GGPrintLoadMemWrapper";
   if(!printBoundary&&oldName!="GGFASEDAddressTranslationWrapper") {
@@ -37,13 +44,13 @@ LogicalResult goldengate::addHostMemoryWriteArbiter(CircuitOp circuit,
     if(n=="GGPrintLoadMemEngine")loadmemEngine=f;
     if(n=="GGFASEDHostMemoryBuffer")buffer=f;
     if(auto key=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(key.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+      if(goldengate::getFASEDEffectiveEdge(circuit, key)){engine=f;++engines;}
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(circuit.getName()!=oldName||!inner||!buffer||!engine||engines!=1||!raw)
     return reject("host memory write arbiter requires the buffered translation top and annotations");
   auto key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   // These host stages retain the same hardware for selected idReuse 1/2.
   // The deinterleaver uses eight beats per ID, independent of per-ID flight;
   // buffers and source arbitration retain their fixed depths. Validate every
@@ -57,7 +64,7 @@ LogicalResult goldengate::addHostMemoryWriteArbiter(CircuitOp circuit,
     return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
   if (engine.getName() != "GGFASEDTokenEngine" ||
-      !has(widths, "addrBits", 35) ||
+      !has(widths, "addrBits", goldengate::getFASEDGeometry(circuit).addrBits) ||
       !validFASEDGeometry(getFASEDGeometry(circuit)) ||
       !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
@@ -70,11 +77,11 @@ LogicalResult goldengate::addHostMemoryWriteArbiter(CircuitOp circuit,
       {b.getStringAttr("valid"),false,uint(1)},{b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
   auto address=[&](unsigned id){return token({{"id",id},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
-    {"burst",2},{"size",3},{"len",8},{"addr",34}});};
+    {"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});};
   auto data=token({{"strb",8},{"last",1},{"data",64}});
   auto write=[&](unsigned id){return BundleType::get(ctx,{{b.getStringAttr("aw"),false,address(id)},
     {b.getStringAttr("w"),false,data}});};
-  auto load=BundleType::get(ctx,{{b.getStringAttr("aw"),false,token({{"len",8},{"addr",34}})},
+  auto load=BundleType::get(ctx,{{b.getStringAttr("aw"),false,token({{"len",8},{"addr",hostAddrBits}})},
     {b.getStringAttr("w"),false,token({{"last",1},{"data",64}})}});
   auto rest=BundleType::get(ctx,{{b.getStringAttr("b"),true,token({{"id",4},{"resp",2}})},
     {b.getStringAttr("ar"),false,address(4)},
@@ -99,7 +106,7 @@ LogicalResult goldengate::addHostMemoryWriteArbiter(CircuitOp circuit,
   consumed.insert("fased_host_mem");
   struct Leaf {const char *name;unsigned width;Direction direction;};
   const Leaf ls[]{{"aw_ready",1,Direction::In},{"aw_valid",1,Direction::Out},
-    {"aw_bits_addr",34,Direction::Out},{"aw_bits_len",8,Direction::Out},
+    {"aw_bits_addr",hostAddrBits,Direction::Out},{"aw_bits_len",8,Direction::Out},
     {"w_ready",1,Direction::In},{"w_valid",1,Direction::Out},
     {"w_bits_data",64,Direction::Out},{"w_bits_last",1,Direction::Out}};
   for(auto l:ls) {

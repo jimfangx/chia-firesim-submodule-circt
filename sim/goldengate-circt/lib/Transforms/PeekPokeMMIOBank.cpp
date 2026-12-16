@@ -4,6 +4,7 @@
 // Nasti transport and driver collateral remain subsequent stages.
 #include "goldengate/PeekPokeCycleEngine.h"
 #include "mlir/IR/Builders.h"
+#include "PeekPokeMultiPortBankBinding.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -24,6 +25,9 @@ LogicalResult goldengate::addPeekPokeMMIOBank(CircuitOp circuit, std::string &er
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("PeekPoke MMIO needs a top and retained annotations");
+  for (auto module : circuit.getOps<FModuleOp>())
+    if (module.getName() == "GGPeekPokeCycleEngine" && module->hasAttr("goldengate.peekPokeMultiPort"))
+      return attachMultiPortPeekPokeBank(circuit, inner, module, raw, error);
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned width) { return UIntType::get(ctx, width, false); };
   auto bit = uint(1);

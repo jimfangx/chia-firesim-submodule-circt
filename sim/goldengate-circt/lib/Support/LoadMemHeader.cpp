@@ -1,3 +1,4 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Oracle: LoadMem.scala.genHeader and Widget.genConstructor.
 // Requires a unique live bank and matching control read/write allocation.
@@ -7,6 +8,7 @@
 #include "goldengate/AnnotationClasses.h"
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseSet.h"
@@ -16,8 +18,13 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareLoadMemHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult prepareLoadMemHeaderImpl(
+    CircuitOp circuit, const goldengate::detail::AllocatedWidgetHeaderControl *allocated, std::string &error) {
+  using namespace goldengate;
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
+  HostMemoryPlatformGeometry memoryGeometry;
+  if(failed(getHostMemoryPlatformGeometry(circuit,memoryGeometry,error)))return failure();
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("LoadMem header needs retained annotations");
@@ -64,7 +71,7 @@ LogicalResult goldengate::prepareLoadMemHeader(
   auto decoder = liveModule("GGControlAddressDecode");
   auto writes = liveModule("GGControlWidgetWriteWrapper");
   auto reads = liveModule("GGControlReadDispatchWrapper");
-  if (!bank || !decoder || !writes || !reads)
+  if (!bank || (!allocated && (!decoder || !writes || !reads)))
     return reject("LoadMem bank, decoder and read/write bindings need unique live instance paths");
   auto findBinding = [&](FModuleOp module, StringRef attribute) -> DictionaryAttr {
     auto bindings = module->getAttrOfType<ArrayAttr>(attribute);
@@ -79,11 +86,11 @@ LogicalResult goldengate::prepareLoadMemHeader(
     }
     return found;
   };
-  auto binding = findBinding(writes, "goldengate.controlWriteBindings");
-  if (!binding || binding != findBinding(reads, "goldengate.controlReadBindings"))
+  auto binding = allocated ? allocated->binding("loadmem_ctrl") : findBinding(writes, "goldengate.controlWriteBindings");
+  if (!binding || (!allocated && binding != findBinding(reads, "goldengate.controlReadBindings")))
     return reject("LoadMem read and write control identities differ");
   auto slave = binding.getAs<IntegerAttr>("slave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto regions = allocated ? allocated->regions : decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing LoadMem control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -97,7 +104,7 @@ LogicalResult goldengate::prepareLoadMemHeader(
       identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 36)
     return reject("invalid LoadMem widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address = allocated ? UIntType::get(circuit.getContext(), allocated->addressBits) : (decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -151,11 +158,11 @@ LogicalResult goldengate::prepareLoadMemHeader(
   if (controlBits != 32 || !memoryBits || memoryBits % controlBits ||
       portWidth(unpack, 4) != memoryBits || portWidth(unpack, 7) != controlBits ||
       portWidth(writer, 16) != memoryBits || portWidth(writer, 12) != portWidth(requests, 15) ||
-      portWidth(writer, 12) != 34)
+      portWidth(writer, 12) != hostAddrBits)
     return reject("LoadMem driver chunk count needs matching typed memory and control beats");
   // The constructor passes conf_target.mem, which is emitted from FPGATop.
   // Its physical memory payload must agree with the LoadMem FIFO chunk count.
-  auto platform = liveModule("FPGATop");
+  auto platform = liveModule(allocated && !allocated->memoryInterface.empty() ? allocated->memoryInterface : "FPGATop");
   Type memory;
   if (platform) for (auto port : platform.getPorts())
     if (port.name == "mem_0" && port.direction == Direction::Out) memory=port.type;
@@ -170,8 +177,8 @@ LogicalResult goldengate::prepareLoadMemHeader(
   };
   if (!platform || memoryWidth({"w","bits","data"}) != memoryBits ||
       memoryWidth({"r","bits","data"}) != memoryBits ||
-      memoryWidth({"aw","bits","addr"}) != portWidth(writer,12) ||
-      memoryWidth({"ar","bits","addr"}) != portWidth(requests,15))
+      memoryWidth({"aw","bits","addr"}) != memoryGeometry.addressBits ||
+      memoryWidth({"ar","bits","addr"}) != memoryGeometry.addressBits)
     return reject("LoadMem constructor memory config differs from the live platform interface");
   for (auto pair : {std::make_pair(pack, false), std::make_pair(unpack, true)}) {
     auto input = pair.first->getAttrOfType<IntegerAttr>("goldengate.inputWidth");
@@ -376,18 +383,22 @@ LogicalResult goldengate::prepareLoadMemHeader(
     auto mux = next ? next.getDefiningOp<MuxPrimOp>() : MuxPrimOp();
     if (!mux || mux.getSel() != valid || mux.getLow() != reg.getResult()) return {};
     Value write = mux.getHigh();
-    if (width != controlBits) {
+    if (!width) {
+      auto tail=write.getDefiningOp<TailPrimOp>();
+      if(!tail||tail.getAmount()!=controlBits)return {};
+      write=tail.getInput();
+    } else if (width != controlBits) {
       auto slice = write.getDefiningOp<BitsPrimOp>();
       if (!slice || slice.getHi() != width-1 || slice.getLo() != 0) return {};
       write=slice.getInput();
     }
     return write == bits ? reg.getResult() : Value();
   };
-  Value high = addressState(bank,source(bank,slotValue(0,"read","bits")),fields[0],2,
+  Value high = addressState(bank,source(bank,slotValue(0,"read","bits")),fields[0],getHostMemoryHighAddressBits(hostAddrBits),
                             slotValue(0,"write","valid"),slotValue(0,"write","bits"));
-  Value low = addressState(bank,source(bank,slotValue(1,"read","bits")),fields[1],32,
+  Value low = addressState(bank,source(bank,slotValue(1,"read","bits")),fields[1],getHostMemoryLowAddressBits(hostAddrBits),
                            slotValue(1,"write","valid"),slotValue(1,"write","bits"));
-  Value readHigh = addressState(requests,source(requests,requests.getBodyBlock()->getArgument(6)),fields[6],2,
+  Value readHigh = addressState(requests,source(requests,requests.getBodyBlock()->getArgument(6)),fields[6],getHostMemoryHighAddressBits(hostAddrBits),
                                 requests.getBodyBlock()->getArgument(3),requests.getBodyBlock()->getArgument(4));
   if (!high || !low || !readHigh) return reject("LoadMem address readback/update state differs from MMIO identities");
   auto a = [&](unsigned i) { return bank.getBodyBlock()->getArgument(i); };
@@ -396,9 +407,16 @@ LogicalResult goldengate::prepareLoadMemHeader(
   Value finishedValue = source(bank,slotValue(5,"read","bits"));
   auto addr = addrValue ? addrValue.getDefiningOp<CatPrimOp>() : CatPrimOp();
   auto length = lengthValue ? lengthValue.getDefiningOp<PadPrimOp>() : PadPrimOp();
+  Value lengthWord=length?length.getInput():Value();
+  if(hostAddrBits<32) {
+    auto slice=lengthWord?lengthWord.getDefiningOp<BitsPrimOp>():BitsPrimOp();
+    if(!slice||slice.getLo()!=0||slice.getHi()!=hostAddrBits-1)
+      return reject("LoadMem length truncation differs from host address width");
+    lengthWord=slice.getInput();
+  }
   auto finished = finishedValue ? finishedValue.getDefiningOp<PadPrimOp>() : PadPrimOp();
   if (!addr || addr.getLhs() != high || addr.getRhs() != low || !length ||
-      !slot(length.getInput(),2,"write","bits") || !finished || finished.getInput() != a(8) ||
+      !slot(lengthWord,2,"write","bits") || !finished || finished.getInput() != a(8) ||
       !slot(source(bank,a(3)),2,"write","valid") || !slot(source(bank,a(7)),3,"write","valid") ||
       source(bank,slotValue(2,"write","ready")) != a(2) || source(bank,slotValue(3,"write","ready")) != a(6))
     return reject("LoadMem write/zero request and completion slots differ from advertised MMIO");
@@ -422,4 +440,12 @@ LogicalResult goldengate::prepareLoadMemHeader(
   updated.set("goldengate.loadMemHeader",b.getBoolAttr(true));
   SmallVector<Attribute> annotations(raw.begin(),raw.end()); annotations[outputIndex]=updated.getDictionary(circuit.getContext());
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations)); return success();
+}
+
+LogicalResult goldengate::prepareLoadMemHeader(CircuitOp circuit, std::string &error) {
+  return prepareLoadMemHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedLoadMemHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareLoadMemHeaderImpl(circuit,&control,error);
 }

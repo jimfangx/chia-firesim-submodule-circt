@@ -11,6 +11,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::materializeFASEDFRFCFSController(
     CircuitOp circuit, unsigned maxWrites, FModuleOp &result, std::string &error) {
+  FASEDDRAMGeometry organization;
+  if (failed(getFASEDDRAMGeometry(circuit, organization, error))) return failure();
   if (maxWrites == 0 || maxWrites > 32) {
     error =
         "FRFCFS controller requires selected maxWrites one through thirty-two";
@@ -60,7 +62,7 @@ LogicalResult goldengate::materializeFASEDFRFCFSController(
       copy(scheduler, n);
   for (auto stem : {"bank", "rank", "row"}) {
     port(std::string(stem)+"AddrOffset", u(32), Direction::In);
-    port(std::string(stem)+"AddrMask", u(StringRef(stem)=="bank" ? 3 : StringRef(stem)=="rank" ? 2 : 26), Direction::In);
+    port(std::string(stem)+"AddrMask", u(StringRef(stem)=="bank" ? 3 : StringRef(stem)=="rank" ? 2 : organization.rowBits()), Direction::In);
   }
   port("targetCycle", u(64), Direction::Out);
   for (unsigned i = 13; i < schedulerPorts.size(); ++i) ports.push_back(schedulerPorts[i]);
@@ -113,11 +115,13 @@ LogicalResult goldengate::materializeFASEDFRFCFSController(
   for (auto pair : {std::pair<StringRef,StringRef>{"id","nextId"},{"len","nextLen"},{"isWrite","nextIsWrite"}})
     con(field(decoded,pair.first),fp(pair.second));
   for (auto stem : {"bank","rank","row"}) {
-    unsigned width=StringRef(stem)=="bank"?3:StringRef(stem)=="rank"?2:26;
+    unsigned width=StringRef(stem)=="bank"?3:StringRef(stem)=="rank"?2:organization.rowBits();
     Value shifted=b.create<DShrPrimOp>(loc,fp("nextAddr"),arg(std::string(stem)+"AddrOffset"));
+    if (cast<UIntType>(shifted.getType()).getWidthOrSentinel() < int(width))
+      shifted=b.create<PadPrimOp>(loc,shifted,width);
     Value masked=b.create<AndPrimOp>(loc,bits(shifted,width-1,0),arg(std::string(stem)+"AddrMask"));
     con(field(decoded,std::string(stem)+"Addr"),masked);
-    if (width!=26) {
+    if (StringRef(stem)!="row") {
       Value onehot=b.create<DShlPrimOp>(loc,c(1,1),masked);
       con(field(decoded,std::string(stem)+"AddrOH"),onehot);
     }

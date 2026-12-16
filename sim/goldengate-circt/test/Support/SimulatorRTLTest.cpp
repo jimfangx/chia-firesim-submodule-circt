@@ -21,6 +21,7 @@
 #include "llvm/Support/SHA256.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
+#include <filesystem>
 #include <stdexcept>
 
 using namespace mlir;
@@ -1002,6 +1003,13 @@ int main(int argc, char **argv) {
     require(position != std::string::npos &&
             resources.find("inline_fixture.v", position + 1) == std::string::npos,
             "duplicate inline filename was not deduplicated");
+    auto relativeBBPath = std::filesystem::relative(
+        std::filesystem::absolute(bbPath)).string();
+    require(succeeded(goldengate::emitSimulatorRTL(*blackboxes, argv[1],
+                                                   relativeBBPath, error)), error);
+    require(before == dump(*blackboxes) && read(bbPath) == bbRTL &&
+                read(bbSource) == emittedBody && read(bbList) == resources,
+            "relative blackbox output changed RTL, source, resource paths or contents");
     for (auto bad : {annotation("FormerTop.Inline_1", "different body"),
                      annotation("FormerTop.Removed", body),
                      annotation("FormerTop.Inline", body, "../escape.v")}) {
@@ -1013,6 +1021,75 @@ int main(int argc, char **argv) {
               "invalid blackbox annotation changed source or published collateral");
     }
     llvm::outs() << "Inline blackboxes: legacy and wrapped module targets resolve; duplicate filename emitted once; conflicts, unresolved targets and escaping filenames fail without changing outputs\n";
+    // A single external module may bind several path sources (for example an
+    // HLS top and its pipeline helper). All files must survive as collateral.
+    auto inputDir = std::filesystem::absolute(unitPath + ".path-input");
+    std::filesystem::create_directories(inputDir / "conflict");
+    auto writeSource = [&](const std::filesystem::path &path,
+                           llvm::StringRef contents) {
+      std::error_code ec;
+      llvm::raw_fd_ostream file(path.string(), ec);
+      require(!ec, "cannot write path blackbox fixture");
+      file << contents;
+    };
+    const std::string pathBody =
+        "module inline_fixture #(parameter DEFAULT=0)(output O); "
+        "path_helper #(.DEFAULT(DEFAULT)) child(.O(O)); endmodule\n";
+    const std::string helperBody =
+        "module path_helper #(parameter DEFAULT=0)(output O); "
+        "assign O = DEFAULT; endmodule\n";
+    writeSource(inputDir / "inline_fixture.v", pathBody);
+    writeSource(inputDir / "path_helper.v", helperBody);
+    writeSource(inputDir / "conflict/inline_fixture.v", "conflicting source\n");
+    auto pathAnnotation = [&](llvm::StringRef target, llvm::StringRef path) {
+      return DictionaryAttr::get(&context, {
+          {StringAttr::get(&context, "class"), StringAttr::get(&context, "firrtl.transforms.BlackBoxPathAnno")},
+          {StringAttr::get(&context, "target"), StringAttr::get(&context, target)},
+          {StringAttr::get(&context, "path"), StringAttr::get(&context, path)}});
+    };
+    auto pathTop = pathAnnotation("FormerTop.Inline", "inline_fixture.v");
+    auto pathHelper = pathAnnotation("~FormerTop|Inline", "path_helper.v");
+    auto pathAlias = pathAnnotation("FormerTop.Inline_1", "inline_fixture.v");
+    bc->setAttr("rawAnnotations", ArrayAttr::get(&context, {pathTop, pathHelper, pathAlias}));
+    before = dump(*blackboxes);
+    auto pathOutput = unitPath + ".path-blackbox.sv";
+    auto pathInput = (inputDir / "fixture.fir").string();
+    require(succeeded(goldengate::emitSimulatorRTL(*blackboxes, pathInput,
+                                                  pathOutput, error)), error);
+    auto pathRTL = read(pathOutput);
+    auto pathResources = read(bbList);
+    llvm::SmallString<256> helperSource(bbDir);
+    llvm::sys::path::append(helperSource, "path_helper.v");
+    const auto emittedPathBody = read(bbSource);
+    const auto emittedHelperBody = read(helperSource);
+    require(before == dump(*blackboxes) &&
+                (emittedPathBody == pathBody || emittedPathBody + "\n" == pathBody) &&
+                (emittedHelperBody == helperBody || emittedHelperBody + "\n" == helperBody) &&
+                read((inputDir / "inline_fixture.v").string()) == pathBody &&
+                pathRTL.find("\nmodule path_helper") == std::string::npos,
+            "path sources changed, disappeared or entered the main RTL stream");
+    for (auto name : {"inline_fixture.v", "path_helper.v"}) {
+      auto position = pathResources.find(name);
+      require(position != std::string::npos &&
+                  pathResources.find(name, position + 1) == std::string::npos,
+              "multi-source path collateral missing or duplicated");
+    }
+    for (auto bad : {
+             pathAnnotation("FormerTop.Inline", "missing.v"),
+             pathAnnotation("FormerTop.Removed", "inline_fixture.v"),
+             pathAnnotation("FormerTop.Inline", "conflict/inline_fixture.v"),
+             annotation("FormerTop.Inline", "inline/path filename conflict")}) {
+      bc->setAttr("rawAnnotations", ArrayAttr::get(&context, {pathTop, pathHelper, bad}));
+      before = dump(*blackboxes);
+      require(failed(goldengate::emitSimulatorRTL(*blackboxes, pathInput,
+                                                 pathOutput, error)) &&
+                  before == dump(*blackboxes) && read(pathOutput) == pathRTL &&
+                  read(bbSource) == emittedPathBody &&
+                  read(helperSource) == emittedHelperBody &&
+                  read(bbList) == pathResources,
+              "invalid path source changed IR or published collateral");
+    }
+    llvm::outs() << "Path blackboxes: multiple sources, shared definitions, relative input paths and source contents retained (at most one final LF removed by CIRCT export); missing files, unresolved targets and mixed source conflicts reject without output changes\n";
     auto vector = parseSourceString<ModuleOp>(R"mlir(module {
       firrtl.circuit "VectorRead" attributes {rawAnnotations = []} {
         firrtl.module @VectorRead(in %clock: !firrtl.clock, in %index: !firrtl.uint<1>, in %data: !firrtl.uint<39>, out %O: !firrtl.uint<39>) {
@@ -1141,6 +1218,88 @@ int main(int argc, char **argv) {
                                                      error, secondJSON)) &&
                   read(secondJSON) == read(originJSON),
               "origin sidecar depends on output directory or file name");
+      if (depth == 128) {
+        // Real cover labels contain spaces. Their generated Printf channels
+        // need not lie on any path to the FASED memory being described.
+        // Preserve those names and hardware; validate only origin ancestry.
+        auto observer = parseSourceString<ModuleOp>(R"mlir(module {
+          firrtl.circuit "Observer" {
+            firrtl.module @Observer(in %clock: !firrtl.clock) {
+              %count = firrtl.reg %clock : !firrtl.clock, !firrtl.uint<8>
+              %one = firrtl.constant 1 : !firrtl.uint<8>
+              %next = firrtl.add %count, %one : (!firrtl.uint<8>, !firrtl.uint<8>) -> !firrtl.uint<9>
+              %low = firrtl.bits %next 7 to 0 : (!firrtl.uint<9>) -> !firrtl.uint<8>
+              firrtl.connect %count, %low : !firrtl.uint<8>, !firrtl.uint<8>
+            }
+          }
+        })mlir", &context);
+        require(bool(observer), "cover observer fixture parse");
+        OwningOpRef<ModuleOp> withObserver = cast<ModuleOp>(originFixture->clone());
+        auto c = *withObserver->getOps<CircuitOp>().begin();
+        auto top = *c.getOps<FModuleOp>().begin();
+        auto observerCircuit = *observer->getOps<CircuitOp>().begin();
+        auto observerModule = *observerCircuit.getOps<FModuleOp>().begin();
+        observerModule->moveBefore(c.getBodyBlock(), c.getBodyBlock()->end());
+        OpBuilder builder(top.getBodyBlock(), top.getBodyBlock()->end());
+        auto instance = builder.create<InstanceOp>(loc, observerModule,
+            "PipeChannel_COVER at least one push");
+        builder.create<StrictConnectOp>(loc, instance.getResult(0), top.getArgument(0));
+        auto observerBefore = dump(*withObserver);
+        auto observerPath = originPath + ".cover.sv";
+        auto observerJSON = observerPath + ".json";
+        auto observerResult = goldengate::emitSimulatorRTL(*withObserver, "", observerPath,
+                                                           error, observerJSON);
+        require(succeeded(observerResult), error);
+        auto coverDescription = llvm::json::parse(read(observerJSON));
+        require(coverDescription && observerBefore == dump(*withObserver) &&
+                    read(observerPath).find("PipeChannel_COVER") != std::string::npos,
+                "unrelated cover instance was removed or source IR changed");
+        auto *coverRecords = coverDescription->getAsObject()->getArray("memories");
+        require(coverRecords && coverRecords->size() == 1 &&
+                    (*coverRecords)[0].getAsObject()->getArray("instance_paths")->size() == 1 &&
+                    (*(*coverRecords)[0].getAsObject()->getArray("instance_paths"))[0].getAsString() ==
+                        "OriginTest",
+                "unrelated cover name changed the native memory path");
+
+        // Keep the path contract strict when the unsupported name really is
+        // an ancestor of this memory, including atomic output publication.
+        OwningOpRef<ModuleOp> wrapped = cast<ModuleOp>(originFixture->clone());
+        auto wrappedCircuit = *wrapped->getOps<CircuitOp>().begin();
+        auto wrappedTop = *wrappedCircuit.getOps<FModuleOp>().begin();
+        auto memoryParent = cast<FModuleOp>(wrappedTop->clone());
+        SymbolTable::setSymbolName(memoryParent, "MemoryParent");
+        wrappedCircuit.getBodyBlock()->push_back(memoryParent);
+        wrappedTop.getBodyBlock()->clear();
+        builder.setInsertionPointToEnd(wrappedTop.getBodyBlock());
+        auto memoryInstance = builder.create<InstanceOp>(loc, memoryParent, "memory_path");
+        for (unsigned i = 0; i < wrappedTop.getNumPorts(); ++i) {
+          Value outer = wrappedTop.getArgument(i), inner = memoryInstance.getResult(i);
+          builder.create<StrictConnectOp>(loc, i == 5 ? outer : inner,
+                                               i == 5 ? inner : outer);
+        }
+        auto wrappedPath = originPath + ".wrapped.sv";
+        auto wrappedJSON = wrappedPath + ".json";
+        auto wrappedBefore = dump(*wrapped);
+        auto wrappedResult = goldengate::emitSimulatorRTL(*wrapped, "", wrappedPath,
+                                                          error, wrappedJSON);
+        require(succeeded(wrappedResult), error);
+        auto wrappedDescription = llvm::json::parse(read(wrappedJSON));
+        require(wrappedDescription && wrappedBefore == dump(*wrapped) &&
+                    (*(*wrappedDescription->getAsObject()->getArray("memories"))[0]
+                          .getAsObject()->getArray("instance_paths"))[0].getAsString() ==
+                        "OriginTest.memory_path",
+                "nested memory instance path was lost");
+        auto goodWrappedRTL = read(wrappedPath), goodWrappedJSON = read(wrappedJSON);
+        memoryInstance->setAttr("name", builder.getStringAttr("memory path"));
+        auto badWrappedBefore = dump(*wrapped);
+        auto badWrappedResult = goldengate::emitSimulatorRTL(*wrapped, "", wrappedPath,
+                                                             error, wrappedJSON);
+        require(failed(badWrappedResult) &&
+                    error.find("native memory origin hierarchy") != std::string::npos &&
+                    badWrappedBefore == dump(*wrapped) &&
+                    read(wrappedPath) == goodWrappedRTL && read(wrappedJSON) == goodWrappedJSON,
+                "unsupported memory ancestry was accepted or changed published outputs");
+      }
       // The three WithAutoILA profiles run this exact production stage even
       // when no probes are selected. Its ground payload ports must retain the
       // same checked packing and native capture origin as the aggregate form.

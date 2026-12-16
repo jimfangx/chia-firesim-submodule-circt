@@ -8,6 +8,9 @@
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
 #include "goldengate/FASEDGeometry.h"
+#include "goldengate/FASEDModels.h"
+#include "goldengate/FASEDModelStage.h"
+#include "goldengate/FASEDControlBanks.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/StringSet.h"
 #include <functional>
@@ -16,27 +19,33 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
-                                                FModuleOp bank,
-                                                std::string &error) {
-  auto geometry = goldengate::getFASEDGeometry(circuit);
+static LogicalResult attachFASEDFRFCFSMMIOOne(CircuitOp circuit,
+    FModuleOp bank, unsigned modelIndex, unsigned modelCount, bool selected,
+    bool validateOnly, std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selected,validateOnly,
+      "FASEDFRFCFSBridgeWrapper","FASEDMMIOWrapper");
+  auto modelName = [&](StringRef name) { return stage.name(name); };
+  auto geometry = stage.geometry(circuit);
   auto reject = [&](StringRef why) {
     error = why.str();
     return failure();
   };
-  bool selected =
-      circuit.getName() == "GGSelectedPrintFASEDFRFCFSBridgeWrapper";
-  StringRef output =
-      selected ? "GGSelectedPrintFASEDMMIOWrapper" : "GGFASEDMMIOWrapper";
-  if (!selected && circuit.getName() != "GGFASEDFRFCFSBridgeWrapper")
+  StringRef output = stage.wrapper;
+  if (!stage.accepts(circuit))
     return reject(
         "FRFCFS MMIO requires the active FRFCFS functional/timing bridge");
   auto base =
       circuit->getAttrOfType<IntegerAttr>("goldengate.fasedBaseCapacity");
   unsigned capacity, width;
-  if (!base || base.getValue().getBitWidth() > 64 ||
+  DictionaryAttr key;
+  for(auto engine:circuit.getOps<FModuleOp>())
+    if(engine.getName()==modelName("GGFASEDTokenEngine"))
+      key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
+  if (!base || isa<BoolAttr>(base) || base.getValue().getBitWidth() > 64 ||
       base.getInt() != getFASEDDRAMBaseCapacity(circuit) ||
-      failed(getFASEDRequestLimitProfile(circuit, capacity, width, error)))
+      !validFASEDGeometry(geometry) ||
+      failed(getFASEDRequestLimitProfile(circuit, key, capacity, width, error)))
     return reject(
         "FRFCFS MMIO requires the selected explicit DDR3 functional profile");
   if (capacity == 0 || capacity > 32)
@@ -48,17 +57,19 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
       return reject("FASED MMIO wrapper already exists");
     if (m.getModuleName() == circuit.getName())
       inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDLatencyRegisters" ||
-        m.getModuleName() == "GGFASEDRequestLimits")
+    if (m.getModuleName() == modelName("GGFASEDLatencyRegisters") ||
+        m.getModuleName() == modelName("GGFASEDRequestLimits"))
       return reject("FRFCFS cannot contain LatencyPipe programming banks");
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw || !bank || bank->getParentOp() != circuit ||
-      bank.getName() != "GGFASEDFRFCFSMMIO")
+      bank.getName() != modelName("GGFASEDFRFCFSMMIO"))
     return reject(
         "FRFCFS MMIO needs top, annotations and its materialized bank");
   if (failed(verify(bank)))
     return reject("FRFCFS MMIO bank is invalid");
+  if(failed(validateFASEDControlBankIdentity(circuit,bank.getName(),modelIndex,modelCount,error)))
+    return failure();
   bool used = false;
   circuit.walk([&](InstanceOp i) {
     used |= i.getModuleName() == inner.getName() ||
@@ -68,7 +79,7 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
     return reject("FRFCFS MMIO requires uninstantiated top and bank");
   ControlMMIOWidget descriptor;
   if (failed(deriveControlMMIOWidget(circuit,
-                                     "FASEDMemoryTimingModel_0",
+                                     "FASEDMemoryTimingModel_"+std::to_string(modelIndex),
                                      bank.getName(),
                                      {bank.getName()},
                                      descriptor,
@@ -79,7 +90,7 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
     return reject("FRFCFS MMIO requires all selected DDR3 register words");
 
   auto rows = bank->getAttrOfType<ArrayAttr>("goldengate.mmioRegisters");
-  auto expected = getFASEDFRFCFSMMIORegisters(circuit);
+  auto expected = getFASEDFRFCFSMMIORegisters(circuit,key);
   for (auto [i, row] : llvm::enumerate(rows)) {
     auto entry = cast<DictionaryAttr>(row);
     auto &reg = expected[entry.getAs<IntegerAttr>("offset").getInt() / 4];
@@ -107,11 +118,11 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
                             {b.getStringAttr("bits"), false, bits}});
   };
   auto rType = token(payload({{"user", 1},
-                              {"id", 4},
+                              {"id", geometry.idBits},
                               {"last", 1},
                               {"data", geometry.dataBits},
                               {"resp", 2}}));
-  auto bType = token(payload({{"user", 1}, {"id", 4}, {"resp", 2}}));
+  auto bType = token(payload({{"user", 1}, {"id", geometry.idBits}, {"resp", 2}}));
   auto find = [&](StringRef name,
                   Type type,
                   Direction direction) -> std::optional<unsigned> {
@@ -122,8 +133,8 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
   };
   auto clock = find("hostClock", ClockType::get(ctx), Direction::In);
   auto reset = find("hostReset", u(1), Direction::In);
-  auto r = find("fased_host_read_response", rType, Direction::In);
-  auto w = find("fased_host_write_response", bType, Direction::In);
+  auto r = find(modelName("fased_host_read_response"), rType, Direction::In);
+  auto w = find(modelName("fased_host_write_response"), bType, Direction::In);
   if (!clock || !reset || !r || !w)
     return reject(
         "FRFCFS MMIO needs host clock/reset and exact functional responses");
@@ -145,7 +156,7 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
     if (name == "transactionQueueDepth") {
       // Scala retains this software register, but the selected scheduler's
       // elaboration-time FIFO depth does not use it (FRFCFSModel.scala:68).
-      if (p.direction != Direction::Out || p.type != u(32))
+      if (p.direction != Direction::Out || p.type != u(3))
         return reject("FRFCFS transaction depth register type differs");
       continue;
     }
@@ -160,6 +171,7 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
                         : name == "llc_peakMSHRsUsed"
                             ? "fased_frfcfs_llc_peakMSHRs"
                             : ("fased_frfcfs_" + name).str();
+    input = modelName(input);
     auto direction =
         p.direction == Direction::In ? Direction::Out : Direction::In;
     auto index = find(input, p.type, direction);
@@ -171,7 +183,7 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
   if (!mcr)
     return reject("FRFCFS MMIO bank has no control port");
   for (auto p : inner.getPorts())
-    if (p.name == "fasedBridge_mcr")
+    if (p.name == modelName("fasedBridge_mcr"))
       return reject("FRFCFS aggregate MCR boundary already exists");
 
   SmallVector<PortInfo> ports;
@@ -182,9 +194,10 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
       ports.push_back(p);
     }
   unsigned control = ports.size();
-  ports.push_back({b.getStringAttr("fasedBridge_mcr"),
+  ports.push_back({b.getStringAttr(modelName("fasedBridge_mcr")),
                    bank.getPortType(*mcr),
                    Direction::Out});
+  if (validateOnly) return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(
       loc, b.getStringAttr(output), inner.getConventionAttr(), ports);
@@ -270,4 +283,19 @@ LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
   circuit->setAttr("rawAnnotations", retarget(raw));
   circuit.setName(output);
   return success();
+}
+
+LogicalResult goldengate::attachFASEDFRFCFSMMIO(CircuitOp circuit,
+    FModuleOp firstBank, std::string &error) {
+  // Preserve the public bank argument: a wrong or foreign model-zero handle
+  // cannot authorize attachment merely because a same-named bank exists.
+  if(!firstBank || firstBank->getParentOp()!=circuit || firstBank.getName()!="GGFASEDFRFCFSMMIO") {
+    error="FRFCFS MMIO requires its materialized model-zero bank";return failure();
+  }
+  return runFASEDModelStage(circuit,error,[&](CircuitOp c,unsigned index,unsigned count,
+      bool selected,bool validateOnly,std::string &e) {
+    FModuleOp bank;
+    for(auto m:c.getOps<FModuleOp>())if(m.getName()==indexedFASEDName("GGFASEDFRFCFSMMIO",index))bank=m;
+    return attachFASEDFRFCFSMMIOOne(c,bank,index,count,selected,validateOnly,e);
+  });
 }

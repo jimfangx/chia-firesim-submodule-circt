@@ -1,6 +1,6 @@
 // See LICENSE for license details.
 // Oracle: PrintBridgeModule.genHeader and PrintRecord.argumentWidths.
-// Required input invariants: bound queued hosts, ordered integer payloads and
+// Required input invariants: bound raw or queued hosts, ordered integer payloads and
 // analyzed rational bridge clocks. Annotations consumed/produced: none.
 // IR mutations: none. Analyses required: resolved annotation target identity.
 // Analyses preserved: all. Output invariant: decoder offsets/widths match the
@@ -58,19 +58,23 @@ LogicalResult goldengate::preparePrintBridgeDecoderHeader(CircuitOp circuit,
   for (auto [slot, item] : llvm::enumerate(hosts)) {
     FModuleOp host = item;
     if (!host || host->getParentOp() != circuit || !seen.insert(host.getName()).second ||
-        host.getNumPorts() != 13 || host.getPortName(3) != "hBits" ||
+        (host.getNumPorts() != 13 && host.getNumPorts() != 12) || host.getPortName(3) != "hBits" ||
         host.getPortDirection(3) != Direction::In)
       return reject("Print decoder requires distinct queued hosts in this circuit");
     auto binding = dyn_cast<DictionaryAttr>(bindings[slot]);
     if (!binding || binding.getAs<StringAttr>("hostModule") != host.getName())
       return reject("Print decoder host order differs from active bindings");
     auto info = host->getAttrOfType<DictionaryAttr>("goldengate.printHost");
+    bool buffered = host.getNumPorts() == 13;
+    if (!info || (buffered && !binding.getAs<StringAttr>("countPort")) ||
+        (!buffered && (binding.get("countPort") || info.get("queueModule") || info.get("queueDepth"))))
+      return reject("Print decoder stream mode differs from its bound host");
     auto records = info ? info.getAs<ArrayAttr>("records") : ArrayAttr{};
     auto bits = info ? info.getAs<IntegerAttr>("tokenBits") : IntegerAttr{};
     auto bytes = info ? info.getAs<IntegerAttr>("tokenBytes") : IntegerAttr{};
     auto idle = info ? info.getAs<IntegerAttr>("idleCycleBits") : IntegerAttr{};
     auto mask = info ? info.getAs<IntegerAttr>("idleCycleMask") : IntegerAttr{};
-    auto depth = info ? info.getAs<IntegerAttr>("queueDepth") : IntegerAttr{};
+    auto depth = info ? info.getAs<IntegerAttr>(buffered ? "queueDepth" : "sourceQueueDepth") : IntegerAttr{};
     auto bag = dyn_cast<BundleType>(host.getPortType(3));
     if (!records || records.empty() || !bits || bits.getInt() < 8 || bits.getInt() > (1LL << 30) ||
         (bits.getInt() & (bits.getInt() - 1)) || !bytes || bytes.getInt() != bits.getInt() / 8 ||

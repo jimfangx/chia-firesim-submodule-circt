@@ -11,6 +11,7 @@
 // All rejection paths precede mutation; duplicate construction is an error.
 #include "goldengate/CPUManagedStreamHeader.h"
 #include "goldengate/CPUStreamRead.h"
+#include "goldengate/PlatformGeometry.h"
 #include "goldengate/AnnotationClasses.h"
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "mlir/IR/Builders.h"
@@ -31,7 +32,8 @@ namespace {
 // Validate live SSA, not a marker attribute: the constructor may only describe
 // a byte-assembling writer whose state, guards and physical responses are intact.
 LogicalResult validateIncomingAssembly(FModuleOp module, unsigned count,
-                                      unsigned windowBits, std::string &error) {
+                                      unsigned windowBits, unsigned cpuDataBits,
+                                      std::string &error) {
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   using S = std::string;
   auto op = [](StringRef name, std::initializer_list<S> args) {
@@ -90,7 +92,6 @@ LogicalResult validateIncomingAssembly(FModuleOp module, unsigned count,
         return reject("CPU incoming assembly has multiple drivers");
     }
   }
-  if (regs.size() != 5 * count) return reject("CPU incoming assembly state count differs");
   unsigned axi = count + 2;
   auto a = [&](unsigned offset) { return p(axi + offset); };
   auto driven = [&](Value dest, const S &expected) {
@@ -107,6 +108,58 @@ LogicalResult validateIncomingAssembly(FModuleOp module, unsigned count,
     return matches == 1;
   };
   SmallVector<AssertOp> assertions(module.getOps<AssertOp>());
+  if (cpuDataBits < 512) {
+    unsigned slices = 512 / cpuDataBits, sliceBits = llvm::Log2_32(slices);
+    if (regs.size() != (slices + 1) * count || assertions.size() != 2)
+      return reject("CPU narrow incoming adapter state or protocol guards differ");
+    S awReady = c(1,0), wReady = c(1,0), bValid = c(1,0);
+    for (unsigned index = 0; index < count; ++index) {
+      auto name = [&](StringRef base) { return base.str() + (count == 1 ? "" : "_" + std::to_string(index)); };
+      auto reg = [&](StringRef base) { return "r:" + name(base); };
+      auto shape = [&](StringRef base, unsigned width, bool reset) {
+        auto found = regs.find(name(base));
+        return found != regs.end() && found->second.getType() == UIntType::get(module.getContext(), width, false) &&
+            bool(found->second.getDefiningOp<RegResetOp>()) == reset;
+      };
+      if (!shape("writeBeatCounter", 9, true) || !shape("narrow_beats", sliceBits, true))
+        return reject("CPU narrow incoming counter geometry differs");
+      S beats = reg("writeBeatCounter"), slice = reg("narrow_beats");
+      S finalSlice = eq(slice,c(sliceBits,slices-1));
+      S grant = eq(bits(a(3),63,windowBits),c(64-windowBits,index));
+      S last = eq(beats,pad(a(4),9));
+      S ready = mux(finalSlice,op("field",{p(index+2),"ready"}),c(1,1));
+      S valid = And(grant,And(a(1),And(a(7),a(10)))), fire = And(valid,ready);
+      awReady = Or(awReady,And(grant,And(a(7),And(a(10),And(ready,last)))));
+      wReady = Or(wReady,And(grant,And(a(1),And(a(10),ready))));
+      bValid = Or(bValid,And(grant,And(a(1),And(a(7),And(ready,last)))));
+      S payload;
+      for (unsigned n = 0; n + 1 < slices; ++n) {
+        S base = "narrow_data_" + std::to_string(n), data = reg(base);
+        if (!shape(base,cpuDataBits,false) || !driven(regs.at(name(base)),
+            mux(And(fire,eq(slice,c(sliceBits,n))),a(8),data)))
+          return reject("CPU narrow incoming storage ownership differs");
+        payload = n == 0 ? data : op("cat",{data,payload});
+      }
+      payload = op("cat",{a(8),payload});
+      if (!fieldDriven(index+2,"bits",payload) || !fieldDriven(index+2,"valid",And(finalSlice,valid)) ||
+          !driven(regs.at(name("writeBeatCounter")),mux(fire,mux(last,c(9,0),bits(op("add",{beats,c(9,1)}),8,0)),beats)) ||
+          !driven(regs.at(name("narrow_beats")),mux(fire,mux(finalSlice,c(sliceBits,0),
+              bits(op("add",{slice,c(sliceBits,1)}),sliceBits-1,0)),slice)))
+        return reject("CPU narrow incoming enqueue or adapter update differs");
+    }
+    const S predicates[]{Or(Not(a(1)),eq(a(5),c(3,llvm::Log2_32(cpuDataBits/8)))),
+        Or(Not(a(7)),eq(a(9),c(cpuDataBits/8,(uint64_t(1)<<(cpuDataBits/8))-1)))};
+    for (unsigned i=0;i<2;++i)
+      if (expression(assertions[i].getPredicate()) != predicates[i] ||
+          expression(assertions[i].getEnable()) != Not(p(1)) || assertions[i].getClock() != module.getArgument(0))
+        return reject("CPU narrow incoming protocol assertion differs");
+    if (!driven(module.getArgument(axi),awReady) || !driven(module.getArgument(axi+6),wReady) ||
+        !driven(module.getArgument(axi+11),bValid) || !driven(module.getArgument(axi+12),a(2)) ||
+        !driven(module.getArgument(axi+13),mux(c(1,0),c(2,2),c(2,0))))
+      return reject("CPU narrow incoming AXI completion differs");
+    return success();
+  }
+  if (regs.size() != 5 * count) return reject("CPU incoming assembly state count differs");
   if (assertions.size() != count) return reject("CPU incoming assembly malformed-write guards missing");
   S awReady = c(1,0), wReady = c(1,0), bValid = c(1,0), responseError = c(1,0);
   for (unsigned index = 0; index < count; ++index) {
@@ -162,6 +215,8 @@ LogicalResult validateIncomingAssembly(FModuleOp module, unsigned count,
 
 LogicalResult goldengate::prepareCPUManagedStreamHeader(
     CircuitOp circuit, std::string &error, CPUStreamHeaderBoundary boundary) {
+  unsigned cpuDataBits;
+  if (failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   bool selected = boundary == CPUStreamHeaderBoundary::SelectedOutgoing;
   bool bufferedSelected = selected &&
@@ -382,12 +437,12 @@ LogicalResult goldengate::prepareCPUManagedStreamHeader(
       !sinkSpace || sinkSpace.getInt() < 6 || sinkSpace.getInt() > 30 ||
       incoming.getNumPorts() != incomingCount + 16))
     return reject("CPU incoming descriptors need ordered write allocations and typed ports");
-  if (incomingCount && failed(validateIncomingAssembly(incoming, incomingCount, sinkSpace.getInt(), error))) return failure();
+  if (incomingCount && failed(validateIncomingAssembly(incoming, incomingCount, sinkSpace.getInt(), cpuDataBits, error))) return failure();
   unsigned total = n + incomingCount, mcrPort = total + 2, addressPort = n + 5;
   if (transport.getNumPorts() != n + 14 + unsigned(f2Ack) || bank.getNumPorts() != total + 3 + unsigned(f2Ack) ||
       transport.getPortName(addressPort) != "ar_bits_addr" ||
       transport.getPortType(addressPort) != uint(64) || transport.getPortDirection(addressPort) != Direction::In ||
-      transport.getPortType(n + 11) != uint(512) || bank.getPortName(mcrPort) != "mcr" ||
+      transport.getPortType(n + 11) != uint(cpuDataBits) || bank.getPortName(mcrPort) != "mcr" ||
       bank.getPortType(0) != ClockType::get(circuit.getContext()) || bank.getPortType(1) != uint(1) ||
       uint64_t(size.getInt()) < 4ULL * total)
     return reject("CPU stream transport/count ports or MMIO region differ from allocation");
@@ -585,7 +640,7 @@ LogicalResult goldengate::prepareCPUManagedStreamHeader(
       if (valid.queue != incoming || valid.path != data.path || valid.port != data.port || !valid.namedPort)
         return reject("CPU incoming queue valid differs from its write transport");
       unsigned axi = incomingCount + 2;
-      for (auto [offset, width] : {std::make_pair(3U,64U), {8U,512U}})
+      for (auto [offset, width] : {std::make_pair(3U,64U), {8U,cpuDataBits}})
         if (incoming.getPortType(axi + offset) != uint(width) ||
             incoming.getPortDirection(axi + offset) != Direction::In)
           return reject("CPU incoming AXI address or payload type differs");
@@ -620,12 +675,46 @@ LogicalResult goldengate::prepareCPUManagedStreamHeader(
       if (grants != 1) return reject("CPU stream needs one DMA address grant per allocation");
       // Check that this selector actually controls this queue's dequeue handshake.
       // An unused equality or swapped selector cannot authorize its descriptor.
-      unsigned readyDrivers = 0;
+      unsigned readyDrivers = 0; Value narrowSlice;
       for (auto c : transport.getOps<StrictConnectOp>()) {
         auto field = c.getDest().getDefiningOp<SubfieldOp>();
         if (!field || field.getFieldName() != "ready" || field.getInput() != arg(transport, i + 2)) continue;
         Value ready = c.getSrc();
         if (f2Words) ready = ready.getDefiningOp<OrPrimOp>().getLhs().getDefiningOp<AndPrimOp>().getLhs();
+        if (cpuDataBits < 512) {
+          if (f2Words) return reject("F2 word acknowledgments require a 512-bit CPU bus");
+          unsigned slices = 512 / cpuDataBits, sliceBits = llvm::Log2_32(slices);
+          auto gate = ready.getDefiningOp<AndPrimOp>();
+          auto final = gate ? gate.getLhs().getDefiningOp<EQPrimOp>() : EQPrimOp();
+          auto slice = final ? final.getLhs().getDefiningOp<RegResetOp>() : RegResetOp();
+          auto constant = [&](Value value, unsigned width, uint64_t number) {
+            auto op = value ? value.getDefiningOp<ConstantOp>() : ConstantOp();
+            return op && op.getValue().getBitWidth() == width && op.getValue() == number;
+          };
+          std::string name = n == 1 ? "wide_beats" : "wide_beats_" + std::to_string(i);
+          if (!slice || slice.getName() != name || slice.getResult().getType() != uint(sliceBits) ||
+              slice.getClockVal() != arg(transport,0) || slice.getResetSignal() != arg(transport,1) ||
+              !constant(slice.getResetValue(),sliceBits,0) || !constant(final.getRhs(),sliceBits,slices-1))
+            return reject("CPU narrow read final-slice state differs");
+          ready = gate.getRhs(); narrowSlice = slice.getResult();
+          unsigned updates = 0;
+          for (auto update : transport.getOps<StrictConnectOp>()) if (update.getDest() == narrowSlice) {
+            auto hold = update.getSrc().getDefiningOp<MuxPrimOp>();
+            auto fire = hold ? hold.getSel().getDefiningOp<AndPrimOp>() : AndPrimOp();
+            auto valid = fire ? fire.getRhs().getDefiningOp<SubfieldOp>() : SubfieldOp();
+            auto next = hold ? hold.getHigh().getDefiningOp<MuxPrimOp>() : MuxPrimOp();
+            auto low = next ? next.getLow().getDefiningOp<BitsPrimOp>() : BitsPrimOp();
+            auto add = low ? low.getInput().getDefiningOp<AddPrimOp>() : AddPrimOp();
+            if (!hold || hold.getLow() != narrowSlice || !fire || fire.getLhs() != ready ||
+                !valid || valid.getInput() != arg(transport,i+2) || valid.getFieldName() != "valid" ||
+                !next || next.getSel() != final.getResult() || !constant(next.getHigh(),sliceBits,0) ||
+                !low || low.getHi() != sliceBits-1 || low.getLo() != 0 || !add ||
+                add.getLhs() != narrowSlice || !constant(add.getRhs(),sliceBits,1))
+              return reject("CPU narrow read slice update differs from its selected handshake");
+            ++updates;
+          }
+          if (updates != 1) return reject("CPU narrow read slice has missing or ambiguous updates");
+        }
         auto outer = ready.getDefiningOp<AndPrimOp>();
         auto inner = outer ? outer.getRhs().getDefiningOp<AndPrimOp>() : AndPrimOp();
         if (!outer || outer.getLhs() != grant || !inner || inner.getLhs() != arg(transport, n + 3) ||
@@ -636,8 +725,25 @@ LogicalResult goldengate::prepareCPUManagedStreamHeader(
       if (readyDrivers != 1) return reject("CPU stream dequeue ready has missing or ambiguous drivers");
       unsigned payloads = 0;
       auto isPayload = [&](Value value) {
-        auto field = value.getDefiningOp<SubfieldOp>();
-        return field && field.getFieldName() == "bits" && field.getInput() == arg(transport, i + 2);
+        auto streamWord = [&](Value value) {
+          auto field = value.getDefiningOp<SubfieldOp>();
+          return field && field.getFieldName() == "bits" && field.getInput() == arg(transport, i + 2);
+        };
+        if (cpuDataBits == 512) return streamWord(value);
+        auto sliceWord = [&](Value value, unsigned index) {
+          auto bits = value.getDefiningOp<BitsPrimOp>();
+          return bits && bits.getLo() == index*cpuDataBits && bits.getHi() == (index+1)*cpuDataBits-1 &&
+              streamWord(bits.getInput());
+        };
+        for (unsigned index = 512/cpuDataBits-1; index; --index) {
+          auto mux = value.getDefiningOp<MuxPrimOp>();
+          auto select = mux ? mux.getSel().getDefiningOp<EQPrimOp>() : EQPrimOp();
+          auto indexValue = select ? select.getRhs().getDefiningOp<ConstantOp>() : ConstantOp();
+          if (!mux || !select || select.getLhs() != narrowSlice || !indexValue ||
+              indexValue.getValue() != index || !sliceWord(mux.getHigh(),index)) return false;
+          value = mux.getLow();
+        }
+        return sliceWord(value,0);
       };
       for (auto c : transport.getOps<StrictConnectOp>()) if (c.getDest() == arg(transport, n + 11)) {
         if (n == 1) { if (isPayload(c.getSrc())) ++payloads; }

@@ -2,6 +2,7 @@
 #ifndef GOLDENGATE_TRACERVTOKENENGINE_H
 #define GOLDENGATE_TRACERVTOKENENGINE_H
 #include "circt/Dialect/FIRRTL/FIRRTLOps.h"
+#include "mlir/IR/OwningOpRef.h"
 #include <string>
 namespace goldengate {
 // Map every one-retirement Rocket TracerV HostPort to independent native
@@ -22,6 +23,12 @@ mlir::LogicalResult attachTracerVTokenEngine(circt::firrtl::CircuitOp circuit,
 // unsupported or incompatible boundaries reject before mutating the circuit.
 mlir::LogicalResult addTracerVTriggerConfig(circt::firrtl::CircuitOp circuit,
                                            std::string &error);
+// Build the canonical trigger/register definition without changing a circuit.
+// The caller owns the unparented module. Preserve result on validation failure.
+// Shared by host construction and allocated driver validation.
+mlir::LogicalResult buildTracerVTriggerBank(mlir::MLIRContext &context,
+    mlir::Location location, mlir::DictionaryAttr constructor, llvm::StringRef name,
+    mlir::OwningOpRef<circt::firrtl::FModuleOp> &result, std::string &error);
 // Buffer each ordered Rocket CPU stream with its own 6144-entry synchronous-read queue.
 mlir::LogicalResult addTracerVStreamQueue(circt::firrtl::CircuitOp circuit,
                                          std::string &error);

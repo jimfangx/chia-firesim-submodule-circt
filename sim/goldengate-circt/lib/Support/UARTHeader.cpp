@@ -1,7 +1,9 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Oracle: UARTBridgeModule.genHeader and Widget.genConstructor.
 // Derive the six-address UART ABI from a unique live CIRCT bank/allocation.
 #include "goldengate/UARTHeader.h"
+#include "goldengate/UARTSerialEngine.h"
 #include "goldengate/AnnotationClasses.h"
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "mlir/IR/Builders.h"
@@ -14,8 +16,9 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareUARTHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult prepareUARTHeaderImpl(
+    CircuitOp circuit, const goldengate::detail::AllocatedWidgetHeaderControl *allocated, std::string &error) {
+  using namespace goldengate;
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("UARTBridge header needs retained annotations");
@@ -58,30 +61,44 @@ LogicalResult goldengate::prepareUARTHeader(
     if (count(top) != 1 || recursive) return {};
     return dyn_cast<FModuleOp>(target->getModule().getOperation());
   };
-  auto bank = liveModule("GGUARTMMIOBank");
   auto decoder = liveModule("GGControlAddressDecode");
   auto writes = liveModule("GGControlWidgetWriteWrapper");
   auto reads = liveModule("GGControlReadDispatchWrapper");
-  if (!bank || !decoder || !writes || !reads)
+  if (!allocated && (!decoder || !writes || !reads))
     return reject("UARTBridge bank, decoder and read/write bindings need unique live instance paths");
-  auto findBinding = [&](FModuleOp module, StringRef attribute) -> DictionaryAttr {
+  auto findBinding = [&](FModuleOp module, StringRef attribute, StringRef controlPort) -> DictionaryAttr {
     auto bindings = module->getAttrOfType<ArrayAttr>(attribute);
     DictionaryAttr found;
     if (!bindings) return {};
     for (auto attr : bindings) {
       auto d = dyn_cast<DictionaryAttr>(attr);
       auto port = d ? d.getAs<StringAttr>("port") : StringAttr();
-      if (!port || port != "uartBridge_ctrl") continue;
+      if (!port || port != controlPort) continue;
       if (found) return {};
       found = d;
     }
     return found;
   };
-  auto binding = findBinding(writes, "goldengate.controlWriteBindings");
-  if (!binding || binding != findBinding(reads, "goldengate.controlReadBindings"))
+  unsigned count;
+  if (failed(getUARTBridgeCount(circuit, count, error))) return failure();
+  if (!count) return reject("UART header requires enabled live constructors");
+  SmallVector<DictionaryAttr> constructors;
+  for (auto attr : raw) {
+    auto row = dyn_cast<DictionaryAttr>(attr);
+    if (row && row.getAs<StringAttr>("class") == AnnotationClasses::BridgeIO &&
+        row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.UARTBridgeModule")
+      constructors.push_back(row);
+  }
+  std::string snippets;
+  for (unsigned uartIndex = 0; uartIndex < count; ++uartIndex) {
+  auto bank = liveModule(indexedUARTName("GGUARTMMIOBank", uartIndex));
+  if (!bank) return reject("UARTBridge requires a unique live bank for every constructor");
+  auto controlPort = indexedUARTName("uartBridge_ctrl", uartIndex);
+  auto binding = allocated ? allocated->binding(controlPort) : findBinding(writes, "goldengate.controlWriteBindings", controlPort);
+  if (!binding || (!allocated && binding != findBinding(reads, "goldengate.controlReadBindings", controlPort)))
     return reject("UARTBridge read and write control identities differ");
   auto slave = binding.getAs<IntegerAttr>("slave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto regions = allocated ? allocated->regions : decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing UARTBridge control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -92,10 +109,10 @@ LogicalResult goldengate::prepareUARTHeader(
   unsigned widgetIndex = 0;
   StringRef identity = name ? name.getValue() : StringRef();
   if (name != binding.getAs<StringAttr>("name") || !identity.consume_front("UARTBridgeModule_") || identity.empty() ||
-      identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
+      identity.getAsInteger(10, widgetIndex) || (count > 1 && widgetIndex != uartIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 24)
     return reject("invalid UARTBridge widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address = allocated ? UIntType::get(circuit.getContext(), allocated->addressBits) : (decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -114,13 +131,18 @@ LogicalResult goldengate::prepareUARTHeader(
          uint64_t(start.getInt()) < uint64_t(otherStart.getInt()) + otherSize.getInt()))
       return reject("ambiguous UARTBridge MMIO allocation");
   }
-  auto engine = liveModule("GGUARTSerialEngine");
+  auto engine = liveModule(indexedUARTName("GGUARTSerialEngine", uartIndex));
   auto key = engine ? engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor") : DictionaryAttr();
   auto cls = key ? key.getAs<StringAttr>("class") : StringAttr();
   auto div = key ? key.getAs<IntegerAttr>("div") : IntegerAttr();
   if (!engine || !liveModule("GGUARTQueueWrapper") || !cls ||
       cls != "firechip.bridgeinterfaces.UARTKey" || !div || div.getInt() <= 0 || div.getInt() > INT32_MAX)
     return reject("UART header needs a unique live UARTKey serial engine and byte queue wrapper");
+  if (count > 1 && (constructors.size() != count ||
+      constructors[uartIndex].getAs<DictionaryAttr>("widgetConstructorKey") != key ||
+      constructors[uartIndex].getAs<StringAttr>("target") !=
+          "~" + circuit.getName().str() + "|" + engine.getName().str() + ">hPort"))
+    return reject("UART engine identity differs from its retained constructor");
   // Baud timing is implemented by the engine; uart_t takes only the addresses,
   // UART instance number and runtime arguments, as in the Scala constructor.
   auto uint = [&](unsigned w) { return UIntType::get(circuit.getContext(), w, false); };
@@ -237,11 +259,21 @@ LogicalResult goldengate::prepareUARTHeader(
          "registry.add_widget(new uart_t(\n  simif,\nUARTBRIDGEMODULE_struct{\n";
   for (unsigned i = 0; i < 6; ++i) out << "    ." << words[i] << " = " << addresses[i] << ",\n";
   out << "},\n  " << widgetIndex << ",\n  args\n));\n#endif // GET_BRIDGE_CONSTRUCTOR\n";
-  out.flush(); OpBuilder b(circuit.getContext()); NamedAttrList updated(output);
-  updated.set("body", b.getStringAttr(previous.getValue().str() + snippet));
+  out.flush(); snippets += snippet;
+  }
+  OpBuilder b(circuit.getContext()); NamedAttrList updated(output);
+  updated.set("body", b.getStringAttr(previous.getValue().str() + snippets));
   updated.set("goldengate.uartHeader", b.getBoolAttr(true));
   SmallVector<Attribute> annotations(raw.begin(), raw.end());
   annotations[outputIndex] = updated.getDictionary(circuit.getContext());
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations));
   return success();
+}
+
+LogicalResult goldengate::prepareUARTHeader(CircuitOp circuit, std::string &error) {
+  return prepareUARTHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedUARTHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareUARTHeaderImpl(circuit,&control,error);
 }

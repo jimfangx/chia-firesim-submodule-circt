@@ -14,6 +14,13 @@ peer2peer_map := $(GENERATED_DIR)/$(BASE_FILE_NAME).peer2peer.const.yaml
 simulator_verilog := $(GENERATED_DIR)/$(BASE_FILE_NAME).sv
 simulator_xdc := $(GENERATED_DIR)/$(BASE_FILE_NAME).synthesis.xdc
 
+# Opaque C/C++ sources and include files accompany the published simulator RTL.
+# Recheck the SDK build when any previously published resource changes.
+simulator_resource_deps = $(wildcard $(GENERATED_DIR)/$(BASE_FILE_NAME).dpi-sources.f \
+	$(GENERATED_DIR)/*.c $(GENERATED_DIR)/*.cc $(GENERATED_DIR)/*.cpp $(GENERATED_DIR)/*.cxx \
+	$(GENERATED_DIR)/*.h $(GENERATED_DIR)/*.hh $(GENERATED_DIR)/*.hpp $(GENERATED_DIR)/*.hxx \
+	$(GENERATED_DIR)/*.vh $(GENERATED_DIR)/*.svh)
+
 # Pre-simulation-mapping annotations which includes all Bridge Annotations
 # extracted used to generate new runtime configurations.
 fame_annos := $(GENERATED_DIR)/post-bridge-extraction.json
@@ -42,7 +49,7 @@ goldengate_circt_build_args = \
 	--build-type "$(GOLDENGATE_CIRCT_BUILD_TYPE)" --jobs "$(GOLDENGATE_CIRCT_BUILD_JOBS)" \
 	--cxx-flags="$(GOLDENGATE_CIRCT_CXXFLAGS)" --linker-flags="$(GOLDENGATE_CIRCT_LDFLAGS)"
 goldengate_circt_frontend_prefix = \
-	$(GOLDENGATE_CIRCT_PYTHON) $(firesim_base_dir)/goldengate-circt/tools/firesim_compile.py \
+	$(GOLDENGATE_CIRCT_PYTHON) $(firesim_base_dir)/goldengate-circt/tools/firesim_compile_resources.py \
 	$(goldengate_circt_build_args) --with-frontend --
 # Enabled CSV and printf counters use the ordinary full-platform MMIO/driver path.
 GOLDENGATE_CIRCT_AUTOCOUNTER ?= $(if $(filter WithAutoCounter,$(subst _, ,$(PLATFORM_CONFIG))),csv,disabled)
@@ -102,7 +109,9 @@ goldengate_circt_outputs := $(simulator_verilog) $(simulator_xdc) $(header) \
 	$(verilog_header) $(partition_header) $(peer2peer_map) $(fame_annos) \
 	$(GENERATED_DIR)/$(BASE_FILE_NAME).implementation.xdc \
 	$(GENERATED_DIR)/$(BASE_FILE_NAME).defines.vh \
-	$(GENERATED_DIR)/$(BASE_FILE_NAME).memory-origins.json
+	$(GENERATED_DIR)/$(BASE_FILE_NAME).memory-origins.json \
+	$(GENERATED_DIR)/$(BASE_FILE_NAME).dpi-sources.f \
+	$(GENERATED_DIR)/$(BASE_FILE_NAME).resource-payload.json
 ifeq ($(PLATFORM),f2)
 goldengate_circt_outputs += $(GENERATED_DIR)/$(BASE_FILE_NAME).f2-cpu-stream-protocol.json
 endif
@@ -110,7 +119,7 @@ endif
 goldengate-circt-check:
 
 $(goldengate_circt_outputs) &: $(FIRRTL_FILE) $(ANNO_FILE) goldengate-circt-check
-	$(GOLDENGATE_CIRCT_PYTHON) $(firesim_base_dir)/goldengate-circt/tools/firesim_compile.py \
+	$(GOLDENGATE_CIRCT_PYTHON) $(firesim_base_dir)/goldengate-circt/tools/firesim_compile_resources.py \
 		$(goldengate_circt_build_args) \
 		--input "$(FIRRTL_FILE)" --annotations "$(ANNO_FILE)" \
 		--output-dir "$(GENERATED_DIR)" --base "$(BASE_FILE_NAME)" \

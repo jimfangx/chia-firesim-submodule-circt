@@ -1,0 +1,41 @@
+{
+  "oracles": [
+    {
+      "count": 2,
+      "base": 16,
+      "file": "count2-base16.v.gz",
+      "sha256": "22f91fc5728ac8dbca40794515f43b7df177b33286a0518c5a3a057ec90fb586",
+      "uncompressed_sha256": "bba8ec9cc8af063024cc9b4cfa1112ae810d3fbb0453871600872a96befd375c"
+    },
+    {
+      "count": 4,
+      "base": 32,
+      "file": "count4-base32.v.gz",
+      "sha256": "7330de3c991f3409b2b5970e86a4b66c9f3b1b4de4af48eb9646cfa88c91137e",
+      "uncompressed_sha256": "cb14bf46ea0302d96aa80587d978e9aa40d4111b71b31929cdbcb6e9722d9953"
+    },
+    {
+      "count": 8,
+      "base": 16,
+      "file": "count8-base16.v.gz",
+      "sha256": "a9423b2ed9cf48d58055f17dacdc390bd767032285f7d06a6a243350849397c8",
+      "uncompressed_sha256": "e7aaf4a1581e1d6020cc7313079ac1ba3d4f673a8aad58e78a6c919b4e9f504a"
+    },
+    {
+      "count": 8,
+      "base": 32,
+      "file": "count8-base32.v.gz",
+      "sha256": "7341387431aa35ad96d23e39ba07d83df13ac733263cc1f72e514d82ea7f9cff",
+      "uncompressed_sha256": "fce63e4946a152ea6384524912e2115126e1af107b82b79c1204ab25128f53cb"
+    }
+  ],
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/Util.scala": "c8691a31a8fe1ea8df12d9d630fc24f538e4a78deca4f842f0f8376025144e00",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/EgressUnit.scala": "b6dffb8ee6805d0a31c46486af350b6933384cfc0405045a7a6d83d6b426b6df",
+    "automation/config_matrix/reference/MultiFASEDEgressReference.scala": "d171063a91b0b3bb9c2837da213a6f64685c57e1f79177c2a0f35ebd5b8fc268"
+  },
+  "source_scope": "Complete original EgressUnit.scala, Lib.scala, Widget.scala and Util.scala compiled with a parameter-only wrapper and targetFire-qualified model clock; not a full SBT assembly.",
+  "generator": "automation/config_matrix/reference/MultiFASEDEgressReference.scala"
+}

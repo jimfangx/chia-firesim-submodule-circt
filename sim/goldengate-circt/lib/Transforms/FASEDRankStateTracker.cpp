@@ -4,6 +4,7 @@
 // priority for refresh expiry and refresh-state exit. The four-entry ACT queue
 // has Chisel Queue's default flow=false, pipe=false behavior.
 #include "goldengate/FASEDRankStateTracker.h"
+#include "goldengate/FASEDDRAMProfile.h"
 #include "goldengate/FASEDBankStateTracker.h"
 #include "mlir/IR/Builders.h"
 #include <array>
@@ -13,6 +14,8 @@ using namespace circt::firrtl;
 
 LogicalResult goldengate::materializeFASEDRankStateTracker(
     CircuitOp circuit, FModuleOp &result, std::string &error) {
+  FASEDDRAMGeometry geometry;
+  if (failed(getFASEDDRAMGeometry(circuit, geometry, error))) return failure();
   constexpr llvm::StringLiteral name = "GGFASEDRankStateTracker";
   // Check both symbols before invoking the bank materializer, so even a rank
   // name collision cannot leave a new bank helper behind on failure.
@@ -36,7 +39,7 @@ LogicalResult goldengate::materializeFASEDRankStateTracker(
   SmallVector<BundleType::BundleElement> bankFields;
   for (auto n : {"canCASW", "canCASR", "canPRE", "canACT", "state"})
     bankFields.push_back({b.getStringAttr(n), false, bit});
-  bankFields.push_back({b.getStringAttr("openRow"), false, u(26)});
+  bankFields.push_back({b.getStringAttr("openRow"), false, u(geometry.rowBits())});
   SmallVector<PortInfo> ports;
   auto port = [&](StringRef n, Type t, Direction d) {
     ports.push_back({b.getStringAttr(n), t, d});
@@ -47,7 +50,7 @@ LogicalResult goldengate::materializeFASEDRankStateTracker(
   port("cmdUsesThisRank", bit, Direction::In);
   port("cmdBankOH", u(8), Direction::In);
   port("autoPRE", bit, Direction::In);
-  port("cmdRow", u(26), Direction::In);
+  port("cmdRow", u(geometry.rowBits()), Direction::In);
   port("timings", timings, Direction::In);
   port("tCycle", u(7), Direction::In);
   for (auto n : {"canCASW", "canCASR", "canPRE", "canACT", "canREF", "wantREF", "state"})

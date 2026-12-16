@@ -16,6 +16,12 @@ mlir::LogicalResult materializeSimulationMasterBank(circt::firrtl::CircuitOp cir
 // classes consumed/produced; no analyses required/preserved. Preflight is atomic.
 mlir::LogicalResult attachSimulationMasterBank(circt::firrtl::CircuitOp circuit,
     circt::firrtl::FModuleOp bank, std::string &error);
+// Attach to an explicitly selected active, uninstantiated boundary. This
+// supports FPGA-managed construction before global control dispatch exists;
+// bank, clock/reset, collision and annotation checks remain identical.
+mlir::LogicalResult attachSimulationMasterBank(circt::firrtl::CircuitOp circuit,
+    circt::firrtl::FModuleOp bank, llvm::StringRef inputBoundary,
+    std::string &error);
 // Combined materialization/attachment with the same atomic preflight.
 mlir::LogicalResult addSimulationMasterBank(circt::firrtl::CircuitOp circuit,
                                           std::string &error);

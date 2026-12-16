@@ -43,6 +43,37 @@ std::optional<ResolvedValue> resolveValue(CircuitOp circuit,
   }
   return ResolvedValue{op->getParentOfType<FModuleOp>(), op->getResult(0)};
 }
+} // namespace
+
+Value goldengate::resolveAutoCounterSource(CircuitOp circuit, FModuleOp scope,
+                                            StringRef target, std::string &error) {
+  auto source = resolveValue(circuit, target, error);
+  if (!source) return {};
+  if (source->module == scope) return source->value;
+
+  // Chisel may serialize a child IO observation as a reference to the
+  // defining module. Sample its instance result in the parent, so both
+  // reset gating and counter accumulation use the annotated parent domain.
+  auto port = dyn_cast<BlockArgument>(source->value);
+  if (port && !target.contains('/') &&
+      source->module.getPortDirection(port.getArgNumber()) == Direction::Out) {
+    InstanceOp child;
+    for (auto inst : scope.getOps<InstanceOp>()) {
+      if (inst.getModuleName() != source->module.getName()) continue;
+      if (child) {
+        error = "ambiguous AutoCounter child output: " + target.str();
+        return {};
+      }
+      child = inst;
+    }
+    if (child) return child.getResult(port.getArgNumber());
+  }
+  error = "AutoCounter event, clock, and reset cross module boundaries: " +
+          target.str();
+  return {};
+}
+
+namespace {
 LogicalResult analyzeEvents(
     CircuitOp circuit,
     const llvm::SmallPtrSetImpl<Operation *> *coverModules,
@@ -89,22 +120,21 @@ LogicalResult analyzeEvents(
       error = "AutoCounter annotation lacks target, clock, reset, or label";
       return failure();
     }
-    auto eventValue = resolveValue(circuit, target.getValue(), error);
-    if (!eventValue)
-      return failure();
     auto clockValue = resolveValue(circuit, clock.getValue(), error);
     if (!clockValue)
       return failure();
     auto resetValue = resolveValue(circuit, reset.getValue(), error);
     if (!resetValue)
       return failure();
-    if (eventValue->module != clockValue->module ||
-        eventValue->module != resetValue->module) {
+    if (clockValue->module != resetValue->module) {
       error = "AutoCounter event, clock, and reset cross module boundaries: " +
               target.getValue().str();
       return failure();
     }
-    if (!isa<UIntType>(eventValue->value.getType()) ||
+    auto eventValue = goldengate::resolveAutoCounterSource(
+        circuit, clockValue->module, target.getValue(), error);
+    if (!eventValue) return failure();
+    if (!isa<UIntType>(eventValue.getType()) ||
         !isa<ClockType>(clockValue->value.getType()) ||
         !isa<UIntType, ResetType, AsyncResetType>(
             resetValue->value.getType())) {
@@ -113,7 +143,7 @@ LogicalResult analyzeEvents(
       return failure();
     }
     resolvedEvents.push_back(goldengate::AutoCounterEvent{
-        eventValue->module, eventValue->value, clockValue->value,
+        clockValue->module, eventValue, clockValue->value,
         resetValue->value, target.getValue().str(), clock.getValue().str(),
         reset.getValue().str(), label.getValue().str(),
         static_cast<unsigned>(index)});

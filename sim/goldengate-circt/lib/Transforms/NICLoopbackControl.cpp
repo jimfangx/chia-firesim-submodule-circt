@@ -238,7 +238,7 @@ LogicalResult goldengate::addNICLoopbackPlatformQueues(CircuitOp circuit,
 LogicalResult goldengate::compileNICLoopbackControl(CircuitOp circuit,
     unsigned addressBits, std::string &header, std::string &peerMap, std::string &error) {
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
-  if (addressBits != 32) return reject("NIC loopback composition requires F2 32-bit control addresses");
+  if (addressBits < 3 || addressBits > 63) return reject("NIC loopback composition requires3..63 control address bits");
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("NIC loopback composition requires retained annotations");
   SmallVector<DictionaryAttr> bridges;

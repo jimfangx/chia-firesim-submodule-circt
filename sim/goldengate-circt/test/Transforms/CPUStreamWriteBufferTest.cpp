@@ -1,3 +1,4 @@
+#include "CPUStreamGeometryFixture.h"
 // See LICENSE for license details.
 #include "goldengate/TracerVTokenEngine.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -358,6 +359,12 @@ int main(int argc, char **argv) {
       behavior(*root->getOps<CircuitOp>().begin());
     } else {
       require(argc == 1, "usage: goldengate-cpu-stream-write-buffer-test [boundary.mlir]");
+    for(unsigned idBits:{4u,6u}) {
+      auto narrow=fixture(context);setCPUStreamTestIDBits(narrow,idBits);
+      auto nc=*narrow->getOps<CircuitOp>().begin();std::string error;
+      require(succeeded(goldengate::addCPUStreamWriteBuffer(nc,error)) && succeeded(verify(*narrow)),error);
+      behavior(nc);
+    }
       auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
       require(succeeded(goldengate::addCPUStreamWriteBuffer(c, error)) && succeeded(verify(*root)), error);
       behavior(c); mapping(context); rejection(context);

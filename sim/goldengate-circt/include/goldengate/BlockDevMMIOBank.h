@@ -9,7 +9,7 @@ namespace goldengate {
 // identity/ports/annotations and leaves result unchanged on failure.
 // No annotation classes consumed/produced; no analyses required/preserved.
 mlir::LogicalResult materializeBlockDevMMIOBank(circt::firrtl::CircuitOp circuit,
-    circt::firrtl::FModuleOp &bank, std::string &error);
+    circt::firrtl::FModuleOp &bank, std::string &error, unsigned index = 0);
 // Attach exactly once to the one-tracker BlockDev queue boundary. Requires an
 // uninstantiated ten-port bank in this circuit and exact top ports/annotations.
 // Preflight precedes mutation; creates wrapper, transfers copied-port targets,

@@ -1,4 +1,6 @@
 // See LICENSE for license details.
+#include "HostMemoryGeometryFixture.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/LoadMemWriter.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
@@ -112,12 +114,12 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context) {
         b.getNamedAttr("target", b.getStringAttr("~GGLoadMemWriterWrapper|GGLoadMemWriterWrapper>" + std::string(n)))}));
   c->setAttr("rawAnnotations", b.getArrayAttr(annos)); return root;
 }
-void behavior(MLIRContext &context) {
-  auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void behavior(MLIRContext &context,unsigned hostBits=34) {
+  auto root = fixture(context);setHostMemoryTestBits(root,hostBits); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addLoadMemRequests(c, error)), error);
   require(succeeded(verify(*root)), "request IR verification failed");
   Interpreter sim(named(c, "GGLoadMemRequestQueue2")), arb(named(c, "GGLoadMemRequestArbiter"));
-  require(sim.widths == std::map<std::string, unsigned>{{"zero", 1}, {"addr", 34}, {"len", 34}}, "wrong request payload");
+  require(sim.widths == std::map<std::string, unsigned>{{"zero", 1}, {"addr", hostBits}, {"len", hostBits}}, "wrong request payload");
   std::deque<std::map<std::string, APInt>> expected;
   std::mt19937_64 random(169);
   unsigned pushes = 0, pops = 0, zeroFires = 0, blockedZero = 0, resetWrites = 0, fullBlocked = 0;
@@ -143,7 +145,7 @@ void behavior(MLIRContext &context) {
     require(out(0) == ready && out(5) == (ready && expected.empty()) && out(8) == (!expected.empty() || zero), "zero priority/handshake differs");
     if (!expected.empty()) for (unsigned i = 0; i < 3; ++i)
       require(out(i + 9) == expected.front().at(fields[i]).getZExtValue(), "write reordered or bypassed by zero");
-    else require(out(9) == 1 && out(10) == 0 && out(11) == (uint64_t(1) << 31), "zero fill payload differs");
+    else require(out(9) == 1 && out(10) == 0 && out(11) == (uint64_t(1) << (hostBits-3)), "zero fill payload differs");
     bool push = valid && enqReady, pop = ready && qvalid;
     auto before = sim.memory; unsigned address = sim.drive(sim.ram.getResult(1), "addr").getZExtValue();
     if (pop) expected.pop_front(); if (push) expected.push_back(data); if (reset) expected.clear(); sim.edge();
@@ -159,15 +161,59 @@ void behavior(MLIRContext &context) {
   // Boolean inputs, and full-width addr/len directly in the actual arbiter IR.
   for (unsigned i = 0; i < 4096; ++i) {
     arb.memo.clear(); bool v0 = i&1, v1 = i&2, ready = i&4, zero = i&8;
-    uint64_t addr = random() & ((uint64_t(1)<<34)-1), len = random() & ((uint64_t(1)<<34)-1);
+    uint64_t addr = random() & ((uint64_t(1)<<hostBits)-1), len = random() & ((uint64_t(1)<<hostBits)-1);
     for (auto v : std::map<unsigned, uint64_t>{{1,v0},{2,zero},{3,addr},{4,len},{6,v1},{7,ready}})
       arb.memo[arb.key(arb.arg(v.first))] = APInt(64,v.second);
     auto out = [&](unsigned j) { return arb.eval(arb.arg(j)).getZExtValue(); };
     require(out(0)==ready && out(5)==(!v0 && ready) && out(8)==(v0 || v1) &&
-      out(9)==(v0 ? zero : 1) && out(10)==(v0 ? addr : 0) && out(11)==(v0 ? len : uint64_t(1)<<31), "arbiter truth table differs");
+      out(9)==(v0 ? zero : 1) && out(10)==(v0 ? addr : 0) && out(11)==(v0 ? len : uint64_t(1)<<(hostBits-3)), "arbiter truth table differs");
   }
   llvm::outs() << "LoadMem requests: 20400 cycles, pushes " << pushes << ", pops " << pops << ", zero fires " << zeroFires
     << ", zero blocked " << blockedZero << ", reset writes " << resetWrites << ", full blocked " << fullBlocked << "; 4096 arbiter cases\n";
+}
+void allocation(MLIRContext &context) {
+  struct Case { std::vector<std::pair<uint64_t,uint64_t>> sets;uint64_t bytes;unsigned hostBits=33; };
+  const Case cases[]{
+    {{{0x80000000ULL,0xfffffffULL}},0x10000000ULL},
+    {{{0x200000000ULL,0x1ffffffffULL}},0x200000000ULL},
+    {{{0x1000,0},{0x2000,0}},8192},
+    {{{0xff00000000ULL,0xfffffffULL}},0x10000000ULL},
+    {{{0,0x3ffffffffULL}},0},
+    {{{0x1000000000ULL,0x7ffffffffULL}},0x800000000ULL,35},
+    {{{0,0xfffffffffULL}},0,35},
+    {{{0x1000000000ULL,0xfffffffffULL}},0x1000000000ULL,36},
+    {{{0,0x1fffffffffULL}},0,36}
+  };
+  for(const auto &test:cases) {
+    auto root=fixture(context);setHostMemoryTestBits(root,test.hostBits);auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&context);
+    SmallVector<Attribute> addresses;
+    for(auto [base,mask]:test.sets)addresses.push_back(b.getDictionaryAttr({
+      b.getNamedAttr("base",b.getI64IntegerAttr(base)),b.getNamedAttr("mask",b.getI64IntegerAttr(mask))}));
+    auto raw=c->getAttrOfType<ArrayAttr>("rawAnnotations");SmallVector<Attribute> rows(raw.begin(),raw.end());
+    rows.push_back(b.getDictionaryAttr({
+      b.getNamedAttr("class",b.getStringAttr("firesim.lib.bridgeutils.BridgeIOAnnotation")),
+      b.getNamedAttr("widgetClass",b.getStringAttr("midas.models.FASEDMemoryTimingModel")),
+      b.getNamedAttr("widgetConstructorKey",b.getDictionaryAttr({
+        b.getNamedAttr("memoryRegionName",b.getStringAttr("MainMemory_0")),
+        b.getNamedAttr("axi4Widths",b.getDictionaryAttr({b.getNamedAttr("addrBits",b.getI64IntegerAttr(40))})),
+        b.getNamedAttr("axi4Edge",b.getDictionaryAttr({b.getNamedAttr("address",b.getArrayAttr(addresses))}))}))}));
+    c->setAttr("rawAnnotations",b.getArrayAttr(rows));
+    auto dump=[&](){std::string text;llvm::raw_string_ostream out(text);root->print(out);return out.str();};
+    auto before=dump();std::string error;auto result=goldengate::addLoadMemRequests(c,error);
+    if(!test.bytes){require(failed(result)&&!error.empty()&&dump()==before,"over-capacity allocation accepted or mutated IR");continue;}
+    require(succeeded(result),error);require(succeeded(verify(*root)),"allocation-sized LoadMem IR invalid");
+    Interpreter arb(named(c,"GGLoadMemRequestArbiter"));arb.memo[arb.key(arb.arg(1))]=APInt(64,0);
+    require(arb.eval(arb.arg(10))==APInt(64,0)&&arb.eval(arb.arg(11))==APInt(64,test.bytes/8),
+            "zero fill must use page-aligned allocated span at host base zero");
+  }
+  for(unsigned bad: {0u,29u,63u,999u}) {
+    auto root=fixture(context);auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&context);
+    if(bad==999)c->setAttr("goldengate.hostMemoryAddressBits",b.getStringAttr("33"));
+    else c->setAttr("goldengate.hostMemoryAddressBits",b.getI32IntegerAttr(bad));
+    std::string before,after,error;{llvm::raw_string_ostream out(before);root->print(out);}
+    require(failed(goldengate::addLoadMemRequests(c,error)),"invalid host geometry accepted");
+    {llvm::raw_string_ostream out(after);root->print(out);}require(before==after,"invalid host geometry mutated IR");
+  }
 }
 void mapping(MLIRContext &context) {
   auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
@@ -235,6 +281,6 @@ void rejection(MLIRContext &context) {
 }
 }
 int main() {
-  try { MLIRContext context; context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>(); behavior(context); mapping(context); rejection(context); return 0; }
+  try { MLIRContext context; context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>(); for(unsigned bits:{30u,31u,32u,33u,34u,35u,36u})behavior(context,bits); mapping(context); allocation(context);rejection(context); return 0; }
   catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

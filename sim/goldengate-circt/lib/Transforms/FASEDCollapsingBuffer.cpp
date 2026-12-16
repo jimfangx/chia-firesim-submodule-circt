@@ -2,6 +2,8 @@
 // Oracle: midas/models/dram/Util.scala217-274. The unusual reversed one-hot
 // depth boundary is intentional: do not replace it with occupancy counting.
 #include "goldengate/FASEDCollapsingBuffer.h"
+#include "goldengate/FASEDDRAMProfile.h"
+#include "goldengate/FASEDGeometry.h"
 #include "mlir/IR/Builders.h"
 #include <array>
 using namespace mlir;
@@ -9,6 +11,12 @@ using namespace circt::firrtl;
 
 LogicalResult goldengate::materializeFASEDCollapsingBuffer(
     CircuitOp circuit, FModuleOp &result, std::string &error) {
+  auto axiGeometry = getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(axiGeometry)) {
+    error = "invalid FASED collapsing buffer AXI geometry"; return failure();
+  }
+  FASEDDRAMGeometry geometry;
+  if (failed(getFASEDDRAMGeometry(circuit, geometry, error))) return failure();
   constexpr llvm::StringLiteral name = "GGFASEDCollapsingBuffer";
   for (auto module : circuit.getOps<FModuleLike>())
     if (module.getModuleName() == name) {
@@ -20,7 +28,7 @@ LogicalResult goldengate::materializeFASEDCollapsingBuffer(
   constexpr std::array<const char *,10> names{
       "id","len","isWrite","rowAddr","bankAddrOH","bankAddr",
       "rankAddrOH","rankAddr","isReady","mayPRE"};
-  constexpr std::array<unsigned,10> widths{4,8,1,26,8,3,4,2,1,1};
+  const std::array<unsigned,10> widths{axiGeometry.idBits,8,1,geometry.rowBits(),8,3,4,2,1,1};
   SmallVector<BundleType::BundleElement> fields;
   for(unsigned j=0;j<names.size();++j)
     fields.push_back({b.getStringAttr(names[j]),false,u(widths[j])});

@@ -7,11 +7,18 @@
 #include "mlir/IR/Builders.h"
 #include <array>
 #include "goldengate/FASEDDRAMProfile.h"
+#include "goldengate/FASEDGeometry.h"
 using namespace mlir;
 using namespace circt::firrtl;
 
 LogicalResult goldengate::materializeFASEDFRFCFSCommandScheduler(
     CircuitOp circuit, FModuleOp &result, std::string &error) {
+  auto geometry = getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry)) {
+    error = "invalid FASED command scheduler geometry"; return failure();
+  }
+  FASEDDRAMGeometry organization;
+  if (failed(getFASEDDRAMGeometry(circuit, organization, error))) return failure();
   bool fcfs = isFASEDFCFS(circuit);
   llvm::StringRef name =
       fcfs ? "GGFASEDFCFSCommandScheduler" : "GGFASEDFRFCFSCommandScheduler";
@@ -41,7 +48,7 @@ LogicalResult goldengate::materializeFASEDFRFCFSCommandScheduler(
   auto bitType = u(1);
   constexpr std::array<const char *, 8> metadataNames{
       "id", "len", "isWrite", "rowAddr", "bankAddrOH", "bankAddr", "rankAddrOH", "rankAddr"};
-  constexpr std::array<unsigned, 8> metadataWidths{4, 8, 1, 26, 8, 3, 4, 2};
+  const std::array<unsigned, 8> metadataWidths{geometry.idBits, 8, 1, organization.rowBits(), 8, 3, 4, 2};
   SmallVector<BundleType::BundleElement> metadataFields, statusFields;
   for (unsigned i = 0; i < metadataNames.size(); ++i)
     metadataFields.push_back({b.getStringAttr(metadataNames[i]), false, u(metadataWidths[i])});
@@ -67,16 +74,16 @@ LogicalResult goldengate::materializeFASEDFRFCFSCommandScheduler(
   port("backendLatency", u(12), Direction::In);                           // 12
   port("nextReady", bitType, Direction::Out);                            // 13
   port("newReadValid", bitType, Direction::Out);                          // 14
-  port("newReadId", u(4), Direction::Out);                                // 15
+  port("newReadId", u(geometry.idBits), Direction::Out);                                // 15
   port("newReadLen", u(8), Direction::Out);                               // 16
   port("newWriteValid", bitType, Direction::Out);                         // 17
-  port("newWriteId", u(4), Direction::Out);                               // 18
+  port("newWriteId", u(geometry.idBits), Direction::Out);                               // 18
   port("readLatency", u(12), Direction::Out);                             // 19
   port("writeLatency", u(12), Direction::Out);                            // 20
   port("selectedCmd", u(3), Direction::Out);                              // 21
   port("cmdRank", u(2), Direction::Out);                                  // 22
   port("cmdBank", u(3), Direction::Out);                                  // 23
-  port("cmdRow", u(26), Direction::Out);                                  // 24
+  port("cmdRow", u(organization.rowBits()), Direction::Out);              // 24
   port("autoPRE", bitType, Direction::Out);                               // 25
   auto entryFields = metadataFields;
   for (auto n : {"isReady", "mayPRE"})

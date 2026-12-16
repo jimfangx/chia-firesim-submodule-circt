@@ -13,6 +13,8 @@
 // Output: exact slave ABI and unchanged buffered CPU semantics; no new state.
 #include "goldengate/CPUStreamPort.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "circt/Dialect/FIRRTL/FIRRTLUtils.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -23,16 +25,26 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::assembleCPUStreamPort(CircuitOp circuit,
                                                std::string &error) {
-  return attachCPUStreamPort(circuit, "GGHostMemoryPlatformWrapper",
+  bool memory;
+  if(failed(getHostMemoryEnabled(circuit,memory,error)))return failure();
+  return attachCPUStreamPort(circuit, !memory ? "GGControlMasterWrapper" : circuit.getName()=="GGHostMemoryCrossbarWrapper"?
+                             "GGHostMemoryCrossbarWrapper":"GGHostMemoryPlatformWrapper",
                              "GGCPUStreamPlatformWrapper", error);
 }
 
 LogicalResult goldengate::attachCPUStreamPort(CircuitOp circuit,
     StringRef oldName, StringRef newName, std::string &error) {
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
+  bool memory;
+  if(failed(getHostMemoryEnabled(circuit,memory,error)))return failure();
+  bool memoryless=!memory&&oldName=="GGControlMasterWrapper";
   bool selected = oldName == "GGSelectedPrintCPUStreamWriteResponseBufferWrapper";
   bool print = selected || oldName == "GGPrintCPUStreamWriteResponseBufferWrapper";
   bool nic = oldName == "GGNICLoopbackCPUStreamWriteResponseBufferWrapper";
-  if (oldName != "GGHostMemoryPlatformWrapper" && !print && !nic) {
+  bool crossbar = oldName == "GGHostMemoryCrossbarWrapper";
+  if (oldName != "GGHostMemoryPlatformWrapper" && !print && !nic && !crossbar && !memoryless) {
     error = "CPU stream platform adapter requires a supported selected boundary";
     return failure();
   }
@@ -115,18 +127,18 @@ LogicalResult goldengate::attachCPUStreamPort(CircuitOp circuit,
   struct Leaf {StringRef name;unsigned width;Direction direction;};
   SmallVector<Leaf> leaves{
     {"ar_ready",1,Direction::Out},{"ar_valid",1,Direction::In},
-    {"ar_bits_id",16,Direction::In},{"ar_bits_addr",64,Direction::In},
+    {"ar_bits_id",cpuIDBits,Direction::In},{"ar_bits_addr",64,Direction::In},
     {"ar_bits_len",8,Direction::In},{"ar_bits_size",3,Direction::In},
     {"r_ready",1,Direction::In},{"r_valid",1,Direction::Out},
-    {"r_bits_id",16,Direction::Out},{"r_bits_data",512,Direction::Out},
+    {"r_bits_id",cpuIDBits,Direction::Out},{"r_bits_data",cpuDataBits,Direction::Out},
     {"r_bits_last",1,Direction::Out},{"r_bits_resp",2,Direction::Out},
     {"aw_ready",1,Direction::Out},{"aw_valid",1,Direction::In},
-    {"aw_bits_id",16,Direction::In},{"aw_bits_size",3,Direction::In},
+    {"aw_bits_id",cpuIDBits,Direction::In},{"aw_bits_size",3,Direction::In},
     {"w_ready",1,Direction::Out},{"w_valid",1,Direction::In},
-    {"w_bits_strb",64,Direction::In},{"b_valid",1,Direction::Out},
-    {"b_bits_id",16,Direction::Out},{"b_bits_resp",2,Direction::Out},
+    {"w_bits_strb",cpuDataBits / 8,Direction::In},{"b_valid",1,Direction::Out},
+    {"b_bits_id",cpuIDBits,Direction::Out},{"b_bits_resp",2,Direction::Out},
     {"b_ready",1,Direction::In},{"aw_bits_addr",64,Direction::In},{"aw_bits_len",8,Direction::In}};
-  if(incoming)leaves.push_back({"w_bits_data",512,Direction::In});
+  if(incoming)leaves.push_back({"w_bits_data",cpuDataBits,Direction::In});
   std::map<std::string,unsigned> old,consumed,copied;
   for(auto [i,p]:llvm::enumerate(inner.getPorts())) {
     auto n=p.name.getValue();old[n.str()]=i;
@@ -137,7 +149,7 @@ LogicalResult goldengate::attachCPUStreamPort(CircuitOp circuit,
       if(!found)return reject("CPU stream platform adapter requires exact U250 scalar widths/directions and no extra stream fields");
     }
   }
-  if(consumed.size()!=std::size(leaves)||!old.count("hostClock")||!old.count("hostReset")||(!selected && !nic && !old.count("mem_0")))
+  if(consumed.size()!=std::size(leaves)||!old.count("hostClock")||!old.count("hostReset")||(!selected && !nic && !memoryless && !old.count("mem_0")))
     return reject("CPU stream platform adapter requires all profile CPU scalar fields, host clock/reset and memory");
   auto cp=inner.getPorts()[old.at("hostClock")],rp=inner.getPorts()[old.at("hostReset")];
   if(cp.type!=ClockType::get(ctx)||cp.direction!=Direction::In||rp.type!=uint(1)||rp.direction!=Direction::In)
@@ -146,12 +158,15 @@ LogicalResult goldengate::attachCPUStreamPort(CircuitOp circuit,
   InstanceOp sim,companion;unsigned instances=0;
   for(auto i:inner.getOps<InstanceOp>()) {
     ++instances;
-    if(i.getName()=="sim" && i.getModuleName()==(nic ? "GGNICLoopbackCPUStreamResponseBufferWrapper" : print ?
-        (selected ? "GGSelectedPrintCPUStreamResponseBufferWrapper" : "GGPrintCPUStreamResponseBufferWrapper") : "GGHostMemoryReadResponseWrapper")) sim=i;
-    if(i.getName()==(print||nic ? "bQueue" : "memory_port") &&
-        i.getModuleName()==(print||nic ? "GGCPUStreamBQueue2" : "GGHostMemoryPortAdapter")) companion=i;
+    if(memoryless&&i.getName()=="sim")sim=i;
+    if(i.getName()=="sim" && (crossbar ?
+        (i.getModuleName()=="GGFASEDAddressTranslationWrapper"||i.getModuleName()=="GGPrintLoadMemWrapper") :
+        i.getModuleName()==(nic ? "GGNICLoopbackCPUStreamResponseBufferWrapper" : print ?
+        (selected ? "GGSelectedPrintCPUStreamResponseBufferWrapper" : "GGPrintCPUStreamResponseBufferWrapper") : "GGHostMemoryReadResponseWrapper"))) sim=i;
+    if(i.getName()==(crossbar?"memory_crossbar":print||nic ? "bQueue" : "memory_port") &&
+        i.getModuleName()==(crossbar?"GGHostMemoryCrossbar":print||nic ? "GGCPUStreamBQueue2" : "GGHostMemoryPortAdapter")) companion=i;
   }
-  if(used||instances!=2||!sim||!companion)
+  if(used||instances!=(memoryless?1u:2u)||!sim||(!memoryless&&!companion))
     return reject("CPU stream platform adapter requires the unique selected wrapper and retained companion");
   auto arg=[&](FModuleOp m,unsigned i){return m.getBodyBlock()->getArgument(i);};
   auto childPort=[](InstanceOp i,StringRef n)->Value {
@@ -200,12 +215,12 @@ LogicalResult goldengate::attachCPUStreamPort(CircuitOp circuit,
     return BundleType::get(ctx,{{b.getStringAttr("ready"),true,uint(1)},
       {b.getStringAttr("valid"),false,uint(1)},{b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
-  auto address=token({{"id",16},{"addr",64},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4}});
+  auto address=token({{"id",cpuIDBits},{"addr",64},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4}});
   auto master=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},
-    {b.getStringAttr("w"),false,token({{"data",512},{"strb",64},{"last",1}})},
-    {b.getStringAttr("b"),true,token({{"id",16},{"resp",2}})},
+    {b.getStringAttr("w"),false,token({{"data",cpuDataBits},{"strb",cpuDataBits / 8},{"last",1}})},
+    {b.getStringAttr("b"),true,token({{"id",cpuIDBits},{"resp",2}})},
     {b.getStringAttr("ar"),false,address},
-    {b.getStringAttr("r"),true,token({{"id",16},{"data",512},{"resp",2},{"last",1}})}});
+    {b.getStringAttr("r"),true,token({{"id",cpuIDBits},{"data",cpuDataBits},{"resp",2},{"last",1}})}});
   SmallVector<PortInfo> hp{{b.getStringAttr("cpu_managed_axi4"),master,Direction::In}};
   for(auto leaf:leaves)hp.push_back({b.getStringAttr("stream_"+leaf.name.str()),uint(leaf.width),leaf.direction==Direction::In?Direction::Out:Direction::In});
   b.setInsertionPointToEnd(circuit.getBodyBlock());

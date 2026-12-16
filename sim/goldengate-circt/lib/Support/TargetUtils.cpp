@@ -1,5 +1,10 @@
 // See LICENSE for license details.
 #include "goldengate/TargetUtils.h"
+#include "goldengate/AnnotationTargetIndex.h"
+#include "goldengate/HierarchicalTargets.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringMap.h"
 
 using namespace circt::firrtl;
 
@@ -64,9 +69,10 @@ bool selectField(FIRRTLBaseType &type, llvm::StringRef path,
 }
 } // namespace
 
-std::optional<goldengate::GGTarget>
-goldengate::resolveAnnotationTarget(CircuitOp circuit, llvm::StringRef spelling,
-                                    std::string &error) {
+static std::optional<goldengate::GGTarget> resolveAnnotationTargetImpl(
+    CircuitOp circuit, llvm::StringRef spelling, std::string &error,
+    llvm::function_ref<FModuleLike(llvm::StringRef)> findModule,
+    llvm::function_ref<std::optional<unsigned>(FModuleLike, llvm::StringRef)> findPort) {
   if (!spelling.consume_front("~")) {
     error = "target must begin with '~'";
     return std::nullopt;
@@ -83,27 +89,18 @@ goldengate::resolveAnnotationTarget(CircuitOp circuit, llvm::StringRef spelling,
     error = "hierarchical targets are not supported yet";
     return std::nullopt;
   }
-  FModuleLike module;
-  for (auto &op : circuit.getBodyBlock()->getOperations()) {
-    auto candidate = mlir::dyn_cast<FModuleLike>(&op);
-    if (candidate && candidate.getModuleName() == moduleAndPort.first) {
-      module = candidate;
-      break;
-    }
-  }
+  auto module = findModule(moduleAndPort.first);
   if (!module) {
     error = "target module does not exist: " + moduleAndPort.first.str();
     return std::nullopt;
   }
   if (moduleAndPort.second.empty())
-    return GGTarget{circuit, module, std::nullopt};
+    return goldengate::GGTarget{circuit, module, std::nullopt};
   llvm::StringRef portAndPath = moduleAndPort.second;
   auto firstField = portAndPath.find_first_of(".[");
   llvm::StringRef portName = portAndPath.take_front(firstField);
-  for (unsigned i = 0, n = module.getNumPorts(); i != n; ++i) {
-    if (module.getPortName(i) != portName)
-      continue;
-    auto type = mlir::dyn_cast<FIRRTLBaseType>(module.getPortType(i));
+  if (auto port = findPort(module, portName)) {
+    auto type = mlir::dyn_cast<FIRRTLBaseType>(module.getPortType(*port));
     if (!type) {
       error = "target port is not a FIRRTL base type: " + portName.str();
       return std::nullopt;
@@ -113,10 +110,67 @@ goldengate::resolveAnnotationTarget(CircuitOp circuit, llvm::StringRef spelling,
     if (!selectField(type, portAndPath.drop_front(portName.size()), fieldID,
                      groundName, error))
       return std::nullopt;
-    return GGTarget{circuit, module, i, fieldID, std::move(groundName)};
+    return goldengate::GGTarget{circuit, module, *port, fieldID, std::move(groundName)};
   }
   error = "target port does not exist: " + portName.str();
   return std::nullopt;
+}
+
+std::optional<goldengate::GGTarget>
+goldengate::resolveAnnotationTarget(CircuitOp circuit, llvm::StringRef spelling,
+                                    std::string &error) {
+  return resolveAnnotationTargetImpl(circuit, spelling, error,
+      [&](llvm::StringRef name) -> FModuleLike {
+        for (auto &op : circuit.getBodyBlock()->getOperations())
+          if (auto module = mlir::dyn_cast<FModuleLike>(&op);
+              module && module.getModuleName() == name)
+            return module;
+        return {};
+      },
+      [](FModuleLike module, llvm::StringRef name) -> std::optional<unsigned> {
+        for (unsigned i = 0, n = module.getNumPorts(); i != n; ++i)
+          if (module.getPortName(i) == name)
+            return i;
+        return std::nullopt;
+      });
+}
+
+struct goldengate::AnnotationTargetIndex::Impl {
+  CircuitOp circuit;
+  llvm::StringMap<FModuleLike> modules;
+  llvm::DenseMap<mlir::Operation *, llvm::StringMap<unsigned>> ports;
+};
+
+goldengate::AnnotationTargetIndex::AnnotationTargetIndex(CircuitOp circuit)
+    : impl(std::make_unique<Impl>()) {
+  impl->circuit = circuit;
+  for (auto &op : circuit.getBodyBlock()->getOperations())
+    if (auto module = mlir::dyn_cast<FModuleLike>(&op))
+      // Match the legacy resolver's first-declaration semantics, including
+      // malformed input inspected before a separate symbol verifier rejects it.
+      impl->modules.try_emplace(module.getModuleName(), module);
+}
+
+goldengate::AnnotationTargetIndex::~AnnotationTargetIndex() = default;
+
+std::optional<goldengate::GGTarget>
+goldengate::AnnotationTargetIndex::resolve(llvm::StringRef spelling,
+                                          std::string &error) {
+  return resolveAnnotationTargetImpl(impl->circuit, spelling, error,
+      [&](llvm::StringRef name) -> FModuleLike {
+        auto found = impl->modules.find(name);
+        return found == impl->modules.end() ? FModuleLike() : found->second;
+      },
+      [&](FModuleLike module, llvm::StringRef name) -> std::optional<unsigned> {
+        auto inserted = impl->ports.try_emplace(module.getOperation());
+        auto &ports = inserted.first->second;
+        if (inserted.second)
+          for (unsigned i = 0, n = module.getNumPorts(); i != n; ++i)
+            ports.try_emplace(module.getPortName(i), i);
+        auto found = ports.find(name);
+        return found == ports.end() ? std::nullopt
+                                    : std::optional<unsigned>(found->second);
+      });
 }
 
 mlir::Operation *goldengate::resolveInternalAnnotationTarget(
@@ -189,4 +243,21 @@ goldengate::resolveInternalFieldTarget(CircuitOp circuit,
                             groundName, error))
     return std::nullopt;
   return GGInternalTarget{op->getParentOfType<FModuleOp>(), op, fieldID, type};
+}
+
+bool goldengate::isScalarClockAnnotationTarget(CircuitOp circuit,
+                                               llvm::StringRef spelling) {
+  std::string diagnostic;
+  // Validate every instance edge before resolving the retained local identity.
+  // Clock-output internalization preserves the exact former observation path.
+  auto selected = resolveHierarchicalReference(circuit, spelling, diagnostic);
+  if (!selected) return false;
+  spelling = selected->localTarget;
+  auto port = resolveAnnotationTarget(circuit, spelling, diagnostic);
+  if (port && port->port && port->fieldID.value_or(0) == 0 &&
+      mlir::isa<ClockType>(port->module.getPortType(*port->port)))
+    return true;
+  auto *declaration = resolveInternalAnnotationTarget(circuit, spelling, diagnostic);
+  return declaration && declaration->getNumResults() == 1 &&
+         mlir::isa<ClockType>(declaration->getResult(0).getType());
 }

@@ -11,30 +11,36 @@
 #include "goldengate/FASEDIngressCredits.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit, std::string &error) {
-  auto geometry = getFASEDGeometry(circuit);
-  constexpr llvm::StringLiteral helperName = "GGFASEDIngressCredits";
-  const bool selected = circuit.getName() == "GGSelectedPrintFASEDIngressARQueueWrapper";
-  const llvm::StringRef wrapperName = selected ? "GGSelectedPrintFASEDIngressCreditsWrapper"
-                                               : "GGFASEDIngressCreditsWrapper";
+static LogicalResult addFASEDIngressCreditsOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selected,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selected,validateOnly,"FASEDIngressARQueueWrapper","FASEDIngressCreditsWrapper");
+  const llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
+  const std::string helperName=modelName("GGFASEDIngressCredits");
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (!selected && circuit.getName() != "GGFASEDIngressARQueueWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED ingress credits require the active AR ingress wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == helperName || m.getModuleName() == wrapperName)
       return reject("FASED ingress credit helper or wrapper already exists");
     if (m.getModuleName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw) return reject("FASED ingress credits need top, engine and annotations");
   unsigned maxWrites, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, maxWrites, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"), maxWrites, countWidth, error)))
     return failure();
   auto *context = circuit.getContext(); OpBuilder b(context); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(context, w, false); };
@@ -44,19 +50,19 @@ LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit, std::string 
     for (auto [n,w] : fields) elements.push_back({b.getStringAttr(n), false, uint(w)});
     return BundleType::get(context, elements);
   };
-  auto address = bundle({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},
-      {"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
+  auto address = bundle({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},
+      {"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
   auto data = bundle({{"user", 1},
                       {"strb", geometry.dataBits / 8},
-                      {"id", 4},
+                      {"id", geometry.idBits},
                       {"last", 1},
                       {"data", geometry.dataBits}});
   auto token = [&](BundleType payload) { return BundleType::get(context,
       {{b.getStringAttr("ready"),true,bit},{b.getStringAttr("valid"),false,bit},
        {b.getStringAttr("bits"),false,payload}}); };
-  const llvm::StringRef required[]{"hostClock","fased_ingress_reset",
-      "fased_ingress_aw_enq_fire","fased_ingress_w_last_fire",
-      "fased_ingress_aw_deq","fased_ingress_w_deq"};
+  const std::string required[]{"hostClock",modelName("fased_ingress_reset"),
+      modelName("fased_ingress_aw_enq_fire"),modelName("fased_ingress_w_last_fire"),
+      modelName("fased_ingress_aw_deq"),modelName("fased_ingress_w_deq")};
   const Type types[]{ClockType::get(context),bit,bit,bit,token(address),token(data)};
   unsigned indices[6];
   for (unsigned j=0;j<6;++j) {
@@ -68,7 +74,7 @@ LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit, std::string 
     indices[j]=*index;
   }
   for (auto p : inner.getPorts())
-    if (p.name == "fased_ingress_relaxed" || p.name == "fased_ingress_credits")
+    if (p.name == modelName("fased_ingress_relaxed") || p.name == modelName("fased_ingress_credits"))
       return reject("FASED ingress credit boundary already exists");
   bool used=false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName()==inner.getName(); });
@@ -76,6 +82,7 @@ LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit, std::string 
   auto status = BundleType::get(context, {{b.getStringAttr("awValue"),false,countType},
       {b.getStringAttr("wValue"),false,countType},{b.getStringAttr("awEmpty"),false,bit},
       {b.getStringAttr("wEmpty"),false,bit},{b.getStringAttr("writeReqDone"),false,bit}});
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   SmallVector<PortInfo> hp{{b.getStringAttr("clock"),ClockType::get(context),Direction::In},
       {b.getStringAttr("reset"),bit,Direction::In},{b.getStringAttr("relaxed"),bit,Direction::In},
@@ -113,8 +120,8 @@ LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit, std::string 
   SmallVector<PortInfo> ports; SmallVector<unsigned> copied;
   for (auto [i,p] : llvm::enumerate(inner.getPorts())) {copied.push_back(i);ports.push_back(p);}
   unsigned added=ports.size();
-  ports.push_back({b.getStringAttr("fased_ingress_relaxed"),bit,Direction::In});
-  ports.push_back({b.getStringAttr("fased_ingress_credits"),status,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_ingress_relaxed")),bit,Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_ingress_credits")),status,Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -158,4 +165,8 @@ LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit, std::string 
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::addFASEDIngressCredits(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDIngressCreditsOne);
 }

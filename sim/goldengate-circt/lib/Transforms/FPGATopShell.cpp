@@ -13,6 +13,9 @@
 #include "goldengate/FPGATopShell.h"
 #include "goldengate/AnnotationClasses.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 #include <map>
 #include <set>
@@ -43,10 +46,10 @@ bool flatten(Type t, std::string path, bool input, Contract &out,
   auto u = dyn_cast<UIntType>(t);
   return u && u.getWidth() && out.emplace(path, std::make_pair(*u.getWidth(), input)).second;
 }
-Contract expected(StringRef root, bool isF2) {
+Contract expected(StringRef root, unsigned controlBits, unsigned hostAddrBits, unsigned cpuIDBits, unsigned cpuDataBits, unsigned memoryIDBits) {
   Contract out;
   using Fields = ArrayRef<std::pair<StringRef, unsigned>>;
-  bool master = root == "mem_0";
+  bool master = root.starts_with("mem_");
   auto channel = [&](StringRef n, Fields fields) {
     bool request = n == "aw" || n == "w" || n == "ar";
     bool input = request != master;
@@ -56,32 +59,94 @@ Contract expected(StringRef root, bool isF2) {
     for (auto [f,w] : fields) out[prefix + ".bits." + f.str()] = {w,input};
   };
   if (root == "ctrl") {
-    const std::pair<StringRef,unsigned> address[]{{"addr",isF2?32u:25u},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4},{"region",4},{"id",12},{"user",1}};
+    const std::pair<StringRef,unsigned> address[]{{"addr",controlBits},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4},{"region",4},{"id",12},{"user",1}};
     channel("aw",address); channel("ar",address);
     channel("w",{{"data",32},{"last",1},{"id",12},{"strb",4},{"user",1}});
     channel("b",{{"resp",2},{"id",12},{"user",1}});
     channel("r",{{"resp",2},{"data",32},{"last",1},{"id",12},{"user",1}});
   } else {
-    const std::pair<StringRef,unsigned> address[]{{"id",16},{"addr",master?34u:64u},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4}};
+    const std::pair<StringRef,unsigned> address[]{{"id",master?memoryIDBits:cpuIDBits},{"addr",master?hostAddrBits:64u},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4}};
     channel("aw",address); channel("ar",address);
-    channel("w",{{"data",master?64u:512u},{"strb",master?8u:64u},{"last",1}});
-    channel("b",{{"id",16},{"resp",2}});
-    channel("r",{{"id",16},{"data",master?64u:512u},{"resp",2},{"last",1}});
+    channel("w",{{"data",master?64u:cpuDataBits},{"strb",master?8u:cpuDataBits / 8},{"last",1}});
+    channel("b",{{"id",master?memoryIDBits:cpuIDBits},{"resp",2}});
+    channel("r",{{"id",master?memoryIDBits:cpuIDBits},{"data",master?64u:cpuDataBits},{"resp",2},{"last",1}});
   }
   return out;
 }
 } // namespace
+namespace {
+LogicalResult forwardMemorylessControl(CircuitOp circuit,std::string &error) {
+  auto reject=[&](StringRef why){error=why.str();return failure();};
+  constexpr StringLiteral oldName="GGControlMasterWrapper",newName="GGNoMemoryPlatformWrapper";
+  bool memory;
+  if(failed(goldengate::getHostMemoryEnabled(circuit,memory,error)))return failure();
+  if(memory||circuit.getName()!=oldName)return reject("memoryless forwarding requires the completed control master");
+  auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");FModuleOp inner;
+  for(auto m:circuit.getOps<FModuleLike>()) {
+    if(m.getModuleName()==newName)return reject("memoryless platform wrapper already exists");
+    if(m.getModuleName()==oldName)inner=dyn_cast<FModuleOp>(m.getOperation());
+  }
+  if(!inner||!raw)return reject("memoryless platform requires its control master and annotations");
+  bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==oldName;});
+  if(used)return reject("memoryless control master must be uninstantiated");
+  auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
+  b.setInsertionPointToEnd(circuit.getBodyBlock());
+  auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(newName),inner.getConventionAttr(),inner.getPorts());
+  b.setInsertionPointToStart(wrapper.getBodyBlock());auto sim=b.create<InstanceOp>(loc,inner,"sim");
+  for(auto [i,p]:llvm::enumerate(inner.getPorts())) {
+    Value a=wrapper.getArgument(i),v=sim.getResult(i);
+    b.create<ConnectOp>(loc,p.direction==Direction::In?v:a,p.direction==Direction::In?a:v);
+  }
+  std::string oldCircuit="~"+oldName.str(),nextCircuit="~"+newName.str();
+  std::string topPort="|"+oldName.str()+">";
+  std::function<Attribute(Attribute)> retarget=[&](Attribute a)->Attribute {
+    if(auto s=dyn_cast<StringAttr>(a)) {
+      auto value=s.getValue();if(value==oldCircuit)return b.getStringAttr(nextCircuit);
+      if(!value.consume_front(oldCircuit+"|"))return a;
+      std::string suffix="|"+value.str();StringRef reference(suffix);
+      if(reference.consume_front(topPort))suffix="|"+newName.str()+">"+reference.str();
+      return b.getStringAttr(nextCircuit+suffix);
+    }
+    if(auto xs=dyn_cast<ArrayAttr>(a)){SmallVector<Attribute> out;for(auto x:xs)out.push_back(retarget(x));return b.getArrayAttr(out);}
+    if(auto xs=dyn_cast<DictionaryAttr>(a)){NamedAttrList out;for(auto x:xs)out.set(x.getName(),retarget(x.getValue()));return out.getDictionary(ctx);}
+    return a;
+  };
+  circuit->setAttr("rawAnnotations",retarget(raw));circuit.setNameAttr(b.getStringAttr(newName));return success();
+}
+}
 LogicalResult goldengate::assembleFPGATopShell(CircuitOp circuit,
-                                              std::string &error, bool isF2) {
-  return attachFPGATopShell(circuit, circuit.getName(), error, isF2);
+                                              std::string &error, bool isF2,
+                                              unsigned controlAddressBits) {
+  if(circuit.getName()=="GGControlMasterWrapper") {
+    // Check the complete composition before changing the caller's circuit.
+    // The extra stateless boundary forwards the control bundle assembled from
+    // scalar dispatcher ports, just as the CPU/memory adapters do otherwise.
+    OwningOpRef<CircuitOp> staged(cast<CircuitOp>(circuit->clone()));
+    if(failed(forwardMemorylessControl(*staged,error))||
+        failed(attachFPGATopShell(*staged,staged->getName(),error,isF2,controlAddressBits)))return failure();
+    if(failed(forwardMemorylessControl(circuit,error)))return failure();
+  }
+  return attachFPGATopShell(circuit, circuit.getName(), error, isF2, controlAddressBits);
 }
 LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
                                            StringRef oldName,
-                                           std::string &error, bool isF2) {
+                                           std::string &error, bool isF2,
+                                           unsigned controlAddressBits) {
+  unsigned controlBits=controlAddressBits?controlAddressBits:(isF2?32u:25u);
+  if(controlBits<3||controlBits>63){error="FPGATop control address width must be from3 through63";return failure();}
+  HostMemoryPlatformGeometry memoryGeometry;
+  if(failed(getHostMemoryPlatformGeometry(circuit,memoryGeometry,error)))return failure();
+  unsigned hostAddrBits=memoryGeometry.addressBits;
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   constexpr StringLiteral newName="FPGATop";
   auto reject=[&](StringRef s){error=s.str();return failure();};
+  bool memory;
+  if(failed(getHostMemoryEnabled(circuit,memory,error)))return failure();
   bool print = oldName == "GGPrintCPUStreamPlatformWrapper";
-  bool noCPU = oldName == "GGHostMemoryPlatformWrapper";
+  bool crossbar = oldName == "GGHostMemoryCrossbarWrapper";
+  bool noCPU = !memory ? oldName=="GGNoMemoryPlatformWrapper" : oldName == "GGHostMemoryPlatformWrapper" || crossbar;
   if (!print && !noCPU && oldName != "GGCPUStreamPlatformWrapper")
     return reject("unsupported FPGATop CPU platform boundary");
   FModuleOp inner;
@@ -95,6 +160,10 @@ LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
   std::map<std::string,unsigned> old;
   std::map<std::string,std::string> publicNames{{"hostClock","clock"},{"hostReset","reset"},{"ctrl","ctrl"},{"mem_0","mem_0"},{"cpu_managed_axi4","cpu_managed_axi4"}};
   if (noCPU) publicNames.erase("cpu_managed_axi4");
+  if (!memory) publicNames.erase("mem_0");
+  for(unsigned i=1;i<memoryGeometry.connectedChannels;++i) {
+    auto name="mem_"+std::to_string(i);publicNames[name]=name;
+  }
   const std::set<std::string> clocks{"peekPokeBridge_clock","resetBridge_clock","ep_clock","ep_1_clock","ep_2_clock","tracerv_tiletrace_clock","ep_3_clock"};
   // PrintSynthesis exports aliases of target domain clocks after bridge
   // extraction. They remain private observations in the complete platform.
@@ -153,7 +222,7 @@ LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
         if (!u||u.getWidth()!=1||p.direction!=Direction::In) return reject("invalid host reset port");
       } else {
         Contract actual;
-        if (!isa<BundleType>(p.type)||!flatten(p.type,n.str(),p.direction==Direction::In,actual)||actual!=expected(n, isF2))
+        if (!isa<BundleType>(p.type)||!flatten(p.type,n.str(),p.direction==Direction::In,actual)||actual!=expected(n, controlBits, hostAddrBits, cpuIDBits, cpuDataBits, memoryGeometry.idBits))
           return reject("platform AXI4 fields have unsupported widths, directions or field names");
       }
     } else {
@@ -176,19 +245,53 @@ LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
   InstanceOp sim,cpu; unsigned instances=0;
   for (auto i:inner.getOps<InstanceOp>()) {
     ++instances;
-    if (i.getName()=="sim"&&i.getModuleName()==
+    if(!memory&&i.getName()=="sim")sim=i;
+    if (i.getName()=="sim"&&(crossbar ?
+        (i.getModuleName()=="GGFASEDAddressTranslationWrapper"||i.getModuleName()=="GGPrintLoadMemWrapper") :
+        i.getModuleName()==
         (noCPU ? "GGHostMemoryReadResponseWrapper" :
-         print ? "GGPrintCPUStreamWriteResponseBufferWrapper" : "GGHostMemoryPlatformWrapper")) sim=i;
+         print ? "GGPrintCPUStreamWriteResponseBufferWrapper" : "GGHostMemoryPlatformWrapper")||
+        (!noCPU&&!print&&i.getModuleName()=="GGHostMemoryCrossbarWrapper"))) sim=i;
     if ((!noCPU && i.getName()=="cpu_port"&&i.getModuleName()=="GGCPUStreamPortAdapter") ||
-        (noCPU && i.getName()=="memory_port"&&i.getModuleName()=="GGHostMemoryPortAdapter")) cpu=i;
+        (noCPU && !crossbar && i.getName()=="memory_port"&&i.getModuleName()=="GGHostMemoryPortAdapter")||
+        (crossbar&&i.getName()=="memory_crossbar"&&i.getModuleName()=="GGHostMemoryCrossbar")) cpu=i;
   }
-  if (used||instances!=2||!sim||!cpu) return reject("FPGATop shell requires the unique CPU platform wrapper");
+  if (used||instances!=(!memory&&noCPU?1u:2u)||!sim||(!cpu&&!(noCPU&&!memory))) return reject("FPGATop shell requires the unique CPU platform wrapper");
+  if(crossbar) {
+    FModuleOp crossbarModule;
+    for(auto m:circuit.getOps<FModuleOp>())if(m.getName()==cpu.getModuleName())crossbarModule=m;
+    auto ranges=crossbarModule?crossbarModule->getAttrOfType<ArrayAttr>("goldengate.hostMemoryInputIDRanges"):ArrayAttr();
+    unsigned inputCount=ranges?ranges.size():2;
+    unsigned memoryPort=inputCount+2;
+    if(inputCount<2||cpu.getNumResults()!=memoryPort+1||cpu.getPortName(0)!="clock"||cpu.getPortName(1)!="reset"||
+        cpu.getPortName(2)!="loadmem"||cpu.getPortName(memoryPort)!="mem"||
+        cpu.getPortDirection(0)!=Direction::In||cpu.getPortDirection(1)!=Direction::In||
+        cpu.getPortDirection(2)!=Direction::In||cpu.getPortDirection(memoryPort)!=Direction::Out||
+        !isa<ClockType>(cpu.getResult(0).getType())||cpu.getResult(1).getType()!=UIntType::get(circuit.getContext(),1))
+      return reject("crossbar shell requires the complete host-clocked source/vector interface");
+    for(unsigned input=1;input<inputCount;++input)
+      if(cpu.getPortName(2+input)!=(ranges?"target_"+std::to_string(input-1):std::string("target"))||cpu.getPortDirection(2+input)!=Direction::In)
+        return reject("crossbar shell has an unexpected source port");
+    auto vector=dyn_cast<FVectorType>(cpu.getResult(memoryPort).getType());
+    if(!vector||vector.getNumElements()!=memoryGeometry.connectedChannels||
+        vector.getElementType()!=inner.getPortType(old.at("mem_0")))
+      return reject("crossbar shell requires the negotiated physical memory vector");
+  }
   for (auto [n,name]:publicNames) {
-    auto instance=(n=="cpu_managed_axi4" || (noCPU && n=="mem_0"))?cpu:sim; Value v;
-    for (auto [i,p]:llvm::enumerate(instance.getPortNames()))
-      if (cast<StringAttr>(p).getValue()==(noCPU && n=="mem_0" ? "out" : n)) v=instance.getResult(i);
+    auto instance=(n=="cpu_managed_axi4" || (noCPU && StringRef(n).starts_with("mem_")))?cpu:sim; Value v;
+    if(crossbar&&StringRef(n).starts_with("mem_")) {
+      unsigned index;StringRef(n).drop_front(4).getAsInteger(10,index);
+      unsigned memoryPort=cpu.getNumResults()-1;
+      auto vector=dyn_cast<FVectorType>(cpu.getResult(memoryPort).getType());
+      if(!vector||vector.getNumElements()!=memoryGeometry.connectedChannels)
+        return reject("crossbar shell requires its negotiated channel vector");
+      for(auto conn:inner.getOps<ConnectOp>())if(conn.getDest()==inner.getArgument(old.at(n)))
+        if(auto element=conn.getSrc().getDefiningOp<SubindexOp>();element&&element.getInput()==cpu.getResult(memoryPort)&&element.getIndex()==index)v=conn.getSrc();
+    } else for (auto [i,p]:llvm::enumerate(instance.getPortNames()))
+      if (cast<StringAttr>(p).getValue()==(noCPU && !crossbar && n=="mem_0" ? "out" : n)) v=instance.getResult(i);
     auto p = inner.getPortDirection(old.at(n)); Value a=inner.getBodyBlock()->getArgument(old.at(n));
-    if (!v||v.getType()!=a.getType()||!a.hasOneUse()||!v.hasOneUse())
+    bool crossbarClock=crossbar&&(n=="hostClock"||n=="hostReset");
+    if (!v||v.getType()!=a.getType()||(!crossbarClock&&!a.hasOneUse())||!v.hasOneUse())
       return reject("platform port requires one exact child forwarding use");
     Value dest=p==Direction::In?v:a,src=p==Direction::In?a:v;
     unsigned count=0; bool wrong=false;
@@ -201,6 +304,12 @@ LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
       if (d==dest) {++count;wrong|=s!=src;}
     });
     if (count!=1||wrong) return reject("platform port requires a unique direct child connection");
+    if(crossbarClock) {
+      auto input=cpu.getResult(n=="hostClock"?0:1);unsigned matches=0;
+      for(auto conn:inner.getOps<StrictConnectOp>())matches+=conn.getDest()==input&&conn.getSrc()==a;
+      if(matches!=1||!input.hasOneUse()||std::distance(a.use_begin(),a.use_end())!=2)
+        return reject("crossbar shell requires direct host clock/reset binding to both children");
+    }
   }
   unsigned hostClock=0,hostReset=0;
   for (auto a:raw) {
@@ -221,10 +330,20 @@ LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
   auto *ctx=circuit.getContext(); OpBuilder b(ctx); auto loc=circuit.getLoc();
   SmallVector<PortInfo> ports;
   const auto innerPorts = inner.getPorts();
-  SmallVector<StringRef> inputNames{"hostClock","hostReset","ctrl","mem_0"};
+  SmallVector<StringRef> inputNames{"hostClock","hostReset","ctrl"};
+  if(memory)inputNames.push_back("mem_0");
+  SmallVector<std::string> memoryNames;
+  for(unsigned i=1;i<memoryGeometry.connectedChannels;++i)memoryNames.push_back("mem_"+std::to_string(i));
+  for(auto &name:memoryNames)inputNames.push_back(name);
   if (!noCPU) inputNames.push_back("cpu_managed_axi4");
   for (auto n:inputNames) {
     auto p=innerPorts[old.at(n.str())]; p.name=b.getStringAttr(publicNames.at(n.str())); ports.push_back(p);
+  }
+  // FPGATop exposes every physical node, including AXI4TieOff nodes outside
+  // the allocated span. Request payloads are DontCare; valid and response
+  // ready are false, matching midas/widgets/AXI4TieOff.scala.
+  for(unsigned i=memoryGeometry.connectedChannels;memory&&i<memoryGeometry.channels;++i) {
+    auto p=innerPorts[old.at("mem_0")];p.name=b.getStringAttr("mem_"+std::to_string(i));ports.push_back(p);
   }
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(newName),inner.getConventionAttr(),ports);
@@ -232,6 +351,13 @@ LogicalResult goldengate::attachFPGATopShell(CircuitOp circuit,
   for (auto [i,n]:llvm::enumerate(inputNames)) {
     auto p=ports[i]; Value a=wrapper.getBodyBlock()->getArgument(i),v=instance.getResult(old.at(n.str()));
     b.create<ConnectOp>(loc,p.direction==Direction::In?v:a,p.direction==Direction::In?a:v);
+  }
+  auto field=[&](Value v,StringRef n)->Value{return b.create<SubfieldOp>(loc,v,n);};
+  for(unsigned i=inputNames.size();i<ports.size();++i)for(auto ch:{"aw","w","ar","b","r"}) {
+    Value channel=field(wrapper.getArgument(i),ch);bool response=StringRef(ch)=="b"||StringRef(ch)=="r";
+    b.create<StrictConnectOp>(loc,field(channel,response?"ready":"valid"),
+      b.create<ConstantOp>(loc,UIntType::get(ctx,1),APInt(1,0)));
+    if(!response)b.create<ConnectOp>(loc,field(channel,"bits"),b.create<InvalidValueOp>(loc,field(channel,"bits").getType()));
   }
   std::string op="~"+oldName.str(),np="~"+newName.str(),mp="|"+oldName.str()+">";
   std::function<Attribute(Attribute)> retarget=[&](Attribute a)->Attribute {

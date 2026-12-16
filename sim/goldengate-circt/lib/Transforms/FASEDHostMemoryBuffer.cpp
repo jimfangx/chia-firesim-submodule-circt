@@ -3,52 +3,59 @@
 // Default BufferParams: depth two, no flow and no pipe on all five channels.
 #include "goldengate/FASEDHostMemoryBuffer.h"
 #include "mlir/IR/Builders.h"
-#include "goldengate/FASEDGeometry.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/FASEDHostStages.h"
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDHostMemoryBuffer(CircuitOp circuit,
-                                                  std::string &error) {
-  constexpr StringLiteral topName="GGFASEDAddressTranslationWrapper";
-  constexpr StringLiteral helperName="GGFASEDHostMemoryBuffer";
-  const StringRef queueNames[]{"GGFASEDMemoryAddressQueue2", "GGFASEDMemoryWriteQueue2",
-    "GGFASEDMemoryAckQueue2", "GGFASEDMemoryReadQueue2"};
+static LogicalResult bufferHostModel(CircuitOp circuit,unsigned index,unsigned count,
+    bool validateOnly,std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(goldengate::getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
+  goldengate::FASEDModelStage stage(index,count,false,validateOnly,"","FASEDAddressTranslationWrapper");
+  auto geometry=stage.geometry(circuit);
+  if(!goldengate::validFASEDGeometry(geometry)) {
+    error="invalid FASED target geometry";return failure();
+  }
+  auto topName=stage.modelWrapper("FASEDAddressTranslationWrapper");
+  auto innerName=index?"GGFASEDAddressTranslationWrapper_"+std::to_string(index-1):std::string("GGFASEDHostMemoryWrapper");
+  auto helperName=stage.name("GGFASEDHostMemoryBuffer");
+  auto memoryName=stage.name("fased_host_mem");
+  const std::string queueNames[]{stage.name("GGFASEDMemoryAddressQueue2"),stage.name("GGFASEDMemoryWriteQueue2"),
+    stage.name("GGFASEDMemoryAckQueue2"),stage.name("GGFASEDMemoryReadQueue2")};
   auto reject=[&](StringRef s){error=s.str();return failure();};
   FModuleOp top,inner,translation,engine;
-  unsigned engines=0;
   for(auto m:circuit.getOps<FModuleLike>()) {
     auto n=m.getModuleName();
-    if(n==helperName || llvm::is_contained(queueNames,n))return reject("FASED host memory buffer already exists");
+    if(n==helperName || llvm::is_contained(queueNames,n.str()))return reject("FASED host memory buffer already exists");
     auto f=dyn_cast<FModuleOp>(m.getOperation());if(!f)continue;
     if(n==topName)top=f;
-    if(n=="GGFASEDHostMemoryWrapper")inner=f;
-    if(n=="GGFASEDAddressTranslation")translation=f;
-    if(auto k=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(k.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+    if(n==innerName)inner=f;
+    if(n==stage.name("GGFASEDAddressTranslation"))translation=f;
+    if(n==stage.name("GGFASEDTokenEngine"))engine=f;
   }
-  if(circuit.getName()!=topName || !top || !inner || !translation ||
-     !engine || engines!=1 || engine.getName()!="GGFASEDTokenEngine" ||
-     !circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
-    return reject("FASED host memory buffer requires the active translation boundary and annotations");
+  if(circuit.getName()!="GGFASEDAddressTranslationWrapper" || !top || !inner || !translation ||
+     !engine || !circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
+    return reject("FASED host memory buffer requires the active per-model translation boundary and annotations");
+  if(failed(goldengate::checkFASEDHostOwner(circuit,topName,error)))return failure();
   auto key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
-  // These host stages retain the same hardware for selected idReuse 1/2.
-  // The deinterleaver uses eight beats per ID, independent of per-ID flight;
-  // buffers and source arbitration retain their fixed depths. Validate every
-  // integer before extraction so malformed/wide annotations reject atomically.
+  if(!key)return reject("FASED host memory buffer lacks its constructor");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
+  // Buffer depths remain two; payload and ID widths belong to this model.
+  // Validate every integer before extraction and before mutation.
   auto has=[](DictionaryAttr d,StringRef n,int v){
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
-    return a&&a.getValue().getBitWidth()<=64&&a.getInt()==v;
+    return a&&!isa<BoolAttr>(a)&&a.getValue().getBitWidth()<=64&&a.getInt()==v;
   };
   auto positive=[](DictionaryAttr d,StringRef n){
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
-    return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
+    return a&&!isa<BoolAttr>(a)&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  if (!has(widths, "addrBits", 35) ||
-      !validFASEDGeometry(getFASEDGeometry(circuit)) ||
-      !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
+  if (!has(widths, "addrBits", geometry.addrBits) ||
+      !goldengate::validFASEDGeometry(geometry) ||
+      !has(widths, "idBits", geometry.idBits) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
-    return reject("FASED host memory buffer supports the recorded sixteen-ID eight-beat profile");
+    return reject("FASED host memory buffer supports the constructor-sized ID and transfer profile");
   auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
   auto uint=[&](unsigned w){return UIntType::get(ctx,w,false);};
   auto token=[&](ArrayRef<std::pair<StringRef,unsigned>> fs){
@@ -58,19 +65,19 @@ LogicalResult goldengate::addFASEDHostMemoryBuffer(CircuitOp circuit,
       {b.getStringAttr("valid"),false,uint(1)},
       {b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
-  auto address=token({{"id",4},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
-      {"burst",2},{"size",3},{"len",8},{"addr",34}});
+  auto address=token({{"id",geometry.idBits},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
+      {"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});
   auto master=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},
     {b.getStringAttr("w"),false,token({{"strb",8},{"last",1},{"data",64}})},
-    {b.getStringAttr("b"),true,token({{"id",4},{"resp",2}})},
+    {b.getStringAttr("b"),true,token({{"id",geometry.idBits},{"resp",2}})},
     {b.getStringAttr("ar"),false,address},
-    {b.getStringAttr("r"),true,token({{"id",4},{"last",1},{"data",64},{"resp",2}})}});
+    {b.getStringAttr("r"),true,token({{"id",geometry.idBits},{"last",1},{"data",64},{"resp",2}})}});
   auto port=[&](FModuleOp m,StringRef n,Type t,Direction d)->std::optional<unsigned>{
     for(auto [i,p]:llvm::enumerate(m.getPorts()))
       if(p.name==n&&p.type==t&&p.direction==d)return i;
     return std::nullopt;
   };
-  auto mem=port(top,"fased_host_mem",master,Direction::Out);
+  auto mem=port(top,memoryName,master,Direction::Out);
   auto clock=port(top,"hostClock",ClockType::get(ctx),Direction::In);
   auto reset=port(top,"hostReset",uint(1),Direction::In);
   if(!mem || !clock || !reset || translation.getNumPorts()!=4 ||
@@ -78,15 +85,14 @@ LogicalResult goldengate::addFASEDHostMemoryBuffer(CircuitOp circuit,
      port(translation,"reset",uint(1),Direction::In)!=std::optional<unsigned>(1) ||
      port(translation,"out",master,Direction::Out)!=std::optional<unsigned>(3))
     return reject("FASED host memory buffer requires exact host clock/reset and post-translation master");
-  bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==topName;});
   InstanceOp sim,trans,deint;unsigned instances=0;
   for(auto i:top.getOps<InstanceOp>()) {
     ++instances;
     if(i.getName()=="sim"&&i.getModuleName()==inner.getName())sim=i;
-    if(i.getName()=="deinterleaver"&&i.getModuleName()=="GGFASEDReadDeinterleaver")deint=i;
+    if(i.getName()=="deinterleaver"&&i.getModuleName()==stage.name("GGFASEDReadDeinterleaver"))deint=i;
     if(i.getName()=="translation"&&i.getModuleName()==translation.getName())trans=i;
   }
-  if(used || instances!=3 || !sim || !trans || !deint)
+  if(instances!=3 || !sim || !trans || !deint)
     return reject("FASED host memory buffer requires the uninstantiated three-instance translation top");
   ConnectOp boundary;
   for(auto c:top.getOps<ConnectOp>())
@@ -99,7 +105,8 @@ LogicalResult goldengate::addFASEDHostMemoryBuffer(CircuitOp circuit,
   if(!boundary || !trans.getResult(3).hasOneUse() || !top.getBodyBlock()->getArgument(*mem).hasOneUse() || clk!=1 || rst!=1)
     return reject("FASED host memory buffer needs the unique direct memory connection and host clock/reset binding");
 
-  // Rejections precede mutation. Buffer the translated master in place so
+  if(validateOnly)return success();
+  // Every model has passed preflight before mutation. Buffer the translated master in place so
   // all pre-existing module and annotation identities remain unchanged.
   auto arg=[&](FModuleOp m,unsigned i){return m.getBodyBlock()->getArgument(i);};
   auto f=[&](Value v,StringRef n)->Value{return b.create<SubfieldOp>(loc,v,n);};
@@ -178,4 +185,10 @@ LogicalResult goldengate::addFASEDHostMemoryBuffer(CircuitOp circuit,
   b.create<ConnectOp>(loc,buffer.getResult(2),trans.getResult(3));
   b.create<ConnectOp>(loc,top.getBodyBlock()->getArgument(*mem),buffer.getResult(3));
   boundary.erase();return success();
+}
+
+LogicalResult goldengate::addFASEDHostMemoryBuffer(CircuitOp circuit,std::string &error) {
+  return runFASEDHostStage(circuit,error,[&](unsigned i,unsigned count,bool preflight){
+    return bufferHostModel(circuit,i,count,preflight,error);
+  });
 }

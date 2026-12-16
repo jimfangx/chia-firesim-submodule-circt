@@ -14,6 +14,7 @@
 // identical public ports, queued AR and direct passthrough of all other ports.
 #include "goldengate/TracerVTokenEngine.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -28,6 +29,8 @@ LogicalResult goldengate::addCPUStreamReadBuffer(CircuitOp circuit,
 // Keep the AR helper's interface/storage contract identical at both stages.
 LogicalResult goldengate::validateCPUStreamAddressQueue(CircuitOp circuit,
     std::string &error) {
+  unsigned cpuIDBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error))) return failure();
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
   FModuleOp queue;
   for (auto m : circuit.getOps<FModuleOp>())
@@ -36,7 +39,7 @@ LogicalResult goldengate::validateCPUStreamAddressQueue(CircuitOp circuit,
   auto *context = circuit.getContext(); OpBuilder b(context);
   auto uint = [&](unsigned w) { return UIntType::get(context, w, false); };
   auto bit = uint(1);
-  auto payload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(16)},
+  auto payload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(cpuIDBits)},
       {b.getStringAttr("addr"), false, uint(64)}, {b.getStringAttr("len"), false, uint(8)},
       {b.getStringAttr("size"), false, uint(3)}});
   auto token = BundleType::get(context, {{b.getStringAttr("ready"), true, bit},
@@ -67,6 +70,8 @@ LogicalResult goldengate::validateCPUStreamAddressQueue(CircuitOp circuit,
 
 LogicalResult goldengate::attachCPUStreamReadBuffer(CircuitOp circuit,
     llvm::StringRef inputBoundary, llvm::StringRef wrapperName, std::string &error) {
+  unsigned cpuIDBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error))) return failure();
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
   if (circuit.getName() != inputBoundary)
     return reject("CPU AR buffer requires the selected active boundary");
@@ -85,7 +90,7 @@ LogicalResult goldengate::attachCPUStreamReadBuffer(CircuitOp circuit,
   auto uint = [&](unsigned w) { return UIntType::get(context, w, false); };
   const llvm::StringRef names[]{"hostClock", "hostReset", "cpu_stream_ar_ready", "cpu_stream_ar_valid",
       "cpu_stream_ar_bits_id", "cpu_stream_ar_bits_addr", "cpu_stream_ar_bits_len", "cpu_stream_ar_bits_size"};
-  const unsigned widths[]{0, 1, 1, 1, 16, 64, 8, 3};
+  const unsigned widths[]{0, 1, 1, 1, cpuIDBits, 64, 8, 3};
   unsigned indices[8];
   for (unsigned j = 0; j < 8; ++j) {
     std::optional<unsigned> found;

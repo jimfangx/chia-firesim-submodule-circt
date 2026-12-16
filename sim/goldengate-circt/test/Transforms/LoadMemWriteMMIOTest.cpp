@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "HostMemoryGeometryFixture.h"
 #include "goldengate/LoadMemWriter.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
@@ -32,11 +33,11 @@ struct Interpreter {
     if (auto f = v.getDefiningOp<SubindexOp>()) return key(f.getInput()) + "[" + std::to_string(f.getIndex()) + "]";
     return std::to_string(reinterpret_cast<uintptr_t>(v.getAsOpaquePointer()));
   }
-  Interpreter(FModuleOp m) : module(m) {
+  Interpreter(FModuleOp m, unsigned hostBits) : module(m) {
     for (auto c : m.getOps<StrictConnectOp>())
       require(drivers.emplace(key(c.getDest()), c.getSrc()).second, "multiple drivers");
     unsigned regular = 0, reset = 0;
-    for (auto r : m.getOps<RegOp>()) { ++regular; state[r.getResult()] = cast<UIntType>(r.getResult().getType()).getWidthOrSentinel() == 2 ? 3 : 0xA5A5A5A5; }
+    for (auto r : m.getOps<RegOp>()) { ++regular; state[r.getResult()] = cast<UIntType>(r.getResult().getType()).getWidthOrSentinel() == (hostBits>32?hostBits-32:0) ? (3 & ((1u << (hostBits>32?hostBits-32:0)) - 1)) : (0xA5A5A5A5 & ((uint64_t(1)<<std::min(hostBits,32u))-1)); }
     for (auto r : m.getOps<RegResetOp>()) { ++reset; state[r.getResult()] = 1; }
     require(regular == 2 && reset == 0, "wrong bank reset policy");
   }
@@ -50,6 +51,7 @@ struct Interpreter {
     else if (auto c = dyn_cast_or_null<ConstantOp>(op)) n = c.getValue().getZExtValue();
     else if (isa_and_nonnull<NotPrimOp>(op)) n = !eval(op->getOperand(0));
     else if (isa_and_nonnull<CatPrimOp>(op)) n = (eval(op->getOperand(0)) << cast<UIntType>(op->getOperand(1).getType()).getWidthOrSentinel()) | eval(op->getOperand(1));
+    else if (auto tail = dyn_cast_or_null<TailPrimOp>(op)) { require(tail.getAmount()==32,"unexpected tail width"); n=0; }
     else if (isa_and_nonnull<PadPrimOp>(op)) n = eval(op->getOperand(0));
     else if (isa_and_nonnull<MuxPrimOp>(op)) n = eval(op->getOperand(eval(op->getOperand(0)) ? 1 : 2));
     else if (auto bits = dyn_cast_or_null<BitsPrimOp>(op))
@@ -83,12 +85,12 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context) {
         b.getNamedAttr("target", b.getStringAttr("~GGLoadMemRequestWrapper|GGLoadMemRequestWrapper>" + std::string(name)))}));
   c->setAttr("rawAnnotations", b.getArrayAttr(annos)); return root;
 }
-void behavior(MLIRContext &context) {
-  auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void behavior(MLIRContext &context,unsigned hostBits=34) {
+  auto root = fixture(context);setHostMemoryTestBits(root,hostBits); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addLoadMemWriteMMIO(c, error)), error);
   require(succeeded(verify(*root)), "bank IR verification failed");
-  Interpreter sim(named(c, "GGLoadMemWriteMMIOBank"));
-  uint32_t high = 3, low = 0xA5A5A5A5; std::mt19937 random(170);
+  Interpreter sim(named(c, "GGLoadMemWriteMMIOBank"), hostBits);
+  uint32_t high = 3 & ((1u << (hostBits>32?hostBits-32:0)) - 1), low = 0xA5A5A5A5 & ((uint64_t(1)<<std::min(hostBits,32u))-1); std::mt19937 random(170);
   unsigned resetWrites=0, unstrokedWrites=0, stalledRequests=0, illegalAccesses=0;
   for (unsigned cycle = 0; cycle < 32768; ++cycle) {
     // Independently enumerate reset, address writes, request valids, ready/status
@@ -111,7 +113,7 @@ void behavior(MLIRContext &context) {
     }
     require(sim.eval(sim.arg(3))==bool(mask&4) && sim.eval(sim.arg(7))==bool(mask&8),"decoded request valid differs");
     require(sim.eval(sim.arg(4))==((uint64_t(high)<<32)|low),"request must use pre-edge address");
-    require(sim.eval(sim.arg(5))==data[2],"request length must zero extend UInt32");
+    require(sim.eval(sim.arg(5))==(data[2]&((uint64_t(1)<<std::min(hostBits,32u))-1)),"request length must zero extend UInt32");
     unsigned assertions=0, failedAssertions=0;
     for (auto a : sim.module.getOps<AssertOp>()) {
       ++assertions; failedAssertions += sim.eval(a->getOperand(2)) && !sim.eval(a->getOperand(1));
@@ -120,8 +122,8 @@ void behavior(MLIRContext &context) {
     require(assertions==3 && failedAssertions==(reset ? 0 : forbidden),"access assertion reset/permission differs");
     illegalAccesses+=failedAssertions; resetWrites+=reset && (mask&3); unstrokedWrites+=!strobe && (mask&3);
     stalledRequests+=((mask&4)&&!ready) || ((mask&8)&&!zeroReady);
-    if (mask&1) high=data[0]&3;
-    if (mask&2) low=data[1];
+    if (mask&1) high=data[0]&((1u<<(hostBits>32?hostBits-32:0))-1);
+    if (mask&2) low=data[1]&((uint64_t(1)<<std::min(hostBits,32u))-1);
     sim.edge(); sim.memo.clear();
     require(sim.output(9,"read_0.bits")==high && sim.output(9,"read_1.bits")==low,"address write/reset/strobe precedence differs");
   }
@@ -179,10 +181,25 @@ void rejection(MLIRContext &context) {
   }
 }
 }
-int main() {
+int main(int argc,char **argv) {
   try {
     MLIRContext context; context.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();
-    behavior(context); mapping(context); rejection(context);
+    for(unsigned bits:{30u,31u,32u,33u,34u,35u,36u})behavior(context,bits);
+    if(argc>1) {
+      require(argc<=3,"usage: test [helper.mlir [host-bits]]");
+      unsigned bits=argc==3?std::stoul(argv[2]):32;
+      auto root=fixture(context);setHostMemoryTestBits(root,bits);
+      auto c=*root->getOps<CircuitOp>().begin();std::string error;
+      require(succeeded(goldengate::addLoadMemWriteMMIO(c,error))&&succeeded(verify(*root)),error);
+      auto projected=ModuleOp::create(c.getLoc());OpBuilder b(&context);
+      b.setInsertionPointToStart(projected.getBody());
+      auto circuit=b.create<CircuitOp>(c.getLoc(),b.getStringAttr("GGLoadMemWriteMMIOBank"));
+      circuit.getBodyBlock()->push_back(named(c,"GGLoadMemWriteMMIOBank")->clone());
+      require(succeeded(verify(projected)),"projected helper is invalid");
+      std::error_code ec;llvm::raw_fd_ostream out(argv[1],ec);require(!ec,"cannot write helper");
+      projected.print(out);out<<'\n';projected.erase();
+    }
+mapping(context); rejection(context);
     llvm::outs()<<"LoadMem write MMIO mapping, metadata, permissions and 12 atomic rejections passed\n"; return 0;
   } catch(const std::exception &e) { llvm::errs()<<e.what()<<'\n'; return 1; }
 }

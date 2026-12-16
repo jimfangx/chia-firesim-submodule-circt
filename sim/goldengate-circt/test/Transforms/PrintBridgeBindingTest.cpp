@@ -13,6 +13,7 @@
 #include "goldengate/CPUManagedStreamHeader.h"
 #include "goldengate/CPUStreamRead.h"
 #include "goldengate/CPUStreamCountBank.h"
+#include "goldengate/FPGAManagedBridgeCatalog.h"
 #include "goldengate/ClockBridgeControl.h"
 #include "goldengate/ControlAddressDecode.h"
 #include "goldengate/ControlErrorSlave.h"
@@ -32,6 +33,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/ADT/BitVector.h"
 #include <map>
 #include <set>
@@ -208,7 +210,8 @@ struct Fixture {
   OwningOpRef<ModuleOp> root;
   CircuitOp circuit;
   SmallVector<FModuleOp> hosts;
-  Fixture(MLIRContext &ctx, bool multipleRecords = false, bool reverseRecords = false, unsigned addressBits = 25) {
+  Fixture(MLIRContext &ctx, bool multipleRecords = false, bool reverseRecords = false,
+          unsigned addressBits = 25, bool unbuffered = false, unsigned idBits = 12) {
     unsigned fields = multipleRecords ? 5 : 3;
     std::string text = "module { firrtl.circuit \"Top\" { firrtl.module @Top(in %hostClock: !firrtl.clock, in %hostReset: !firrtl.uint<1>";
     for (unsigned d = 0; d < 2; ++d) for (unsigned f = 0; f < fields; ++f)
@@ -267,7 +270,10 @@ struct Fixture {
     require(succeeded(goldengate::materializePrintBridgePayloads(circuit, payloads, error)), error);
     require(succeeded(goldengate::materializePrintBridgeTokenStages(circuit, payloads, stages, error)), error);
     require(succeeded(goldengate::materializePrintBridgeControls(circuit, payloads, stages, controls, error)), error);
-    require(succeeded(goldengate::materializePrintBridgeHosts(circuit, controls, addressBits, 12, hosts, error)), error);
+    auto result = unbuffered
+        ? goldengate::materializeUnbufferedPrintBridgeHosts(circuit, controls, addressBits, idBits, hosts, error)
+        : goldengate::materializePrintBridgeHosts(circuit, controls, addressBits, idBits, hosts, error);
+    require(succeeded(result), error);
   }
 };
 
@@ -306,6 +312,185 @@ struct Interpreter {
     throw std::runtime_error("missing subfield " + name.str());
   }
 };
+
+void unbufferedBinding(MLIRContext &ctx, StringRef output = {}) {
+  unsigned evaluations = 0;
+  for (bool reverse : {false, true}) {
+    Fixture f(ctx, false, false, reverse ? 25 : 12, true, reverse ? 12 : 1);
+    if (reverse) std::reverse(f.hosts.begin(), f.hosts.end());
+    auto old = named(f.circuit, "Top");
+    auto oldText = dump(old), before = dump(*f.root); std::string error;
+    require(failed(goldengate::bindPrintBridgeHosts(f.circuit, f.hosts, error)) &&
+        dump(*f.root) == before, "CPU binder accepted raw Print hosts");
+    for (auto host : f.hosts) {
+      auto info = host->getAttrOfType<DictionaryAttr>("goldengate.printHost");
+      require(host.getNumPorts() == 12 && !info.get("queueModule") && !info.get("queueDepth"),
+          "unbuffered Print host inserted a CPU queue");
+    }
+    unsigned cpuRAMs = 0;
+    f.circuit.walk([&](MemOp m) { cpuRAMs += m.getDepth() == 6144; });
+    require(cpuRAMs == 0, "raw Print composition retained CPU RAM");
+    require(succeeded(goldengate::bindUnbufferedPrintBridgeHosts(f.circuit, f.hosts, error)), error);
+    auto top = named(f.circuit, f.circuit.getName());
+    require(top.getNumPorts() == 9 && dump(old) == oldText && succeeded(verify(*f.root)),
+        "raw Print binding changed target or inserted count ports");
+    auto target = child(top, old); Interpreter sim(top);
+    for (unsigned slot = 0; slot < 2; ++slot) {
+      unsigned d = reverse ? 1 - slot : slot;
+      auto host = child(top, f.hosts[slot]);
+      auto stream = top.getArgument(port(top, "print_" + std::to_string(slot) + "_stream"));
+      for (unsigned flags = 0; flags < 8; ++flags) for (unsigned ready = 0; ready < 2; ++ready) {
+        sim.inputs.clear(); sim.inputs[sim.key(host.getResult(4))] = ready;
+        sim.inputs[sim.key(host.getResult(9))] = flags & 1;
+        sim.inputs[sim.key(host.getResult(10))] = 127 + flags;
+        sim.inputs[sim.key(sim.field(top, stream, "ready"))] = ready;
+        for (unsigned field = 0; field < 3; ++field) {
+          auto token = target.getResult(port(old, "source" + std::to_string(d) + "_" + std::to_string(field)));
+          sim.inputs[sim.key(sim.field(top, token, "valid"))] = (flags >> field) & 1;
+          sim.inputs[sim.key(sim.field(top, token, "bits"))] = field + flags;
+        }
+        for (unsigned field = 0; field < 3; ++field) {
+          auto token = target.getResult(port(old, "source" + std::to_string(d) + "_" + std::to_string(field)));
+          unsigned others = 7 ^ (1 << field);
+          require(sim.eval(sim.field(top, token, "ready")) == (ready && (flags & others) == others),
+              "raw Print token join changed");
+        }
+        require(sim.eval(host.getResult(2)) == (flags == 7) &&
+            sim.eval(host.getResult(8)) == ready &&
+            sim.eval(sim.field(top, stream, "valid")) == (flags & 1) &&
+            sim.eval(sim.field(top, stream, "bits")) == 127 + flags,
+            "raw Print producer/backpressure changed");
+        ++evaluations;
+      }
+    }
+    auto bindings = top->getAttrOfType<ArrayAttr>("goldengate.printHostBindings");
+    require(bindings && bindings.size() == 2, "raw Print registry missing");
+    for (auto row : bindings) require(!cast<DictionaryAttr>(row).get("countPort"),
+        "raw Print registry invented a CPU count");
+    std::string rawDecoder, bufferedDecoder;
+    require(succeeded(goldengate::preparePrintBridgeDecoderHeader(f.circuit, f.hosts, rawDecoder, error)), error);
+    Fixture buffered(ctx, false, false, reverse ? 25 : 12, false, reverse ? 12 : 1);
+    if (reverse) std::reverse(buffered.hosts.begin(), buffered.hosts.end());
+    require(succeeded(goldengate::bindPrintBridgeHosts(buffered.circuit, buffered.hosts, error)), error);
+    require(succeeded(goldengate::preparePrintBridgeDecoderHeader(buffered.circuit, buffered.hosts, bufferedDecoder, error)) &&
+        rawDecoder == bufferedDecoder, "Print decoder changed with stream-engine buffering mode");
+    if (!reverse && !output.empty()) {
+      std::error_code ec; llvm::raw_fd_ostream out(output, ec);
+      require(!ec, ec.message()); f.root->print(out);
+    }
+    before = dump(*f.root);
+    require(failed(goldengate::bindUnbufferedPrintBridgeHosts(f.circuit, f.hosts, error)) &&
+        dump(*f.root) == before, "raw Print repeat binding changed IR");
+  }
+  Fixture queued(ctx); std::string error; auto before = dump(*queued.root);
+  require(failed(goldengate::bindUnbufferedPrintBridgeHosts(queued.circuit, queued.hosts, error)) &&
+      dump(*queued.root) == before, "raw Print binder accepted CPU queues");
+  require(succeeded(goldengate::bindUnbufferedPrintBridgeHosts(queued.circuit, {}, error)) &&
+      dump(*queued.root) == before, "empty raw Print binding changed IR");
+  llvm::outs() << "PASS raw Print binding: independent unbuffered hosts, AXI12/ID1 and AXI25/ID12, "
+               << evaluations << " token/stream backpressure evaluations and atomic mode/repeat rejection\n";
+}
+
+void fpgaBridgeCatalog(MLIRContext &ctx) {
+  unsigned negatives = 0;
+  {
+    auto root = parseSourceString<ModuleOp>("module { firrtl.circuit \"Empty\" { firrtl.module @Empty() {} } }", &ctx);
+    require(bool(root), "empty FPGA catalog fixture parse");
+    auto c = *root->getOps<CircuitOp>().begin(); OpBuilder b(&ctx); c->setAttr("rawAnnotations", b.getArrayAttr({}));
+    auto before = dump(*root); std::string error; FModuleOp result = named(c, "Empty");
+    require(succeeded(goldengate::mapFPGAManagedBridgeSources(c, {}, result, error)) &&
+        !result && dump(*root) == before, "empty automatic FPGA catalog did not omit hardware");
+  }
+  auto make = [&]() {
+    Fixture f(ctx, false, false, 12, true, 1); std::string error;
+    require(succeeded(goldengate::bindUnbufferedPrintBridgeHosts(f.circuit, f.hosts, error)), error);
+    return f;
+  };
+  for (unsigned bad = 0; bad < 11; ++bad) {
+    auto f = make(); auto top = named(f.circuit, f.circuit.getName()); OpBuilder b(&ctx); std::string error;
+    auto instance = child(top, f.hosts[0]);
+    if (bad == 0) {
+      auto rows = llvm::to_vector(f.circuit->getAttrOfType<ArrayAttr>("rawAnnotations"));
+      std::swap(rows[1], rows[2]); f.circuit->setAttr("rawAnnotations", b.getArrayAttr(rows));
+    } else if (bad == 1 || bad == 2) {
+      NamedAttrList info(f.hosts[0]->getAttrOfType<DictionaryAttr>("goldengate.printHost"));
+      info.set(bad == 1 ? "sourceQueueDepth" : "widthBytes", b.getI64IntegerAttr(bad == 1 ? 6145 : 32));
+      f.hosts[0]->setAttr("goldengate.printHost", info.getDictionary(&ctx));
+    } else if (bad == 3 || bad == 4) {
+      b.setInsertionPointToEnd(top.getBodyBlock());
+      auto value = b.create<ConstantOp>(top.getLoc(), UIntType::get(&ctx, 1), APInt(1, 0));
+      Value dest = bad == 3 ? instance.getResult(8) : Value{};
+      if (bad == 4) dest = b.create<SubfieldOp>(top.getLoc(), top.getArgument(port(top, "print_0_stream")), "valid");
+      b.create<ConnectOp>(top.getLoc(), dest, value);
+    } else if (bad == 5) {
+      b.setInsertionPointToEnd(top.getBodyBlock()); b.create<InstanceOp>(top.getLoc(), f.hosts[0], "duplicate");
+    } else if (bad == 6) {
+      b.setInsertionPointToStart(top.getBodyBlock()); auto other = b.create<WireOp>(top.getLoc(), ClockType::get(&ctx), "otherClock");
+      for (auto c : top.getOps<ConnectOp>()) if (c.getDest() == instance.getResult(0)) c->setOperand(1, other.getResult());
+    } else if (bad == 7) {
+      auto rows = llvm::to_vector(f.circuit->getAttrOfType<ArrayAttr>("rawAnnotations"));
+      rows.push_back(b.getDictionaryAttr({b.getNamedAttr("class", b.getStringAttr(goldengate::AnnotationClasses::BridgeIO)),
+          b.getNamedAttr("widgetClass", b.getStringAttr("custom.UnportedStreamBridge"))}));
+      f.circuit->setAttr("rawAnnotations", b.getArrayAttr(rows));
+    } else if (bad == 8) {
+      auto rows = llvm::to_vector(f.circuit->getAttrOfType<ArrayAttr>("rawAnnotations"));
+      NamedAttrList row(cast<DictionaryAttr>(rows[1]));
+      row.set("widgetClass", b.getStringAttr("firechip.goldengateimplementations.SimpleNICBridgeModule"));
+      rows[1] = row.getDictionary(&ctx); f.circuit->setAttr("rawAnnotations", b.getArrayAttr(rows));
+    } else if (bad == 9) {
+      b.setInsertionPointToStart(top.getBodyBlock()); auto second = child(top, f.hosts[1]);
+      for (auto c : top.getOps<ConnectOp>()) if (c.getSrc() == second.getResult(9)) c->setOperand(1, instance.getResult(9));
+    } else {
+      auto type = top.getPortType(port(top, "print_0_stream"));
+      SmallVector<std::pair<unsigned, PortInfo>> ports{{unsigned(top.getNumPorts()), {b.getStringAttr("tracerv_stream"), type, Direction::Out}}};
+      top.insertPorts(ports);
+    }
+    auto before = dump(*f.root);
+    SmallVector<goldengate::FPGAManagedBridgeSource> sources{{{"preserve", 65, 64}, "preserve"}};
+    require(failed(goldengate::deriveFPGAManagedBridgeSources(f.circuit, sources, error)) && !error.empty() &&
+        dump(*f.root) == before && sources.size() == 1 && sources[0].portName == "preserve",
+        "FPGA raw catalog accepted altered allocation/producer " + std::to_string(bad));
+    ++negatives;
+  }
+  {
+    Fixture f(ctx); std::string error; auto before = dump(*f.root);
+    require(succeeded(goldengate::bindPrintBridgeHosts(f.circuit, f.hosts, error)), error);
+    SmallVector<goldengate::FPGAManagedBridgeSource> sources;
+    before = dump(*f.root);
+    require(failed(goldengate::deriveFPGAManagedBridgeSources(f.circuit, sources, error)) && dump(*f.root) == before,
+        "FPGA raw catalog accepted CPU-buffered Print hosts"); ++negatives;
+  }
+  auto f = make(); std::string error; auto before = dump(*f.root);
+  SmallVector<goldengate::FPGAManagedBridgeSource> sources;
+  require(succeeded(goldengate::deriveFPGAManagedBridgeSources(f.circuit, sources, error)) && dump(*f.root) == before,
+      "raw FPGA discovery failed or mutated source: " + error);
+  require(sources.size() == 2, "raw FPGA catalog omitted a Print bridge");
+  for (unsigned i = 0; i < 2; ++i) require(sources[i].parameters.name == "PRINTBRIDGEMODULE_" + std::to_string(i) + "_to_cpu_stream" &&
+      sources[i].parameters.depth == 6144 && sources[i].parameters.widthBytes == 64 &&
+      sources[i].portName == "print_" + std::to_string(i) + "_stream", "raw FPGA declared allocation differs");
+  for (auto bad : {goldengate::FPGAManagedBridgeOptions{"GGPrintBridgeHostWrapper", "Fabric", 12, 1, 22, 4},
+                   goldengate::FPGAManagedBridgeOptions{"Engine", "GGPrintBridgeHostWrapper", 12, 1, 22, 4},
+                   goldengate::FPGAManagedBridgeOptions{"Engine", "Fabric", 12, 1, 11, 4}}) {
+    FModuleOp result = f.hosts[0]; auto saved = result;
+    require(failed(goldengate::mapFPGAManagedBridgeSources(f.circuit, bad, result, error)) &&
+        dump(*f.root) == before && result == saved, "automatic FPGA binding failure changed source/host"); ++negatives;
+  }
+  std::map<std::string, std::string> originals;
+  for (auto m : f.circuit.getOps<FModuleOp>()) originals[m.getName().str()] = dump(m);
+  FModuleOp engine;
+  require(succeeded(goldengate::mapFPGAManagedBridgeSources(f.circuit, {}, engine, error)) &&
+      engine && succeeded(verify(*f.root)), "automatic raw Print FPGA engine binding: " + error);
+  for (auto &[name, text] : originals) require(dump(named(f.circuit, name)) == text, "automatic FPGA mapping changed original module");
+  goldengate::FPGAManagedStreamEngineParameters parameters;
+  require(succeeded(goldengate::validateFPGAManagedStreamEngineBinding(f.circuit, engine, parameters, error)) &&
+      parameters.sources.size() == 2 && parameters.sources[0].name == sources[0].parameters.name,
+      "automatic FPGA hardware differs from discovered allocation: " + error);
+  before = dump(*f.root); auto saved = engine;
+  require(failed(goldengate::mapFPGAManagedBridgeSources(f.circuit, {}, engine, error)) && engine == saved && dump(*f.root) == before,
+      "repeat automatic FPGA binding changed hardware"); ++negatives;
+  llvm::outs() << "PASS automatic raw Print FPGA catalog/engine/fabric: declared source geometry, original module identity and "
+               << negatives << " atomic rejections\n";
+}
 
 void checkBinding(MLIRContext &ctx, bool reverse, StringRef output, unsigned addressBits = 25) {
   Fixture f(ctx, false, false, addressBits); if (reverse) std::reverse(f.hosts.begin(), f.hosts.end());
@@ -6132,6 +6317,40 @@ void rejections(MLIRContext &ctx) {
 int main(int argc, char **argv) {
   try {
     MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
+    if (argc == 2 && StringRef(argv[1]) == "--fpga-bridge-catalog-test") {
+      unbufferedBinding(ctx); fpgaBridgeCatalog(ctx); return 0;
+    }
+    if (argc == 4 && StringRef(argv[1]) == "--fpga-bridge-catalog") {
+      auto root = parseSourceFile<ModuleOp>(argv[2], &ctx);
+      require(bool(root) && succeeded(verify(*root)), "invalid raw bridge boundary");
+      auto circuit = *root->getOps<CircuitOp>().begin(); std::string error;
+      SmallVector<goldengate::FPGAManagedBridgeSource> sources;
+      require(succeeded(goldengate::deriveFPGAManagedBridgeSources(circuit, sources, error)), error);
+      llvm::json::Array records;
+      for (auto source : sources) records.push_back(llvm::json::Object{
+          {"name", source.parameters.name}, {"port", source.portName},
+          {"depth", source.parameters.depth}, {"widthBytes", source.parameters.widthBytes}});
+      std::map<std::string, std::string> originals;
+      for (auto module : circuit.getOps<FModuleOp>()) originals[module.getName().str()] = dump(module);
+      FModuleOp engine;
+      require(succeeded(goldengate::mapFPGAManagedBridgeSources(circuit, {}, engine, error)) &&
+          succeeded(verify(*root)), "automatic FPGA source binding: " + error);
+      for (auto &[name, text] : originals) require(dump(named(circuit, name)) == text, "automatic mapping changed original production module");
+      if (engine) {
+        goldengate::FPGAManagedStreamEngineParameters parameters;
+        require(succeeded(goldengate::validateFPGAManagedStreamEngineBinding(circuit, engine, parameters, error)) &&
+            parameters.sources.size() == sources.size(), "automatic engine allocation validation: " + error);
+      }
+      std::error_code ec; llvm::raw_fd_ostream json(std::string(argv[3]) + ".catalog.json", ec);
+      require(!ec, ec.message()); json << llvm::json::Value(std::move(records)) << '\n';
+      llvm::raw_fd_ostream ir(std::string(argv[3]) + ".mapped.mlir", ec);
+      require(!ec, ec.message()); root->print(ir);
+      llvm::outs() << "PASS automatic production-boundary FPGA source catalog and engine/fabric attachment: " << sources.size() << " streams\n";
+      return 0;
+    }
+    if (argc == 3 && StringRef(argv[1]) == "--unbuffered-print-binding") {
+      unbufferedBinding(ctx, argv[2]); return 0;
+    }
     if (argc == 3 && StringRef(argv[1]) == "--f2-control") {
       printControlWidthRejections(ctx);
       checkBinding(ctx, false, argv[2], 32);
@@ -9330,6 +9549,7 @@ int main(int argc, char **argv) {
       llvm::outs() << "PASS expanded FASED issue boundary and " << rejected << " atomic rejections\n";
       return 0;
     }
+    unbufferedBinding(ctx);
     checkBinding(ctx, false, argc > 1 ? argv[1] : ""); checkBinding(ctx, true, ""); rejections(ctx); duplexPrintCatalog(ctx); nestedCPUAllocation(ctx); allocationRejections(ctx); controlRejections(ctx); responseRejections(ctx);
     allocatedHeaders(ctx, argc > 1 ? argv[1] : "");
     platformCatalog(ctx, argc > 2 ? argv[2] : "", argc > 1 ? argv[1] : "");

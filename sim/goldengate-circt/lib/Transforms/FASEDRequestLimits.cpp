@@ -9,9 +9,12 @@
 // Analyses required: preceding FASED timing/admission mapping; no cache used.
 // Analyses preserved: existing model/channel identities and constructor key.
 // Output invariants: full-width MMIO readback, log2Ceil(limit+1) admission bits,
-// reset default min(16,maxFlight), writes ignore wstrb and targetFire; remaining top ports keep their types/directions.
+// reset default min(base capacity,maxFlight), writes ignore wstrb and targetFire;
+// remaining top ports keep their types/directions.
 #include "goldengate/FASEDRequestLimits.h"
+#include "goldengate/FASEDDRAMProfile.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDBankStage.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <functional>
@@ -40,17 +43,17 @@ LogicalResult requireLatencyPipeBank(CircuitOp circuit, std::string &error) {
   unsigned capacity;
   if (failed(baseCapacity(circuit, capacity, error)))
     return failure();
-  if (capacity != 16 || circuit->hasAttr("goldengate.fasedDRAMProfile")) {
+  bool explicitLatencyPipe;
+  if (failed(goldengate::getExplicitFASEDLatencyPipe(circuit, explicitLatencyPipe, error)))
+    return failure();
+  if ((!explicitLatencyPipe && capacity != 16) ||
+      circuit->hasAttr("goldengate.fasedDRAMProfile")) {
     error =
-        "FASED request-limit MMIO bank requires the base-16 LatencyPipe "
+        "FASED request-limit MMIO bank requires a selected LatencyPipe "
         "profile; DDR3 models have no programmable read/write maximum words";
     return failure();
   }
   return success();
-}
-llvm::StringRef wrapperName(CircuitOp circuit) {
-  return circuit.getName() == "GGSelectedPrintFASEDReadAdmissionWrapper"
-      ? "GGSelectedPrintFASEDRequestLimitsWrapper" : "GGFASEDRequestLimitsWrapper";
 }
 constexpr llvm::StringLiteral controlName = "fased_request_limits_mcr";
 SmallVector<PortInfo> requestLimitPorts(MLIRContext *ctx, unsigned width) {
@@ -68,32 +71,32 @@ SmallVector<PortInfo> requestLimitPorts(MLIRContext *ctx, unsigned width) {
       {b.getStringAttr("limits"), limits, Direction::Out},
       {b.getStringAttr("mcr"), mcr, Direction::Out}};
 }
-LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
+LogicalResult attachmentTop(CircuitOp circuit,const goldengate::FASEDModelStage &stage, FModuleOp &inner,
     unsigned (&indices)[4], std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
   if (failed(requireLatencyPipeBank(circuit, error))) return failure();
-  if (circuit.getName() != "GGFASEDReadAdmissionWrapper" &&
-      circuit.getName() != "GGSelectedPrintFASEDReadAdmissionWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED request limits require the active read admission wrapper");
   for (auto m : circuit.getOps<FModuleLike>()) {
-    if (m.getName() == wrapperName(circuit))
+    if (m.getName() == stage.wrapper)
       return reject("FASED request limit wrapper already exists");
     if (m.getName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("FASED request limits need a top and retained annotations");
   unsigned limit, width;
-  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, limit, width, error))) return failure();
+  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, goldengate::getFASEDStageConstructor(circuit,stage), limit, width, error))) return failure();
   auto *ctx = circuit.getContext();
   auto uint = [&](unsigned width) { return UIntType::get(ctx, width, false); };
   auto bit = uint(1);
   std::optional<unsigned> clock, reset, writeLimit, readLimit;
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) {
-    if (port.name == controlName) return reject("FASED request limit MCR port already exists");
+    if (port.name == modelName(controlName)) return reject("FASED request limit MCR port already exists");
     if (port.name == "hostClock" && isa<ClockType>(port.type) && port.direction == Direction::In) clock = i;
     if (port.name == "hostReset" && port.type == bit && port.direction == Direction::In) reset = i;
-    if (port.name == "fased_write_max_reqs" && port.type == uint(width) && port.direction == Direction::In) writeLimit = i;
-    if (port.name == "fased_read_max_reqs" && port.type == uint(width) && port.direction == Direction::In) readLimit = i;
+    if (port.name == modelName("fased_write_max_reqs") && port.type == uint(width) && port.direction == Direction::In) writeLimit = i;
+    if (port.name == modelName("fased_read_max_reqs") && port.type == uint(width) && port.direction == Direction::In) readLimit = i;
   }
   if (!clock || !reset || !writeLimit || !readLimit)
     return reject("FASED request limits need host clock/reset and constructor-sized admission limits");
@@ -138,9 +141,16 @@ LogicalResult goldengate::getFASEDRequestLimitProfile(CircuitOp circuit, unsigne
         }
       }
   }
-  auto edge = key ? key.getAs<DictionaryAttr>("axi4Edge") : DictionaryAttr();
+  return getFASEDRequestLimitProfile(circuit, key, limit, width, error);
+}
+
+LogicalResult goldengate::getFASEDRequestLimitProfile(CircuitOp circuit, DictionaryAttr key,
+    unsigned &limit, unsigned &width, std::string &error) {
+  unsigned capacity;
+  if (failed(baseCapacity(circuit, capacity, error))) return failure();
+  auto edge = goldengate::getFASEDEffectiveEdge(circuit, key);
   auto flight = edge ? edge.getAs<IntegerAttr>("maxFlight") : IntegerAttr();
-  if (!flight || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0) {
+  if (!flight || isa<BoolAttr>(flight) || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0) {
     error = "FASED request limits need a positive 64-bit maxFlight constructor";
     return failure();
   }
@@ -195,16 +205,17 @@ LogicalResult goldengate::materializeFASEDRequestLimits(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::attachFASEDRequestLimits(CircuitOp circuit,
-    FModuleOp bank, std::string &error) {
+static LogicalResult attachFASEDRequestLimitsOne(CircuitOp circuit,
+    FModuleOp bank,const goldengate::FASEDModelStage &stage,std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   FModuleOp inner; unsigned indices[4];
-  if (failed(attachmentTop(circuit, inner, indices, error))) return failure();
+  if (failed(attachmentTop(circuit,stage,inner,indices,error))) return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
+  if (!bank || (bank->getParentOp()!=circuit.getOperation() && !stage.validateOnly) || bank.getName() != modelName(bankName))
     return reject("FASED request-limit attachment requires its materialized bank in this circuit");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   unsigned limit, width;
-  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, limit, width, error))) return failure();
+  if (failed(goldengate::getFASEDRequestLimitProfile(circuit, goldengate::getFASEDStageConstructor(circuit,stage), limit, width, error))) return failure();
   auto expected = requestLimitPorts(ctx, width); auto actual = bank.getPorts();
   if (actual.size() != expected.size()) return reject("FASED request-limit bank needs exactly four ports");
   for (auto [i, port] : llvm::enumerate(actual))
@@ -214,7 +225,7 @@ LogicalResult goldengate::attachFASEDRequestLimits(CircuitOp circuit,
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == bank.getName(); });
   if (used) return reject("FASED request-limit attachment requires an uninstantiated bank");
-  auto name = wrapperName(circuit);
+  auto name = llvm::StringRef(stage.wrapper);
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   auto mcr = expected[3].type;
   std::optional<unsigned> clock = indices[0], reset = indices[1],
@@ -226,7 +237,8 @@ LogicalResult goldengate::attachFASEDRequestLimits(CircuitOp circuit,
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) if (i != *writeLimit && i != *readLimit) {
     copied.push_back(i); ports.push_back(port);
   }
-  ports.push_back({b.getStringAttr(controlName), mcr, Direction::Out});
+  ports.push_back({b.getStringAttr(modelName(controlName)), mcr, Direction::Out});
+  if(stage.validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(name), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -266,9 +278,9 @@ LogicalResult goldengate::attachFASEDRequestLimits(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::addFASEDRequestLimits(CircuitOp circuit, std::string &error) {
-  FModuleOp inner, bank; unsigned indices[4];
-  if (failed(attachmentTop(circuit, inner, indices, error)) ||
-      failed(materializeFASEDRequestLimits(circuit, bank, error))) return failure();
-  return attachFASEDRequestLimits(circuit, bank, error);
+LogicalResult goldengate::attachFASEDRequestLimits(CircuitOp circuit,FModuleOp bank,std::string &error) {
+  return runFASEDBankStage(circuit,bank,bankName,"FASEDReadAdmissionWrapper","FASEDRequestLimitsWrapper",attachFASEDRequestLimitsOne,error);
+}
+LogicalResult goldengate::addFASEDRequestLimits(CircuitOp circuit,std::string &error) {
+  return runFASEDBankStage(circuit,FModuleOp(),bankName,"FASEDReadAdmissionWrapper","FASEDRequestLimitsWrapper",attachFASEDRequestLimitsOne,error,materializeFASEDRequestLimits);
 }

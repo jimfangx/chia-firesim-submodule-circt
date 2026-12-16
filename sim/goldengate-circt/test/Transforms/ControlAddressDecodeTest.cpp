@@ -1,3 +1,4 @@
+#include "goldengate/CospikeControl.h"
 // See LICENSE for license details.
 #include "goldengate/ControlAddressDecode.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -379,16 +380,18 @@ void rejection(MLIRContext &context) {
     { llvm::raw_string_ostream out(after); root->print(out); } require(before == after, "rejection mutated IR");
   }
 }
-// Materialized register/MCR contracts for two NICs interleaved with TracerV.
+// Materialized register/MCR contracts for NIC/TracerV/Cospike interleaving.
 // The catalog is read-only; the full NIC AXI/queue paths are checked separately.
 void multiNICCatalog(MLIRContext &ctx) {
   std::vector<std::string> orders{"NNTT","NTNT","NTTN","TNNT","TNTN","TTNN"};
+  for (const char *order : {"CNNTT", "NTCTCN", "CCTTNN", "NNCC"}) orders.push_back(order);
   orders.push_back(""); // No TracerV/NIC means no CPU stream engine or MMIO region.
   orders.push_back(std::string(64, 'N') + std::string(64, 'T'));
   orders.push_back(std::string(65, 'T') + std::string(65, 'N'));
   for (const auto &order : orders) {
     unsigned nicCount=std::count(order.begin(),order.end(),'N');
     unsigned tracerCount=std::count(order.begin(),order.end(),'T');
+    unsigned cospikeCount=std::count(order.begin(),order.end(),'C');
     auto root=fixture(ctx);auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&ctx);std::string error;
     auto uint=[&](unsigned w){return UIntType::get(&ctx,w,false);};
     auto token=BundleType::get(&ctx,{{b.getStringAttr("ready"),true,uint(1)},
@@ -417,11 +420,17 @@ void multiNICCatalog(MLIRContext &ctx) {
     add("GGNICMMIOBank",6,Direction::Out);
     for(unsigned i=0;i<nicCount;++i)add("GGNICMCRFile"+(i?"_"+std::to_string(i):""),6,Direction::In);
     for(unsigned i=0;i<tracerCount;++i){auto suffix=i?"_"+std::to_string(i):"";add("GGTracerVTriggerConfig"+std::string(suffix),15,Direction::Out);add("GGTracerVMCRFile"+std::string(suffix),15,Direction::In);}
+    for(unsigned i=0;i<cospikeCount;++i) {
+      OwningOpRef<FModuleOp> adapter;
+      require(succeeded(goldengate::buildCospikeEmptyControl(ctx,c.getLoc(),32,12,
+          "GGCospikeMCRFile"+(i?"_"+std::to_string(i):""),i,adapter,error)),error);
+      c.getBodyBlock()->getOperations().push_back(adapter.release().getOperation());
+    }
     add("GGTSIMMIOBank",9,Direction::Out);add("GGSingleClockBridge",6,Direction::Out);add("GGClockBridgeMCRFile",6,Direction::In);
     const StringRef load[]{"GGLoadMemWriteMMIOBank","GGLoadMemWriteDataWrapper","GGLoadMemReadRequestWrapper","GGLoadMemReadDataWrapper"};
     for(unsigned i=0;i<4;++i)add(load[i],1,Direction::Out,i,false);
     add("GGLoadMemMCRFile",4,Direction::In);
-    auto counts=add("GGCPUStreamCountBank",2*nicCount+tracerCount,Direction::Out);add("GGCPUStreamMCRFile",2*nicCount+tracerCount,Direction::In);
+    auto counts=add("GGCPUStreamCountBank",2*nicCount+tracerCount+cospikeCount,Direction::Out);add("GGCPUStreamMCRFile",2*nicCount+tracerCount+cospikeCount,Direction::In);
     auto read=add("GGCPUStreamRead",1,Direction::In,0,false),write=add("GGCPUStreamWrite",1,Direction::In,0,false);
     if (order.empty()) {
       for (StringRef name : {"GGNICMMIOBank", "GGCPUStreamCountBank", "GGCPUStreamMCRFile",
@@ -434,15 +443,85 @@ void multiNICCatalog(MLIRContext &ctx) {
       for (const auto &widget : catalog)
         require(!widget.name.starts_with("TracerV") && widget.name!="CPUManagedStreamEngine_0",
                 "no-stream catalog allocated disabled widgets");
+      {
+        auto noBlock = cast<CircuitOp>(c->clone());
+        noBlock->setAttr("goldengate.blockDevEnabled", b.getBoolAttr(false));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noBlock,32,{},catalog,regions,error)),
+                "disabled BlockDev accepted an orphan programming bank");
+        named(noBlock,"GGBlockDevMMIOBank").erase();
+        require(succeeded(goldengate::allocateRocketControlMMIORegions(noBlock,32,{},catalog,regions,error)),error);
+        require(catalog.size()==8 && regions.size()==8,"disabled BlockDev retained an MMIO region");
+        for (const auto &widget : catalog)
+          require(widget.name!="BlockDevBridgeModule_0","disabled BlockDev retained a constructor slot");
+        noBlock->setAttr("goldengate.blockDevEnabled",b.getBoolAttr(true));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noBlock,32,{},catalog,regions,error)),
+                "enabled BlockDev accepted a missing programming bank");
+        noBlock.erase();
+      }
+      {
+        auto noUART=cast<CircuitOp>(c->clone());
+        noUART->setAttr("goldengate.uartEnabled",b.getBoolAttr(false));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noUART,32,{},catalog,regions,error)),
+                "disabled UART accepted an orphan programming bank");
+        named(noUART,"GGUARTMMIOBank").erase();named(noUART,"GGUARTMCRFile").erase();
+        require(succeeded(goldengate::allocateRocketControlMMIORegions(noUART,32,{},catalog,regions,error)),error);
+        require(catalog.size()==8&&regions.size()==8,"disabled UART retained an MMIO region");
+        for(const auto &widget:catalog)require(widget.name!="UARTBridgeModule_0","disabled UART retained a constructor slot");
+        noUART->setAttr("goldengate.uartEnabled",b.getStringAttr("false"));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noUART,32,{},catalog,regions,error)),
+                "non-Boolean UART selection accepted");
+        noUART->setAttr("goldengate.uartEnabled",b.getBoolAttr(true));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noUART,32,{},catalog,regions,error)),
+                "enabled UART accepted a missing programming bank");
+        noUART.erase();
+      }
+      {
+        auto noTSI=cast<CircuitOp>(c->clone());
+        noTSI->setAttr("goldengate.tsiEnabled",b.getBoolAttr(false));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noTSI,32,{},catalog,regions,error)),
+                "disabled TSI accepted an orphan programming bank");
+        named(noTSI,"GGTSIMMIOBank").erase();
+        require(succeeded(goldengate::allocateRocketControlMMIORegions(noTSI,32,{},catalog,regions,error)),error);
+        require(catalog.size()==8&&regions.size()==8,"disabled TSI retained an MMIO region");
+        for(const auto &widget:catalog)require(widget.name!="TSIBridgeModule_0","disabled TSI retained a constructor slot");
+        noTSI->setAttr("goldengate.tsiEnabled",b.getStringAttr("false"));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noTSI,32,{},catalog,regions,error)),"non-Boolean TSI selection accepted");
+        noTSI->setAttr("goldengate.tsiEnabled",b.getBoolAttr(true));
+        require(failed(goldengate::allocateRocketControlMMIORegions(noTSI,32,{},catalog,regions,error)),"enabled TSI accepted a missing programming bank");
+        noTSI.erase();
+      }
       // Exercise production allocation after DDR-bank materialization. FCFS
       // shares base16 with LatencyPipe but has a different register catalog.
       auto dump = [](Operation *op) {
         std::string text; llvm::raw_string_ostream os(text); op->print(os); return text;
       };
+      {
+        require(succeeded(goldengate::allocateRocketControlMMIORegions(
+            c,32,{},catalog,regions,error)),error);
+        auto originalRegion=llvm::find_if(regions,[](const auto &r){return r.name=="FASEDMemoryTimingModel_0";});
+        require(originalRegion!=regions.end(),"original LatencyPipe region missing");
+        auto originalSize=originalRegion->size;
+        auto latency=cast<CircuitOp>(c->clone());
+        latency->setAttr("goldengate.fasedBaseCapacity",b.getI32IntegerAttr(32));
+        latency->setAttr("goldengate.fasedMemoryModel",b.getStringAttr("latency-pipe"));
+        auto before=dump(latency);
+        require(succeeded(goldengate::allocateRocketControlMMIORegions(
+            latency,32,{},catalog,regions,error))&&before==dump(latency),
+            "base32 LatencyPipe did not keep its programming banks");
+        auto region=llvm::find_if(regions,[](const auto &r){return r.name=="FASEDMemoryTimingModel_0";});
+        require(region!=regions.end()&&region->size==originalSize,"base32 LatencyPipe used a DDR region");
+        latency->setAttr("goldengate.fasedMemoryModel",b.getBoolAttr(true));before=dump(latency);
+        require(failed(goldengate::allocateRocketControlMMIORegions(
+            latency,32,{},catalog,regions,error))&&before==dump(latency),"untyped latency selection accepted");
+        latency->removeAttr("goldengate.fasedMemoryModel");before=dump(latency);
+        require(failed(goldengate::allocateRocketControlMMIORegions(
+            latency,32,{},catalog,regions,error))&&before==dump(latency),"base32 DDR fallback lost");
+        latency.erase();
+      }
       for (auto name : fased) named(c, name).erase();
-      for (StringRef profile : {"fcfs", "frfcfs", "frfcfs-llc", ""}) {
-        unsigned capacity = profile == "fcfs" ? 16 : 32;
-        unsigned words = profile == "fcfs" ? 58 : profile == "frfcfs" ? 60 : 68;
+      for (StringRef profile : {"fcfs", "fcfs-llc", "frfcfs", "frfcfs-llc", ""}) {
+        unsigned capacity = (profile == "fcfs" || profile == "fcfs-llc") ? 16 : 32;
+        unsigned words = profile == "fcfs" ? 58 : profile == "fcfs-llc" ? 66 : profile == "frfcfs" ? 60 : 68;
         if (profile.empty()) c->removeAttr("goldengate.fasedDRAMProfile");
         else c->setAttr("goldengate.fasedDRAMProfile", b.getStringAttr(profile));
         c->setAttr("goldengate.fasedBaseCapacity", b.getI32IntegerAttr(capacity));
@@ -458,7 +537,7 @@ void multiNICCatalog(MLIRContext &ctx) {
           return r.name == "FASEDMemoryTimingModel_0";
         });
         require(widget != catalog.end() && widget->registerCount == words &&
-            region != regions.end() && region->size == (words == 68 ? 512 : 256),
+            region != regions.end() && region->size == (words > 64 ? 512 : 256),
             "DDR register count or region size differs from selected profile");
         // A stale LatencyPipe fragment must not be silently ignored.
         auto stale = add("GGFASEDRequestLimits",1,Direction::Out,0,false);
@@ -479,12 +558,13 @@ void multiNICCatalog(MLIRContext &ctx) {
               "orphan TracerV adapter accepted as a tracing-disabled target");
       continue;
     }
-    SmallVector<Attribute> raw,sources,sinks,words;unsigned ni=0,ti=0;
+    SmallVector<Attribute> raw,sources,sinks,words;unsigned ni=0,ti=0,ci=0;
     auto stream=[&](const std::string &name,unsigned index){return b.getDictionaryAttr({b.getNamedAttr("name",b.getStringAttr(name)),b.getNamedAttr("index",b.getI64IntegerAttr(index))});};
     auto count=[&](const std::string &name){words.push_back(b.getDictionaryAttr({b.getNamedAttr("name",b.getStringAttr(name+"_count")),b.getNamedAttr("offset",b.getI32IntegerAttr(words.size()*4)),b.getNamedAttr("readable",b.getBoolAttr(true)),b.getNamedAttr("writeable",b.getBoolAttr(false))}));};
-    for(char ch:order){bool nic=ch=='N';unsigned i=nic?ni++:ti++;
-      raw.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr("firesim.lib.bridgeutils.BridgeIOAnnotation")),b.getNamedAttr("widgetClass",b.getStringAttr(nic?"firechip.goldengateimplementations.SimpleNICBridgeModule":"firechip.goldengateimplementations.TracerVBridgeModule"))}));
-      auto name=std::string(nic?"SIMPLENICBRIDGEMODULE_":"TRACERVBRIDGEMODULE_")+std::to_string(i)+"_to_cpu_stream";
+    for(char ch:order){bool nic=ch=='N',cospike=ch=='C';unsigned i=nic?ni++:cospike?ci++:ti++;
+      const char *widget=nic?"firechip.goldengateimplementations.SimpleNICBridgeModule":cospike?"firechip.goldengateimplementations.CospikeBridgeModule":"firechip.goldengateimplementations.TracerVBridgeModule";
+      raw.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr("firesim.lib.bridgeutils.BridgeIOAnnotation")),b.getNamedAttr("widgetClass",b.getStringAttr(widget))}));
+      auto name=std::string(nic?"SIMPLENICBRIDGEMODULE_":cospike?"COSPIKEBRIDGEMODULE_":"TRACERVBRIDGEMODULE_")+std::to_string(i)+"_to_cpu_stream";
       sources.push_back(stream(name,sources.size()));count(name);
     }
     for(unsigned i=0;i<nicCount;++i){auto name="SIMPLENICBRIDGEMODULE_"+std::to_string(i)+"_from_cpu_stream";sinks.push_back(stream(name,i));count(name);}
@@ -492,7 +572,9 @@ void multiNICCatalog(MLIRContext &ctx) {
     SmallVector<goldengate::ControlMMIOWidget> catalog;SmallVector<goldengate::ControlMMIORegion> regions;
     auto dump=[&](){std::string text;llvm::raw_string_ostream os(text);root->print(os);return text;};auto before=dump();
     require(succeeded(goldengate::allocateRocketControlMMIORegions(c,32,{},catalog,regions,error)),error);
-    require(catalog.size()==10+nicCount+tracerCount&&regions.size()==catalog.size()&&before==dump(),"multi NIC catalog count or mutation");
+    require(catalog.size()==10+nicCount+tracerCount+cospikeCount&&regions.size()==catalog.size()&&before==dump(),"multi NIC catalog count or mutation");
+    for(auto widget:catalog)if(widget.name.starts_with("CospikeBridgeModule_"))
+      require(widget.registerCount==0&&widget.customSize==2,"Cospike zero registers lost its two-byte region");
     unsigned seen=0;for(auto &widget:catalog)if(widget.name.starts_with("SimpleNICBridgeModule_"))require(widget.name=="SimpleNICBridgeModule_"+std::to_string(seen++)&&widget.registerCount==6,"NIC constructor order");
     for(unsigned bad=0;bad<4;++bad){auto old=read->getAttr("goldengate.sourceStreams"),oldSink=write->getAttr("goldengate.sinkStreams"),oldRaw=c->getAttr("rawAnnotations");
       if(bad==0){auto rows=sources;NamedAttrList row(cast<DictionaryAttr>(rows.back()));row.set("name",b.getStringAttr("wrong"));rows.back()=row.getDictionary(&ctx);read->setAttr("goldengate.sourceStreams",b.getArrayAttr(rows));}

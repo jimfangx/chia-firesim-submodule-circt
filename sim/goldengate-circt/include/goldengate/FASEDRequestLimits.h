@@ -12,6 +12,10 @@ namespace goldengate {
 // count width. Rejects malformed profiles before changing outputs or IR.
 mlir::LogicalResult getFASEDRequestLimitProfile(circt::firrtl::CircuitOp circuit,
     unsigned &limit, unsigned &width, std::string &error);
+// Same platform cap for one explicitly selected constructor. No constructor
+// fallback is allowed: later-model failures leave both outputs unchanged.
+mlir::LogicalResult getFASEDRequestLimitProfile(circt::firrtl::CircuitOp circuit,
+    mlir::DictionaryAttr constructor, unsigned &limit, unsigned &width, std::string &error);
 // Create two host-clocked 32-bit registers resetting to min(16,maxFlight).
 // Their admission outputs have log2Ceil(min(16,maxFlight)+1) bits.
 // This MMIO bank belongs to the base-16 LatencyPipe profile. Explicit base 32

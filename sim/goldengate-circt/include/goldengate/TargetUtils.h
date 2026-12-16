@@ -45,4 +45,11 @@ struct GGInternalTarget {
 std::optional<GGInternalTarget> resolveInternalFieldTarget(
     circt::firrtl::CircuitOp circuit, llvm::StringRef spelling,
     std::string &error);
+
+// A normalized channel clock may name a scalar port or an internal clock
+// wire/node introduced by RAM modeling or multithreading. Resolve its exact
+// local identity and type; never treat an unresolved or UInt reference as a
+// clock. Does not change IR or caller diagnostic state.
+bool isScalarClockAnnotationTarget(circt::firrtl::CircuitOp circuit,
+                                  llvm::StringRef spelling);
 } // namespace goldengate

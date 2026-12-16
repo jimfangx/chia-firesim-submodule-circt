@@ -1,12 +1,17 @@
 // See LICENSE for license details.
 // Oracle: Util.scala DynamicLatencyPipe / HasFIFOPointers; DramCommon DRAMBackend.
 #include "goldengate/FASEDDRAMBackend.h"
+#include "goldengate/FASEDGeometry.h"
 #include "mlir/IR/Builders.h"
 #include <array>
 using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::materializeFASEDDRAMBackend(
     CircuitOp circuit, FModuleOp &result, std::string &error) {
+  auto geometry = getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry)) {
+    error = "invalid FASED DRAM backend geometry"; return failure();
+  }
   constexpr llvm::StringLiteral name="GGFASEDDRAMBackend";
   for(auto module:circuit.getOps<FModuleLike>())if(module.getModuleName()==name) {
     error="FASED DRAM backend helper already exists";return failure();
@@ -17,11 +22,11 @@ LogicalResult goldengate::materializeFASEDDRAMBackend(
   auto port=[&](StringRef n,unsigned w,Direction d){ports.push_back({b.getStringAttr(n),u(w),d});};
   ports.push_back({b.getStringAttr("clock"),ClockType::get(ctx),Direction::In});
   for(auto n:{"reset","targetFire","newReadValid"})port(n,1,Direction::In);
-  port("newReadReady",1,Direction::Out);port("newReadID",4,Direction::In);port("newReadLen",8,Direction::In);
-  port("newWriteValid",1,Direction::In);port("newWriteReady",1,Direction::Out);port("newWriteID",4,Direction::In);
+  port("newReadReady",1,Direction::Out);port("newReadID",geometry.idBits,Direction::In);port("newReadLen",8,Direction::In);
+  port("newWriteValid",1,Direction::In);port("newWriteReady",1,Direction::Out);port("newWriteID",geometry.idBits,Direction::In);
   port("completedReadValid",1,Direction::Out);port("completedReadReady",1,Direction::In);
-  port("completedReadID",4,Direction::Out);port("completedReadLen",8,Direction::Out);
-  port("completedWriteValid",1,Direction::Out);port("completedWriteReady",1,Direction::In);port("completedWriteID",4,Direction::Out);
+  port("completedReadID",geometry.idBits,Direction::Out);port("completedReadLen",8,Direction::Out);
+  port("completedWriteValid",1,Direction::Out);port("completedWriteReady",1,Direction::In);port("completedWriteID",geometry.idBits,Direction::Out);
   for(auto n:{"readLatency","writeLatency","tCycle"})port(n,12,Direction::In);
   for(auto n:{"readCount","writeCount"})port(n,3,Direction::Out);
   b.setInsertionPointToEnd(circuit.getBodyBlock());
@@ -51,7 +56,7 @@ LogicalResult goldengate::materializeFASEDDRAMBackend(
     std::array<Value,4> pending,deadline,id,len,done;
     for(unsigned i=0;i<4;++i) {
       auto n=[&](StringRef field){return named((field+Twine(i)).str());};
-      pending[i]=reg(n("pending"),1,true);deadline[i]=reg(n("deadline"),12,false);id[i]=reg(n("id"),4,false);
+      pending[i]=reg(n("pending"),1,true);deadline[i]=reg(n("deadline"),12,false);id[i]=reg(n("id"),geometry.idBits,false);
       if(read)len[i]=reg(n("len"),8,false);
       done[i]=or_(eq(deadline[i],arg(19)),not_(pending[i]));
     }

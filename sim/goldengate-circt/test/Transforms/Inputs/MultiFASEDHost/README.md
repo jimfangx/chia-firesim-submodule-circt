@@ -1,0 +1,7 @@
+Original per-model FPGATop host transport references.
+
+The generator recompiles the complete original deinterleaver, address translator and AXI buffer. Four cases use 1/2/4/8 models, full 1/3/4/7-bit IDs, shared-region holes, nonzero host offsets and high guest bases, including the single-beat response-buffer path. Two additional cases use 4/8 models at physical 64-bit cuts after width conversion, with constructor data widths 64/32/128/8 bits and corresponding read-buffer depths. Each model has independent request/response ports on the common host clock.
+
+The six comparisons exercise 144,000 host clocks and compare 143,928 non-reset cycles; 72 reset cycles are excluded. Ready/valid compares continuously outside reset, and payloads compare while valid, including stalls. Independent causal scoreboards check requests, AW/W pairing, full-width response IDs, interleaved host reads, payloads and translated addresses. Traffic includes pending-transaction resets and a final drain.
+
+These references cover explicit transport cuts. Width conversion, NASTI assembly, source arbitration and a complete FASED simulator require separate checks. The converter has independent functional scoreboard coverage; this is not cycle equivalence of the original TL width chain. This is an isolated Scala build, not a full SBT assembly. Source and dependency hashes are recorded in provenance.json. The original four reference outputs reproduce byte for byte after adding the two physical-cut cases.

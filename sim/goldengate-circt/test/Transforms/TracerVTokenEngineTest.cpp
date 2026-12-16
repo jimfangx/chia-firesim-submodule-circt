@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/TracerVTokenEngine.h"
+#include "goldengate/TracerVConfig.h"
 #include "goldengate/TargetUtils.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
@@ -9,6 +10,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/FileSystem.h"
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -26,12 +28,13 @@ FModuleOp named(CircuitOp c, llvm::StringRef name) {
   for (auto m : c.getOps<FModuleOp>()) if (m.getName() == name) return m;
   throw std::runtime_error("missing module");
 }
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned retire = 1, unsigned latency = 1, unsigned bridges = 1, unsigned wdata = 0) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned retire = 1, unsigned latency = 1, unsigned bridges = 1, unsigned wdata = 0,
+                            unsigned pc=40,unsigned insn=32,unsigned cause=64,unsigned tval=40) {
   SmallVector<std::string> locals; SmallVector<unsigned> widths;
   auto add=[&](std::string n,unsigned w){locals.push_back(n);widths.push_back(w);};
   add("tiletrace_reset",1);
   for(unsigned lane=0;lane<retire;++lane) {
-    for(auto field:{std::pair<StringRef,unsigned>{"valid",1},{"iaddr",40},{"insn",32},{"priv",3},{"exception",1},{"interrupt",1},{"cause",64},{"tval",40}})
+    for(auto field:{std::pair<StringRef,unsigned>{"valid",1},{"iaddr",pc},{"insn",insn},{"priv",3},{"exception",1},{"interrupt",1},{"cause",cause},{"tval",tval}})
     {
       add("tiletrace_trace_retiredinsns_"+std::to_string(lane)+"_"+field.first.str(),field.second);
       if(field.first=="insn" && wdata)add("tiletrace_trace_retiredinsns_"+std::to_string(lane)+"_wdata",wdata);
@@ -66,9 +69,9 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned retire = 1, unsigned la
   auto str = [&](llvm::StringRef n, llvm::StringRef v) { return b.getNamedAttr(n, b.getStringAttr(v)); };
   auto dict = [&](std::initializer_list<NamedAttribute> attrs) { return b.getDictionaryAttr(attrs); };
   auto key = dict({str("class", "firechip.bridgeinterfaces.TraceBundleWidths"),
-      b.getNamedAttr("retireWidth", b.getI64IntegerAttr(retire)), b.getNamedAttr("iaddrWidth", b.getI64IntegerAttr(40)),
-      b.getNamedAttr("insnWidth", b.getI64IntegerAttr(32)), b.getNamedAttr("causeWidth", b.getI64IntegerAttr(64)),
-      b.getNamedAttr("tvalWidth", b.getI64IntegerAttr(40))});
+      b.getNamedAttr("retireWidth", b.getI64IntegerAttr(retire)), b.getNamedAttr("iaddrWidth", b.getI64IntegerAttr(pc)),
+      b.getNamedAttr("insnWidth", b.getI64IntegerAttr(insn)), b.getNamedAttr("causeWidth", b.getI64IntegerAttr(cause)),
+      b.getNamedAttr("tvalWidth", b.getI64IntegerAttr(tval))});
   if(wdata){NamedAttrList fields(key);fields.set("wdataWidth",b.getI64IntegerAttr(wdata));key=fields.getDictionary(&ctx);}
   SmallVector<Attribute> all;
   for (unsigned bridge = 0; bridge < bridges; ++bridge) {
@@ -209,8 +212,8 @@ void wiring(MLIRContext &ctx) {
   for (unsigned j = 0; j < 12; ++j) require(sim.output(inner.getResult(j + 2), j < 10 ? "ready" : "valid").isZero(), "stall lost");
   llvm::outs() << "4096 all-channel helper comparisons passed\n";
 }
-void wideBehavior(MLIRContext &ctx,unsigned retire,unsigned wdata) {
-  auto root=fixture(ctx,retire,1,1,wdata);auto c=*root->getOps<CircuitOp>().begin();std::string error;
+void wideBehavior(MLIRContext &ctx,unsigned retire,unsigned wdata,unsigned pcBits=40,unsigned insnBits=32,unsigned causeBits=64,unsigned tvalBits=40) {
+  auto root=fixture(ctx,retire,1,1,wdata,pcBits,insnBits,causeBits,tvalBits);auto c=*root->getOps<CircuitOp>().begin();std::string error;
   require(succeeded(goldengate::addTracerVTokenEngine(c,error))&&succeeded(verify(*root)),error);
   Interpreter sim(named(c,"GGTracerVTokenEngine"));std::mt19937_64 random(931+retire);
   std::map<std::string,Value> regs;
@@ -227,7 +230,7 @@ void wideBehavior(MLIRContext &ctx,unsigned retire,unsigned wdata) {
     sim.put(sim.arg(4),"ready",ready);
     APInt packet(512,cycle);bool any=false;
     for(unsigned lane=0;lane<retire;++lane) {
-      bool valid=random()&1;uint64_t pc=random()&((uint64_t(1)<<40)-1);
+      bool valid=random()&1;uint64_t pc=random()&((uint64_t(1)<<pcBits)-1);
       auto prefix="hBits.tiletrace_trace_retiredinsns_"+std::to_string(lane)+"_";
       sim.put(sim.arg(2),prefix+"valid",valid);sim.put(sim.arg(2),prefix+"iaddr",pc);
       bool masked=valid&&!targetReset;any|=masked;
@@ -270,7 +273,7 @@ void wideBehavior(MLIRContext &ctx,unsigned retire,unsigned wdata) {
     unsigned selector=2+sample%2;bank.state[regs.at("triggerSelector")]=APInt(32,selector);
     bool anyPC=false,anyInsn=false;
     SmallVector<bool> expectedPC,expectedInsn;
-    bank.state[regs.at("triggerPCStart")]=APInt(40,17);bank.state[regs.at("triggerPCEnd")]=APInt(40,23);
+    bank.state[regs.at("triggerPCStart")]=APInt(pcBits,17);bank.state[regs.at("triggerPCEnd")]=APInt(pcBits,23);
     for(auto n:{"hostTriggerStartInst","hostTriggerStartInstMask","hostTriggerEndInst","hostTriggerEndInstMask"})
       bank.state[regs.at(n)]=APInt(32,StringRef(n).ends_with("Mask")?0xffffffffu:StringRef(n).contains("Start")?17:23);
     for(unsigned lane=0;lane<retire;++lane) {
@@ -293,6 +296,52 @@ void wideBehavior(MLIRContext &ctx,unsigned retire,unsigned wdata) {
     }
   }
   llvm::outs()<<"Wide TracerV retire="<<retire<<" wdata="<<wdata<<": 2048 packet/token cycles, 1024 trigger reductions\n";
+}
+void schedulerBehavior(MLIRContext &ctx,unsigned retire,unsigned pcBits) {
+  auto root=fixture(ctx,retire,1,1,0,pcBits);auto c=*root->getOps<CircuitOp>().begin();std::string error;
+  require(succeeded(goldengate::addTracerVTokenEngine(c,error))&&succeeded(verify(*root)),error);
+  Interpreter sim(named(c,"GGTracerVTokenEngine"));std::map<std::string,Value> regs;
+  for(auto r:sim.module.getOps<RegResetOp>())regs[r.getName().str()]=r.getResult();
+  unsigned arms=(retire+6)/7,cb=sim.width(regs.at("counter")),mask=(1u<<cb)-1;
+  std::mt19937_64 random(753+retire);unsigned partial=0,completed=0,invalid=0;
+  for(unsigned sample=0;sample<8192;++sample) {
+    unsigned counter=sample&mask,flags=sample>>cb;
+    bool reset=flags&1,input=flags&2,output=flags&4,ready=flags&8,init=flags&16,
+         enabled=flags&32,trigger=flags&64,targetReset=flags&128,previous=random()&1;
+    uint64_t cycle=random();sim.memo.clear();
+    sim.state[regs.at("counter")]=APInt(cb,counter);
+    sim.state[regs.at("trace_cycle_counter")]=APInt(64,cycle);
+    sim.state[regs.at("triggerReg")]=APInt(1,previous);
+    sim.put(sim.arg(1),"",reset);sim.put(sim.arg(2),"toHost.hValid",input);
+    sim.put(sim.arg(2),"fromHost.hReady",output);sim.put(sim.arg(2),"hBits.tiletrace_reset",targetReset);
+    sim.put(sim.arg(3),"initDone",init);sim.put(sim.arg(3),"traceEnable",enabled);
+    sim.put(sim.arg(3),"trigger",trigger);sim.put(sim.arg(4),"ready",ready);
+    unsigned selected=counter<arms?counter:0;bool remaining=false;APInt packet(512,cycle);
+    for(unsigned lane=0;lane<retire;++lane) {
+      bool valid=(random()&1)&&!targetReset;uint64_t pc=random()&((uint64_t(1)<<pcBits)-1);
+      sim.put(sim.arg(2),"hBits."+goldengate::TracerVConfig::lane(lane,"valid"),valid);
+      sim.put(sim.arg(2),"hBits."+goldengate::TracerVConfig::lane(lane,"iaddr"),pc);
+      if(counter<arms && lane>=counter*7)remaining|=valid;
+      if(lane/7==selected) {
+        packet|=APInt(512,pc).shl(64+64*(lane%7));packet|=APInt(512,valid).shl(127+64*(lane%7));
+      }
+    }
+    bool maybeFire=!enabled||!remaining||counter==arms-1,common=input&&output&&ready&&init;
+    bool fire=maybeFire&&common,enq=remaining&&enabled&&common;
+    require(sim.output(sim.arg(4),"bits")==packet,"multi-arm packet/default arm/order");
+    require(sim.output(sim.arg(4),"valid").getBoolValue()==(remaining&&enabled&&input&&output&&init&&trigger),"multi-arm stream valid");
+    require(sim.output(sim.arg(2),"toHost.hReady").getBoolValue()==(maybeFire&&output&&ready&&init),"multi-arm token readiness");
+    require(sim.output(sim.arg(2),"fromHost.hValid").getBoolValue()==(maybeFire&&input&&ready&&init),"multi-arm output validity");
+    require(sim.output(sim.arg(2),"hBits.triggerCredit").getBoolValue()==(trigger&&!previous) &&
+            sim.output(sim.arg(2),"hBits.triggerDebit").getBoolValue()==(!trigger&&previous),"multi-arm trigger credit history");
+    sim.edge();
+    require(sim.state[regs.at("counter")].getZExtValue()==(reset||fire?0:enq?(counter+1)&mask:counter),"multi-arm scheduler advance/priority");
+    require(sim.state[regs.at("trace_cycle_counter")].getZExtValue()==(reset?0:cycle+uint64_t(fire)),"multi-arm cycle advance");
+    require(sim.state[regs.at("triggerReg")].getBoolValue()==(reset?false:fire?trigger:previous),"multi-arm trigger next state");
+    partial+=enq&&!fire;completed+=fire;invalid+=counter>=arms;
+  }
+  require(partial>10&&completed>10&&invalid>10,"multi-arm scheduler coverage");
+  llvm::outs()<<"TracerV retire="<<retire<<" PC="<<pcBits<<": 8192 multi-arm state/packet comparisons\n";
 }
 std::string print(Operation *root) { std::string s; llvm::raw_string_ostream out(s); root->print(out); return s; }
 void annotationsAndRejection(MLIRContext &ctx) {
@@ -323,7 +372,7 @@ void annotationsAndRejection(MLIRContext &ctx) {
   auto snapshot = print(*root);
   require(failed(goldengate::addTracerVTokenEngine(c, error)) && print(*root) == snapshot, "repeat pass mutated IR");
   for (unsigned mode = 0; mode < 8; ++mode) {
-    auto bad = fixture(ctx, mode == 0 ? 8 : 1, mode == 1 ? 0 : 1); auto bc = *bad->getOps<CircuitOp>().begin();
+    auto bad = fixture(ctx, 1, mode == 1 ? 0 : 1,1,0,mode==0?64:40); auto bc = *bad->getOps<CircuitOp>().begin();
     OpBuilder b(&ctx);
     if (mode == 2) bc->removeAttr("rawAnnotations");
     if (mode >= 3) {
@@ -664,10 +713,27 @@ void multipleTriggerBanks(MLIRContext &ctx) {
 }
 
 } // namespace
-int main() {
+int main(int argc,char **argv) {
   try {
     MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
+    if(argc>1) {
+      require(argc==8,"usage: test OUTDIR RETIRE PC INSN CAUSE TVAL WDATA");
+      auto root=fixture(ctx,std::stoul(argv[2]),1,1,std::stoul(argv[7]),std::stoul(argv[3]),std::stoul(argv[4]),std::stoul(argv[5]),std::stoul(argv[6]));
+      auto c=*root->getOps<CircuitOp>().begin();std::string error;
+      require(succeeded(goldengate::addTracerVTokenEngine(c,error))&&succeeded(goldengate::addTracerVTriggerConfig(c,error))&&succeeded(verify(*root)),error);
+      require(!llvm::sys::fs::create_directories(argv[1]),"cannot create helper directory");
+      for(StringRef name:{"GGTracerVTokenEngine","GGTracerVTriggerConfig"}) {
+        auto projected=ModuleOp::create(c.getLoc());OpBuilder b(&ctx);b.setInsertionPointToStart(projected.getBody());
+        auto circuit=b.create<CircuitOp>(c.getLoc(),b.getStringAttr(name));circuit.getBodyBlock()->push_back(named(c,name)->clone());
+        require(succeeded(verify(projected)),"projected tracer helper invalid");
+        std::error_code ec;llvm::raw_fd_ostream out(std::string(argv[1])+"/"+name.str()+".mlir",ec);require(!ec,"cannot write tracer helper");projected.print(out);out<<'\n';projected.erase();
+      }
+      return 0;
+    }
     for(unsigned retire:{2u,3u,4u,6u,7u})wideBehavior(ctx,retire,retire==3||retire==4||retire==6?64:0);
+    wideBehavior(ctx,2,0,32,32,32,32);wideBehavior(ctx,1,0,34,32,64,34);
+    wideBehavior(ctx,3,64,63,16,64,63);wideBehavior(ctx,2,64,16,64,32,16);
+    for(unsigned retire:{8u,14u,15u,22u})schedulerBehavior(ctx,retire,retire==15?63:32);
     behavior(ctx);
     for (unsigned n = 0; n < 4; ++n) behavior(ctx, n, 4);
     wiring(ctx); multipleBridges(ctx); annotationsAndRejection(ctx); triggerConfiguration(ctx);

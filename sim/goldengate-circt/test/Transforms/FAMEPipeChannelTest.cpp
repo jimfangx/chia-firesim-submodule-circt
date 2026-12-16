@@ -452,6 +452,7 @@ void checkQueueBehavior(MLIRContext &context, llvm::StringRef spelling,
     root->print(output);
   }
 }
+#include "FAMEBridgeLoopbackTest.h"
 } // namespace
 
 int main(int argc, char **argv) {
@@ -486,6 +487,7 @@ int main(int argc, char **argv) {
       require(checks == 2 && succeeded(verify(*root)),
               "DefaultF2 token assertions lost typed payloads");
     }
+    checkBridgeLoopbacks(context, argc == 2 ? argv[1] : "");
     checkWrapper(context);
     checkRejectedQueueInterfaces(context);
     checkRejectedAnnotations(context);

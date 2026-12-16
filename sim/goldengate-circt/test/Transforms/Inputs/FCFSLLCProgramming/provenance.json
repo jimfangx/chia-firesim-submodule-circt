@@ -1,0 +1,27 @@
+{
+  "profile": "fcfs-llc",
+  "description": "Original FCFS16GBQuadRankLLC4MB programming schema and Widget/MCRFile. Read-only observations tied zero. Timing behavior is tested separately. All ten schema/Widget source files compiled together; remaining dependencies from local jars.",
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/FASEDMemoryTimingModel.scala": "1591471d74974876ee1502ed20b1fa72ec92c4a6bd68e5b2f73dac0108cfe0ce",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/TimingModel.scala": "f29649d4d98c238a54aa31f4b7de64ebc365361763a5b106d78be6cc7036bf2a",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/LatencyBandwidthPipe.scala": "cfd38e9299b05ff3f2b74b8dbb00b86a89b5770eb26e9ae4dcd02d94243d9779",
+    "sims/firesim/sim/midas/src/main/scala/configs/FASEDTargetConfigs.scala": "f4e0a20395103eac3a39d30fac2c18f1ef38bcfd98f7c8efe1232488fc3334f9",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/FIFOMASModel.scala": "fc67fb0b0c8f10b461bd6d73c22aa081d56a7cabe2e51550200b1416af2cfba6",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/DramCommon.scala": "bf5b8cacfab9985cca4bda142a0f4a7466b976d47f894aaacc7a1ff983e7462b",
+    "automation/config_matrix/reference/FCFSLLCProgrammingReference.scala": "bd61751c856636ba15e2b86c80b34f1891e6643513474179febccb2612f888a3",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/LastLevelCache.scala": "dfcb9492f38a9556f9a8e89d495bb92e43f96666e8f7e2063356200d30db5c03"
+  },
+  "gzip_sha256": "a6d989b4a5b0d966c2e34555dddec53b679a91ed800d0999bd732a4a4498d93c",
+  "verilog_sha256": "b54400c4ef92fd35c2e586c83e4f4491af2854a33d5d8800403bd423e0737c04",
+  "catalogue_sha256": "e63c93f7bf2ddc63ad830887945734ac41e8453c2ba8303b9f9c42c8d2336e9d",
+  "scalac_receipt_sha256": "e90e208e6d3ea928df8497c9a476bf06adc7653eab1c540516f96788a75e2659",
+  "elaboration_receipt_sha256": "9ee37620b6fe64c7dd91cd7800959e16ced6fbaf1da955180ba2ffc74f8d50fc",
+  "source_refresh": {
+    "reason": "Added upstream 8/64GiB configuration declarations without changing these source models.",
+    "previous_provenance_sha256": "e45e99e0c96a410f80f42d613421eac10b25c4d895ed6a26187c44e88bcad4bc",
+    "actual_oracle_byte_identity": true,
+    "verification_sha256": "8599ebe7fc2610dfbfee297899e475b30d7514a6a861caf5ab5d1241d0ad59c9"
+  }
+}

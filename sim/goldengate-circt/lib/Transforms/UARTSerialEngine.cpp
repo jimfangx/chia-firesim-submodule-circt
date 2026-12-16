@@ -9,14 +9,19 @@
 #include "mlir/IR/Builders.h"
 #include "llvm/Support/MathExtras.h"
 #include <functional>
+#include <set>
 using namespace mlir;
 using namespace circt::firrtl;
+using namespace goldengate;
 
-LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &error) {
-  constexpr llvm::StringLiteral engineName = "GGUARTSerialEngine";
-  constexpr llvm::StringLiteral wrapperName = "GGUARTSerialWrapper";
+static LogicalResult addUARTSerialEngineOne(CircuitOp circuit, unsigned index, unsigned count,
+    bool validateOnly, std::set<unsigned> *claimedPorts, std::string &error) {
+  auto engineName = goldengate::indexedUARTName("GGUARTSerialEngine", index);
+  auto wrapperName = index + 1 == count ? std::string("GGUARTSerialWrapper") :
+      "GGUARTSerialWrapper_" + std::to_string(index);
   auto reject = [&](llvm::StringRef reason) { error = reason.str(); return failure(); };
-  if (circuit.getName() != "GGResetPulseBridgeControlWrapper")
+  if (circuit.getName() != (validateOnly || index == 0 ? std::string("GGResetPulseBridgeControlWrapper") :
+      "GGUARTSerialWrapper_" + std::to_string(index - 1)))
     return reject("UART serial mapping requires the active ResetPulseBridge control wrapper");
   FModuleOp inner;
   for (auto &op : circuit.getBodyBlock()->getOperations()) {
@@ -29,13 +34,12 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("UART serial mapping needs retained annotations and a top module");
   DictionaryAttr bridge;
-  unsigned bridgeIndex = 0;
+  unsigned bridgeIndex = 0, ordinal = 0;
   for (auto [i, attr] : llvm::enumerate(raw)) {
     Annotation a(attr);
     if (a.isClass(AnnotationClasses::BridgeIO) &&
         a.getMember<StringAttr>("widgetClass") == "firechip.goldengateimplementations.UARTBridgeModule") {
-      if (bridge) return reject("multiple UARTBridgeModule constructors are unsupported");
-      bridge = cast<DictionaryAttr>(attr); bridgeIndex = i;
+      if (ordinal++ == index) { bridge = cast<DictionaryAttr>(attr); bridgeIndex = i; }
     }
   }
   auto key = bridge ? bridge.getAs<DictionaryAttr>("widgetConstructorKey") : DictionaryAttr();
@@ -84,12 +88,16 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
         inner.getPortDirection(port) != (j == 2 ? Direction::In : Direction::Out))
       return reject("UART channel needs a Decoupled Bool port with correct direction");
     tokenPorts[j] = port;
+    if (claimedPorts && !claimedPorts->insert(port).second)
+      return reject("UART constructors must use distinct boundary channel ports");
     for (unsigned k = 0; k < j; ++k)
       if (tokenPorts[k] == port) return reject("UART channel endpoints must be distinct");
   }
   std::optional<unsigned> hostClock, hostReset;
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) {
-    if (p.name == "uart_tx" || p.name == "uart_rx" || p.name == "uart_fifoReset")
+    if (p.name == goldengate::indexedUARTName("uart_tx", index) ||
+        p.name == goldengate::indexedUARTName("uart_rx", index) ||
+        p.name == goldengate::indexedUARTName("uart_fifoReset", index))
       return reject("UART byte boundary port already exists");
     if (p.name == "hostClock" && p.direction == Direction::In && isa<ClockType>(p.type)) hostClock = i;
     if (p.name == "hostReset" && p.direction == Direction::In && p.type == bit) hostReset = i;
@@ -98,6 +106,8 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("UART serial mapping needs an uninstantiated top");
+
+  if (validateOnly) return success();
 
   // Mutation starts only after the constructor, endpoints and boundary validate.
   OpBuilder b(circuit.getBodyBlock(), circuit.getBodyBlock()->begin());
@@ -175,14 +185,14 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
   SmallVector<PortInfo> ports;
   SmallVector<unsigned> copied;
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) if (!removed(i)) { copied.push_back(i); ports.push_back(p); }
-  ports.push_back({b.getStringAttr("uart_tx"), byteToken, Direction::Out});
-  ports.push_back({b.getStringAttr("uart_rx"), byteToken, Direction::In});
-  ports.push_back({b.getStringAttr("uart_fifoReset"), bit, Direction::Out});
+  ports.push_back({b.getStringAttr(goldengate::indexedUARTName("uart_tx", index)), byteToken, Direction::Out});
+  ports.push_back({b.getStringAttr(goldengate::indexedUARTName("uart_rx", index)), byteToken, Direction::In});
+  ports.push_back({b.getStringAttr(goldengate::indexedUARTName("uart_fifoReset", index)), bit, Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
   auto sim = b.create<InstanceOp>(loc, inner, "sim");
-  auto serial = b.create<InstanceOp>(loc, engine, "UARTBridgeSerial_0");
+  auto serial = b.create<InstanceOp>(loc, engine, "UARTBridgeSerial_" + std::to_string(index));
   for (auto [j, i] : llvm::enumerate(copied)) {
     auto p = inner.getPortDirection(i); Value external = wrapper.getBodyBlock()->getArgument(j);
     b.create<ConnectOp>(loc, p == Direction::In ? sim.getResult(i) : external,
@@ -206,7 +216,7 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
   b.create<ConnectOp>(loc, serial.getResult(4), wrapper.getBodyBlock()->getArgument(copied.size() + 1));
   connect(wrapper.getBodyBlock()->getArgument(copied.size() + 2), serial.getResult(5));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName.str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName;
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute attr) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(attr)) {
@@ -217,7 +227,7 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
       if (ref.consume_front(modulePrefix)) {
         auto name = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (name == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName.str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + wrapperName + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -232,14 +242,40 @@ LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &er
   };
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   NamedAttrList newBridge(cast<DictionaryAttr>(annotations[bridgeIndex]));
-  newBridge.set("target", b.getStringAttr(newPrefix + "|" + engineName.str() + ">hPort"));
+  newBridge.set("target", b.getStringAttr(newPrefix + "|" + engineName + ">hPort"));
   annotations[bridgeIndex] = newBridge.getDictionary(context);
   const llvm::StringRef endpointNames[]{"reset", "uart.txd", "uart.rxd"};
   for (unsigned j = 0; j < 3; ++j) {
     NamedAttrList channel(cast<DictionaryAttr>(annotations[channelIndices[j]]));
-    channel.set(j == 2 ? "sources" : "sinks", b.getArrayAttr({b.getStringAttr(newPrefix + "|" + engineName.str() + ">hPort.hBits." + endpointNames[j].str())}));
+    channel.set(j == 2 ? "sources" : "sinks", b.getArrayAttr({b.getStringAttr(newPrefix + "|" + engineName + ">hPort.hBits." + endpointNames[j].str())}));
     annotations[channelIndices[j]] = channel.getDictionary(context);
   }
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::addUARTSerialEngine(CircuitOp circuit, std::string &error) {
+  auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  unsigned count = 0;
+  if (raw) for (auto attr : raw) {
+    Annotation a(attr);
+    count += a.isClass(AnnotationClasses::BridgeIO) &&
+        a.getMember<StringAttr>("widgetClass") == "firechip.goldengateimplementations.UARTBridgeModule";
+  }
+  auto enabledRaw = circuit->getAttr("goldengate.uartEnabled");
+  auto enabled = dyn_cast_or_null<BoolAttr>(enabledRaw);
+  if (enabledRaw && (!enabled || !enabled.getValue())) {
+    error = "UART serial constructors require an enabled Boolean selection"; return failure();
+  }
+  if (!count || circuit->hasAttr("goldengate.uartCount")) {
+    error = "UART serial mapping needs unmapped UART constructors"; return failure();
+  }
+  // Validate every constructor before changing any module or annotation.
+  std::set<unsigned> claimedPorts;
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(addUARTSerialEngineOne(circuit, i, count, true, &claimedPorts, error))) return failure();
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(addUARTSerialEngineOne(circuit, i, count, false, nullptr, error))) return failure();
+  if (count > 1) circuit->setAttr("goldengate.uartCount", IntegerAttr::get(IntegerType::get(circuit.getContext(), 64), count));
   return success();
 }

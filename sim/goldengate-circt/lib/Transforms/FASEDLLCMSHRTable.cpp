@@ -2,11 +2,25 @@
 // Oracle: midas/models/dram/LastLevelCache.scala MSHR and LLCModel.
 #include "goldengate/FASEDLLCMSHRTable.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDGeometry.h"
 #include <array>
+#include "llvm/Support/MathExtras.h"
 using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::materializeFASEDLLCMSHRTable(
     CircuitOp circuit, FModuleOp &result, std::string &error) {
+  return materializeFASEDLLCMSHRTable(circuit,result,error,4096);
+}
+LogicalResult goldengate::materializeFASEDLLCMSHRTable(
+    CircuitOp circuit, FModuleOp &result, std::string &error, unsigned sets) {
+  if(sets<4||sets>4096||!llvm::isPowerOf2_32(sets)) {
+    error="LLC set depth must be a power of two from4 through4096";return failure();
+  }
+  unsigned setBits=llvm::Log2_32(sets);
+  auto geometry=getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry) || geometry.idBits < 3) {
+    error="FASED LLC MSHRs require valid geometry and at least three ID bits"; return failure();
+  }
   constexpr llvm::StringLiteral name = "GGFASEDLLCMSHRTable";
   for (auto module : circuit.getOps<FModuleLike>())
     if (module.getModuleName() == name) {
@@ -16,7 +30,7 @@ LogicalResult goldengate::materializeFASEDLLCMSHRTable(
   auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
   auto u=[&](unsigned w){return UIntType::get(ctx,w,false);};
   constexpr std::array<const char *,8> fields{"setAddr","id","len","isWrite","addr","writeInFlight","readInFlight","enabled"};
-  constexpr std::array<unsigned,8> widths{12,4,8,1,35,1,1,1};
+  const std::array<unsigned,8> widths{setBits,geometry.idBits,8,1,geometry.addrBits,1,1,1};
   SmallVector<BundleType::BundleElement> elements;
   for(unsigned j=0;j<8;++j)elements.push_back({b.getStringAttr(fields[j]),false,u(widths[j])});
   auto entryType=BundleType::get(ctx,elements);
@@ -24,15 +38,15 @@ LogicalResult goldengate::materializeFASEDLLCMSHRTable(
   auto port=[&](StringRef n,unsigned w,Direction d){ports.push_back({b.getStringAttr(n),u(w),d});};
   ports.push_back({b.getStringAttr("clock"),ClockType::get(ctx),Direction::In});
   port("reset",1,Direction::In);port("targetFire",1,Direction::In);
-  port("activeMSHRs",4,Direction::In);port("readSet",12,Direction::In);port("writeSet",12,Direction::In);
-  port("allocate",1,Direction::In);port("allocateSet",12,Direction::In);port("allocateId",4,Direction::In);
-  port("allocateLen",8,Direction::In);port("allocateIsWrite",1,Direction::In);port("allocateAddr",35,Direction::In);
+  port("activeMSHRs",4,Direction::In);port("readSet",setBits,Direction::In);port("writeSet",setBits,Direction::In);
+  port("allocate",1,Direction::In);port("allocateSet",setBits,Direction::In);port("allocateId",geometry.idBits,Direction::In);
+  port("allocateLen",8,Direction::In);port("allocateIsWrite",1,Direction::In);port("allocateAddr",geometry.addrBits,Direction::In);
   port("allocateRead",1,Direction::In);port("allocateWrite",1,Direction::In);
-  port("completedRead",1,Direction::In);port("completedReadId",4,Direction::In);
-  port("completedWrite",1,Direction::In);port("completedWriteId",4,Direction::In);
+  port("completedRead",1,Direction::In);port("completedReadId",geometry.idBits,Direction::In);
+  port("completedWrite",1,Direction::In);port("completedWriteId",geometry.idBits,Direction::In);
   port("available",1,Direction::Out);port("nextIndex",3,Direction::Out);port("allocated",4,Direction::Out);
   port("readCollision",1,Direction::Out);port("writeCollision",1,Direction::Out);
-  port("responseId",4,Direction::Out);port("responseLen",8,Direction::Out);port("responseIsWrite",1,Direction::Out);port("responseAddr",35,Direction::Out);
+  port("responseId",geometry.idBits,Direction::Out);port("responseLen",8,Direction::Out);port("responseIsWrite",1,Direction::Out);port("responseAddr",geometry.addrBits,Direction::Out);
   ports.push_back({b.getStringAttr("entries"),FVectorType::get(entryType,8),Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto module=b.create<FModuleOp>(loc,b.getStringAttr(name),ConventionAttr::get(ctx,Convention::Internal),ports);

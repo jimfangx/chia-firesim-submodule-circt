@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/ChannelAnalysis.h"
+#include "goldengate/AnnotationTargetIndex.h"
 #include "goldengate/AnnotationClasses.h"
 #include <algorithm>
 #include <vector>
@@ -7,12 +8,14 @@
 using namespace circt::firrtl;
 
 static std::optional<goldengate::GGTarget>
-resolvePort(CircuitOp circuit, mlir::StringAttr spelling, std::string &error) {
+resolvePort(CircuitOp circuit, mlir::StringAttr spelling, std::string &error,
+            goldengate::AnnotationTargetIndex *targets) {
   if (!spelling) {
     error = "missing port reference";
     return std::nullopt;
   }
-  auto target = goldengate::resolveAnnotationTarget(circuit,
+  auto target = targets ? targets->resolve(spelling.getValue(), error)
+                        : goldengate::resolveAnnotationTarget(circuit,
                                                      spelling.getValue(), error);
   if (target && !target->port) {
     error = "expected a port reference";
@@ -23,7 +26,8 @@ resolvePort(CircuitOp circuit, mlir::StringAttr spelling, std::string &error) {
 
 std::optional<goldengate::GGChannelConnection>
 goldengate::analyzeChannelConnection(CircuitOp circuit, Annotation annotation,
-                                     std::string &error) {
+                                     std::string &error,
+                                     AnnotationTargetIndex *targets) {
   auto name = annotation.getMember<mlir::StringAttr>("globalName");
   auto info = annotation.getMember<mlir::DictionaryAttr>("channelInfo");
   if (!name || !info) {
@@ -51,7 +55,7 @@ goldengate::analyzeChannelConnection(CircuitOp circuit, Annotation annotation,
     for (llvm::StringRef field : {"readySink", "validSource", "readySource",
                                   "validSink"}) {
       if (auto value = info.getAs<mlir::StringAttr>(field)) {
-        auto target = resolvePort(circuit, value, error);
+        auto target = resolvePort(circuit, value, error, targets);
         if (!target)
           return std::nullopt;
         result.handshake.emplace(field.str(), *target);
@@ -92,7 +96,7 @@ goldengate::analyzeChannelConnection(CircuitOp circuit, Annotation annotation,
   }
 
   if (auto clock = annotation.getMember<mlir::StringAttr>("clock")) {
-    result.clock = resolvePort(circuit, clock, error);
+    result.clock = resolvePort(circuit, clock, error, targets);
     if (!result.clock)
       return std::nullopt;
   }
@@ -100,7 +104,7 @@ goldengate::analyzeChannelConnection(CircuitOp circuit, Annotation annotation,
     if (auto endpoints = annotation.getMember<mlir::ArrayAttr>(field)) {
       for (auto attr : endpoints) {
         auto spelling = mlir::dyn_cast<mlir::StringAttr>(attr);
-        auto target = resolvePort(circuit, spelling, error);
+        auto target = resolvePort(circuit, spelling, error, targets);
         if (!target)
           return std::nullopt;
         if (llvm::StringRef(field) == "sources")

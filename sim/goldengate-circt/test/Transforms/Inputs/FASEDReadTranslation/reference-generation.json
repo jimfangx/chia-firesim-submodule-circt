@@ -1,0 +1,126 @@
+{
+  "generator": "automation/config_matrix/reference/FASEDReadEgressReference.scala",
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/EgressUnit.scala": "b6dffb8ee6805d0a31c46486af350b6933384cfc0405045a7a6d83d6b426b6df",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "automation/config_matrix/reference/FASEDReadEgressReference.scala": "17ed6f078761dcd6bb11489bf856a74836b044b0fe4ea3b14520121b7a7bdd06"
+  },
+  "toolchain": {
+    "scala": "2.13.10",
+    "chisel": "3.6.1",
+    "firrtl": "1.6.0"
+  },
+  "scalac_receipt_sha256": "bca0055e28bb1ef6713ffdbf6f429113eedba2a2c0c82530ba382933e088fdbc",
+  "rows": [
+    {
+      "capacity": 1,
+      "read_beats": 8,
+      "data_bits": 64,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "4a3e1a04c337489d09b26b235906c29714bffb7579fd2b8babd9d19ada9c110d",
+        "ReadEgress.v.gz": "a2d947016628b26fd1270ac8218144748f049447e0ba66f3ebd07aaf1283af82"
+      }
+    },
+    {
+      "capacity": 3,
+      "read_beats": 8,
+      "data_bits": 64,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "29a251b0c08d6ffb63e11893978a47b9e36534abb9d2c94e7c93180ff5609ac0",
+        "ReadEgress.v.gz": "ff8319bf85b5a14bee54c81564eed748d88e2c555c9f0cceee38aad4ee4acc91"
+      }
+    },
+    {
+      "capacity": 16,
+      "read_beats": 8,
+      "data_bits": 64,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "ea80416e0dd7415c37e3160b11e3cdfd8153774b5225949bf0614f40ef394731",
+        "ReadEgress.v.gz": "0c8278235ce2ec184ae1ae97689e4cd0cf30cbe453f3e35787a4fb85a5298022"
+      }
+    },
+    {
+      "capacity": 32,
+      "read_beats": 8,
+      "data_bits": 64,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "6e144b03bb01ca95c39883ee819fb2eeb9c00784b47696be90faf21cf4d35b7f",
+        "ReadEgress.v.gz": "8cd1bb6f3ce742313ab8ff6b9178fd1b112cb5f081290348ec46b5881f523584"
+      }
+    },
+    {
+      "capacity": 5,
+      "read_beats": 1,
+      "data_bits": 8,
+      "id_reuse": 2048,
+      "products": {
+        "ReadEgress.v": "54e9ae6f5318766cf6ce63f7b8c7368ef0fd96017bd7ffc422806a516d88187f",
+        "ReadEgress.v.gz": "9bf38343809a201f0c8bfb0fbabb50e198584c2dd51e3adf23b66e70ef400e0d"
+      }
+    },
+    {
+      "capacity": 10,
+      "read_beats": 3,
+      "data_bits": 16,
+      "id_reuse": 256,
+      "products": {
+        "ReadEgress.v": "d50f2f69d0b294f42b8cd01ac7a3023bcce04d8468f977be25eaa8b56a489832",
+        "ReadEgress.v.gz": "9514e3a3cfedbd6b55ccbf3d0f0c88daa3fbabba1b2250afc30aa5bc94971bfd"
+      }
+    },
+    {
+      "capacity": 3,
+      "read_beats": 16,
+      "data_bits": 32,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "b8b7e7c068d424c81d6923ab64ea8e1e80a05af5d003421d9dd2fa14ba4ad962",
+        "ReadEgress.v.gz": "b75cb9603d7ed640972070fac8fa4beac8859c5f62256158f5f8749b87eaa4fa"
+      }
+    },
+    {
+      "capacity": 5,
+      "read_beats": 1,
+      "data_bits": 128,
+      "id_reuse": 128,
+      "products": {
+        "ReadEgress.v": "6da87464ee17d0f2ac093763b4b71a0a12c353c544be47fbd4291a5fe31dd2bf",
+        "ReadEgress.v.gz": "06b9346f4b44d94175a83938a48b40e5e1d49595e6fd63fd0ce63cc0eae8b49a"
+      }
+    },
+    {
+      "capacity": 10,
+      "read_beats": 3,
+      "data_bits": 256,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "017e9575bf882ec867db76b52ec7fb07d882c278242403a522c93f1ffe9f6894",
+        "ReadEgress.v.gz": "107c342e6eaa7aab466b55db690865efcd1c49f334e25ddd5c9f32cd16111f48"
+      }
+    },
+    {
+      "capacity": 3,
+      "read_beats": 256,
+      "data_bits": 512,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "39da4f56043bed6ed10676705b4c1f8ff48957d95fe6c857254f64ba3e93eb28",
+        "ReadEgress.v.gz": "f82581f308d9660b3cc910c5343b7b9cba1f87192f6b83e8f1fca956dbd1db49"
+      }
+    },
+    {
+      "capacity": 5,
+      "read_beats": 8,
+      "data_bits": 1024,
+      "id_reuse": 64,
+      "products": {
+        "ReadEgress.v": "a761f4cbd1971626be930fe1913b5da66dd587fbcb06ed832bc2758f3273e7c8",
+        "ReadEgress.v.gz": "6b1a9a1bfedfa0d5fec607773861f92e7b94368bacd4a286fd0441ebee698511"
+      }
+    }
+  ]
+}

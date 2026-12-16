@@ -156,6 +156,51 @@ void checkPrints(CircuitOp circuit, ArrayRef<goldengate::AutoCounterPrintf> prin
       }
   }
 }
+void childOutput(MLIRContext &context) {
+  auto root = parseSourceString<ModuleOp>(R"mlir(module {
+    firrtl.circuit "Top" {
+      firrtl.module @Top(in %clock: !firrtl.clock, in %reset: !firrtl.uint<1>) {
+        %child = firrtl.instance tlb @Child(out miss: !firrtl.uint<1>)
+      }
+      firrtl.module private @Child(out %miss: !firrtl.uint<1>) {
+        %one = firrtl.constant 1 : !firrtl.uint<1>
+        firrtl.strictconnect %miss, %one : !firrtl.uint<1>
+      }
+    }
+  })mlir", &context);
+  require(bool(root), "child counter fixture parse");
+  auto c = *root->getOps<CircuitOp>().begin();
+  auto top = *c.getOps<FModuleOp>().begin();
+  auto inst = *top.getOps<InstanceOp>().begin();
+  OpBuilder b(&context);
+  c->setAttr("rawAnnotations", b.getArrayAttr({b.getDictionaryAttr({
+      b.getNamedAttr("class", b.getStringAttr(goldengate::AnnotationClasses::AutoCounter)),
+      b.getNamedAttr("target", b.getStringAttr("~Top|Child>miss")),
+      b.getNamedAttr("clock", b.getStringAttr("~Top|Top>clock")),
+      b.getNamedAttr("reset", b.getStringAttr("~Top|Top>reset")),
+      b.getNamedAttr("label", b.getStringAttr("misses"))})}));
+  std::string error;
+  SmallVector<goldengate::AutoCounterEvent> events;
+  require(succeeded(goldengate::analyzeSelectedAutoCounterEvents(c, {}, events, error))
+              && events.size() == 1 && events.front().module == top &&
+              events.front().event == inst.getResult(0), "wrong child binding: " + error);
+  b.setInsertionPointAfter(inst);
+  auto copy = cast<InstanceOp>(b.clone(*inst));
+  copy.setName("second");
+  auto before = dump(*root);
+  unsigned count = 0;
+  require(failed(goldengate::synthesizeEnabledAutoCounterPrintf(c, {}, count, error))
+              && error.find("ambiguous") != std::string::npos && dump(*root) == before,
+          "ambiguous child binding must fail before mutation");
+  copy.erase();
+  error.clear();
+  require(succeeded(goldengate::synthesizeEnabledAutoCounterPrintf(c, {}, count, error))
+              && count == 1 && succeeded(verify(*root)), "child counter synthesis: " + error);
+  auto mux = *top.getOps<MuxPrimOp>().begin();
+  require(mux.getSel() == top.getArgument(1) && mux.getLow() == inst.getResult(0),
+          "counter lost parent reset or child output");
+}
+
 void run(MLIRContext &context) {
   auto root = parseSourceString<ModuleOp>(R"mlir(module {
     firrtl.circuit "Top" attributes {rawAnnotations = []} {
@@ -435,6 +480,7 @@ int main(int argc, char **argv) {
   MLIRContext context;
   context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
   try {
+    childOutput(context);
     run(context);
     if (argc == 2) runGolden(context, argv[1]);
     llvm::outs() << "AutoCounter printf values PASS\n";

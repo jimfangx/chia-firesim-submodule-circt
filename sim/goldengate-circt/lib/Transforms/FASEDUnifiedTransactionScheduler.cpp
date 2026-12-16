@@ -3,6 +3,7 @@
 // RRArbiter and Queue, widgets/Lib.scala SatUpDownCounter.
 #include "goldengate/FASEDUnifiedTransactionScheduler.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDGeometry.h"
 #include "llvm/Support/MathExtras.h"
 #include <array>
 using namespace mlir;
@@ -10,6 +11,10 @@ using namespace circt::firrtl;
 LogicalResult goldengate::materializeFASEDUnifiedTransactionScheduler(
     CircuitOp circuit, unsigned maxWrites, FModuleOp &result,
     std::string &error) {
+  auto geometry=getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry)) {
+    error="invalid FASED target address geometry"; return failure();
+  }
   if (maxWrites == 0 || maxWrites > 32) {
     error = "selected FASED unified scheduler supports maxWrites one through "
             "thirty-two";
@@ -27,15 +32,15 @@ LogicalResult goldengate::materializeFASEDUnifiedTransactionScheduler(
   auto port=[&](StringRef n,unsigned w,Direction d){ports.push_back({b.getStringAttr(n),u(w),d});};
   ports.push_back({b.getStringAttr("clock"),ClockType::get(ctx),Direction::In});
   for(auto n:{"reset","targetFire","arValid"})port(n,1,Direction::In);
-  port("arReady",1,Direction::Out);port("arId",4,Direction::In);
-  port("arLen",8,Direction::In);port("arAddr",35,Direction::In);
+  port("arReady",1,Direction::Out);port("arId",geometry.idBits,Direction::In);
+  port("arLen",8,Direction::In);port("arAddr",geometry.addrBits,Direction::In);
   port("awValid",1,Direction::In);port("awReady",1,Direction::Out);
-  port("awId",4,Direction::In);port("awLen",8,Direction::In);port("awAddr",35,Direction::In);
+  port("awId",geometry.idBits,Direction::In);port("awLen",8,Direction::In);port("awAddr",geometry.addrBits,Direction::In);
   port("wValid",1,Direction::In);port("wLast",1,Direction::In);port("wReady",1,Direction::Out);
   port("pendingWReq",maxWrites+1,Direction::In);port("pendingAWReq",maxWrites+1,Direction::In);
   port("nextReady",1,Direction::In);port("nextValid",1,Direction::Out);
-  port("nextId",4,Direction::Out);port("nextLen",8,Direction::Out);
-  port("nextIsWrite",1,Direction::Out);port("nextAddr",35,Direction::Out);
+  port("nextId",geometry.idBits,Direction::Out);port("nextLen",8,Direction::Out);
+  port("nextIsWrite",1,Direction::Out);port("nextAddr",geometry.addrBits,Direction::Out);
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto module=b.create<FModuleOp>(loc,b.getStringAttr(name),ConventionAttr::get(ctx,Convention::Internal),ports);
   b.setInsertionPointToStart(module.getBodyBlock());
@@ -69,7 +74,7 @@ LogicalResult goldengate::materializeFASEDUnifiedTransactionScheduler(
   con(arg(4),arReady);con(arg(9),awReady);
   auto enq=a(ready,mux(chosen,arg(8),arg(3)));
   update(lastGrant,mux(enq,chosen,lastGrant));
-  std::array<unsigned,4> widths{4,8,1,35};
+  std::array<unsigned,4> widths{geometry.idBits,8,1,geometry.addrBits};
   std::array<std::array<Value,8>,4> memory;
   std::array<Value,4> head;
   std::array<Value,4> data{mux(chosen,arg(10),arg(5)),mux(chosen,arg(11),arg(6)),chosen,mux(chosen,arg(12),arg(7))};

@@ -4,8 +4,10 @@
 #include "goldengate/TargetUtils.h"
 #include "goldengate/RetainedAnnotationTargets.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
+#include "circt/Dialect/HW/HWTypeInterfaces.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/APSInt.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include <climits>
@@ -632,5 +634,254 @@ LogicalResult goldengate::activateFAMEPipeWrapper(CircuitOp circuit,
   }
   circuit->setAttr("rawAnnotations", ArrayAttr::get(context, annotations));
   circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::channelizeFAMEBridgeLoopbacks(
+    CircuitOp circuit, unsigned &converted, std::string &error) {
+  converted = 0;
+  FModuleOp top;
+  for (auto module : circuit.getOps<FModuleOp>())
+    if (module.getName() == circuit.getName()) top = module;
+  auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  auto reject = [&](const std::string &message) {
+    error = "bridge loopback " + message;
+    return failure();
+  };
+  if (!top || !raw) return reject("requires a top module and annotations");
+  auto *ctx = circuit.getContext();
+  auto bit = UIntType::get(ctx, 1);
+  struct Channel {
+    std::string name, newName;
+    bool source;
+    SmallVector<unsigned> ports;
+    SmallVector<std::string> fields;
+    BundleType type;
+    std::optional<PortInfo> info;
+    Value value;
+  };
+  std::vector<Channel> channels;
+  // Model channels already refer to .bits and are deliberately excluded.
+  // Clock channels and inner model-loopback targets are not bridge paths.
+  for (Attribute attr : raw) {
+    Annotation annotation(attr);
+    if (!annotation.isClass(AnnotationClasses::ChannelConnection)) continue;
+    auto info = annotation.getMember<DictionaryAttr>("channelInfo");
+    auto kind = info ? info.getAs<StringAttr>("class") : StringAttr{};
+    if (!kind || (kind.getValue() != AnnotationClasses::PipeChannel &&
+                  kind.getValue() != AnnotationClasses::DecoupledForwardChannel &&
+                  kind.getValue() != AnnotationClasses::DecoupledReverseChannel)) continue;
+    auto source = annotation.getMember<ArrayAttr>("sources");
+    auto sink = annotation.getMember<ArrayAttr>("sinks");
+    bool hasSource = source && !source.empty();
+    bool hasSink = sink && !sink.empty();
+    if (hasSource == hasSink) continue;
+    auto name = annotation.getMember<StringAttr>("globalName");
+    if (!name || name.getValue().empty()) continue;
+    Channel candidate;
+    candidate.name = name.getValue().str();
+    candidate.source = hasSource;
+    bool complete = true;
+    for (auto endpoint : hasSource ? source : sink) {
+      auto spelling = dyn_cast<StringAttr>(endpoint);
+      std::string ignored;
+      auto target = spelling ? resolveAnnotationTarget(circuit, spelling.getValue(), ignored)
+                             : std::nullopt;
+      if (!target || target->module != top || !target->port ||
+          (target->fieldID && *target->fieldID != 0) ||
+          top.getPortDirection(*target->port) !=
+              (hasSource ? Direction::Out : Direction::In)) {
+        complete = false;
+        break;
+      }
+      candidate.ports.push_back(*target->port);
+    }
+    if (complete) channels.push_back(std::move(candidate));
+  }
+  struct Driver { unsigned input; Operation *connect; };
+  std::map<unsigned, Driver> drivers;
+  std::set<unsigned> ambiguous;
+  top.walk([&](Operation *op) {
+    if (!isa<ConnectOp, StrictConnectOp>(op)) return;
+    auto dest = dyn_cast<BlockArgument>(op->getOperand(0));
+    if (!dest || dest.getOwner() != top.getBodyBlock() ||
+        top.getPortDirection(dest.getArgNumber()) != Direction::Out) return;
+    unsigned index = dest.getArgNumber();
+    auto source = dyn_cast<BlockArgument>(op->getOperand(1));
+    if (op->getBlock() != top.getBodyBlock() || !source ||
+        source.getOwner() != top.getBodyBlock() ||
+        top.getPortDirection(source.getArgNumber()) != Direction::In ||
+        source.getType() != dest.getType()) {
+      ambiguous.insert(index);
+      return;
+    }
+    if (!drivers.emplace(index, Driver{source.getArgNumber(), op}).second)
+      ambiguous.insert(index);
+  });
+  std::map<unsigned, unsigned> inputChannels;
+  std::set<unsigned> repeatedInputs;
+  for (unsigned i = 0; i < channels.size(); ++i)
+    if (!channels[i].source)
+      for (unsigned port : channels[i].ports)
+        if (!inputChannels.emplace(port, i).second) repeatedInputs.insert(port);
+  SmallVector<std::pair<unsigned, unsigned>> pairs;
+  std::set<unsigned> usedChannels, usedPorts;
+  for (unsigned i = 0; i < channels.size(); ++i) {
+    auto &source = channels[i];
+    if (!source.source) continue;
+    unsigned direct = 0;
+    for (unsigned port : source.ports) direct += drivers.count(port);
+    if (!direct) continue;
+    if (direct != source.ports.size()) return reject("has an incomplete direct source group");
+    std::optional<unsigned> sinkIndex;
+    std::set<unsigned> inputs;
+    for (unsigned port : source.ports) {
+      if (ambiguous.count(port)) return reject("has ambiguous or conditional payload drivers");
+      const auto &driver = drivers.at(port);
+      auto found = inputChannels.find(driver.input);
+      if (found == inputChannels.end() || repeatedInputs.count(driver.input))
+        return reject("input must belong to one complete channel");
+      if (sinkIndex && *sinkIndex != found->second)
+        return reject("source combines separate input tokens");
+      sinkIndex = found->second;
+      if (!inputs.insert(driver.input).second)
+        return reject("source repeats an input payload field");
+      // Excision must fork bridge tokens before this step. Sharing a raw input
+      // with a model or another source would require a distinct token consumer.
+      for (auto &use : top.getBodyBlock()->getArgument(driver.input).getUses())
+        if (use.getOwner() != driver.connect || use.getOperandNumber() != 1)
+          return reject("input still has an unexcised fanout or non-channel use");
+    }
+    const auto &sink = channels[*sinkIndex];
+    if (inputs != std::set<unsigned>(sink.ports.begin(), sink.ports.end()))
+      return reject("source does not cover the complete input token");
+    if (!usedChannels.insert(i).second || !usedChannels.insert(*sinkIndex).second)
+      return reject("channel participates in multiple direct paths");
+    for (unsigned port : source.ports)
+      if (!usedPorts.insert(port).second) return reject("output has duplicate channel identities");
+    for (unsigned port : sink.ports)
+      if (!usedPorts.insert(port).second) return reject("input has duplicate channel identities");
+    pairs.emplace_back(i, *sinkIndex);
+  }
+  if (pairs.empty()) return success();
+
+  std::set<std::string> names;
+  for (const auto &port : top.getPorts()) names.insert(port.name.str());
+  for (auto instance : top.getOps<InstanceOp>()) names.insert(instance.getName().str());
+  std::map<std::string, std::string> renames;
+  std::string prefix = "~" + circuit.getName().str() + "|" + top.getName().str() + ">";
+  // Plan every type, name, identity and protection before changing any ports.
+  for (unsigned index : usedChannels) {
+    auto &channel = channels[index];
+    channel.newName = channel.name + (channel.source ? "_source" : "_sink");
+    if (!names.insert(channel.newName).second) return reject("port name already exists: " + channel.newName);
+    SmallVector<BundleType::BundleElement> elements;
+    std::set<std::string> fields;
+    for (unsigned port : channel.ports) {
+      auto type = dyn_cast<FIRRTLBaseType>(top.getPortType(port));
+      if (!isPayloadType(type)) return reject("payload is not a passive integer or aggregate");
+      std::string field;
+      if (channel.ports.size() > 1) {
+        StringRef a = top.getPortName(port), b = channel.name;
+        while (!a.empty() && !b.empty() && a.front() == b.front()) {
+          a = a.drop_front(); b = b.drop_front();
+        }
+        field = a.str();
+        if (field.empty() || !fields.insert(field).second)
+          return reject("multiport payload has empty or duplicate field names");
+        elements.push_back({StringAttr::get(ctx, field), false, type});
+      }
+      channel.fields.push_back(field);
+      std::string replacement = prefix + channel.newName + ".bits" +
+          (field.empty() ? "" : "." + field);
+      renames.emplace(prefix + top.getPortName(port).str(), replacement);
+    }
+    FIRRTLBaseType payload = channel.ports.size() == 1
+        ? cast<FIRRTLBaseType>(top.getPortType(channel.ports.front()))
+        : FIRRTLBaseType(BundleType::get(ctx, elements));
+    channel.type = BundleType::get(ctx, {
+        {StringAttr::get(ctx, "ready"), true, bit},
+        {StringAttr::get(ctx, "valid"), false, bit},
+        {StringAttr::get(ctx, "bits"), false, payload}});
+    channel.info = PortInfo(StringAttr::get(ctx, channel.newName), channel.type,
+                            channel.source ? Direction::Out : Direction::In);
+    SmallVector<Annotation> protections;
+    SmallVector<circt::hw::InnerSymPropertiesAttr> symbols;
+    std::set<std::string> symbolNames;
+    std::set<unsigned> symbolFields;
+    for (auto [i, port] : llvm::enumerate(channel.ports)) {
+      unsigned offset = channel.type.getFieldID(2);
+      if (channel.ports.size() > 1) offset += cast<BundleType>(payload).getFieldID(i);
+      auto fieldType = dyn_cast<circt::hw::FieldIDTypeInterface>(top.getPortType(port));
+      uint64_t maximum = fieldType ? fieldType.getMaxFieldID() : 0;
+      if (auto sym = top.getPortSymbolAttr(port))
+        for (auto property : sym) {
+          unsigned oldID = property.getFieldID();
+          if (oldID > maximum || !symbolNames.insert(property.getName().getValue().str()).second ||
+              !symbolFields.insert(offset + oldID).second)
+            return reject("port symbol has an invalid or repeated payload identity");
+          symbols.push_back(circt::hw::InnerSymPropertiesAttr::get(
+              ctx, property.getName(), offset + oldID, property.getSymVisibility()));
+        }
+      for (auto annotation : AnnotationSet::forPort(top, port)) {
+        auto rawID = annotation.getDict().get("circt.fieldID");
+        auto id = dyn_cast_or_null<IntegerAttr>(rawID);
+        if (!annotation.isClass(AnnotationClasses::DontTouch) ||
+            annotation.getDict().get("target") ||
+            (rawID && (!id || id.getValue().isNegative() || id.getValue().getActiveBits() > 32 ||
+                       id.getValue().getZExtValue() > maximum)))
+          return reject("port annotation requires a payload transfer policy");
+        protections.emplace_back(annotation, offset + (id ? id.getValue().getZExtValue() : 0));
+      }
+    }
+    channel.info->annotations = AnnotationSet(protections, ctx);
+    if (!symbols.empty()) {
+      llvm::sort(symbols, [](auto a, auto b) { return a.getFieldID() < b.getFieldID(); });
+      channel.info->sym = circt::hw::InnerSymAttr::get(ctx, symbols);
+    }
+  }
+  SmallVector<Attribute> annotations;
+  for (Attribute attr : raw)
+    annotations.push_back(mapRetainedAnnotationTargets(attr, [&](StringAttr spelling) {
+      for (const auto &[before, after] : renames) {
+        StringRef value = spelling.getValue();
+        if (value == before || (value.starts_with(before) && value.size() > before.size() &&
+            (value[before.size()] == '.' || value[before.size()] == '[')))
+          return StringAttr::get(ctx, after + value.drop_front(before.size()).str());
+      }
+      return spelling;
+    }));
+
+  SmallVector<unsigned> order;
+  for (bool source : {false, true})
+    for (unsigned index : usedChannels)
+      if (channels[index].source == source) order.push_back(index);
+  OpBuilder builder(top.getBodyBlock(), top.getBodyBlock()->begin());
+  for (unsigned index : order) {
+    auto &channel = channels[index];
+    unsigned port = top.getNumPorts();
+    top.insertPorts({{port, *channel.info}});
+    channel.value = top.getBodyBlock()->getArgument(port);
+    Value bits = builder.create<SubfieldOp>(top.getLoc(), channel.value, "bits");
+    for (auto [i, oldPort] : llvm::enumerate(channel.ports)) {
+      Value leaf = channel.fields[i].empty() ? bits :
+          Value(builder.create<SubfieldOp>(top.getLoc(), bits, channel.fields[i]));
+      top.getBodyBlock()->getArgument(oldPort).replaceAllUsesWith(leaf);
+    }
+  }
+  for (auto [source, sink] : pairs) {
+    Value out = channels[source].value, in = channels[sink].value;
+    Value outValid = builder.create<SubfieldOp>(top.getLoc(), out, "valid");
+    Value inValid = builder.create<SubfieldOp>(top.getLoc(), in, "valid");
+    Value outReady = builder.create<SubfieldOp>(top.getLoc(), out, "ready");
+    Value inReady = builder.create<SubfieldOp>(top.getLoc(), in, "ready");
+    builder.create<ConnectOp>(top.getLoc(), outValid, inValid);
+    builder.create<ConnectOp>(top.getLoc(), inReady, outReady);
+  }
+  llvm::BitVector erase(top.getNumPorts());
+  for (unsigned port : usedPorts) erase.set(port);
+  top.erasePorts(erase);
+  circuit->setAttr("rawAnnotations", ArrayAttr::get(ctx, annotations));
+  converted = pairs.size();
   return success();
 }

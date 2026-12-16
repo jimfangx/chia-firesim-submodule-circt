@@ -12,7 +12,7 @@ using namespace mlir;
 using namespace circt::firrtl;
 void require(bool v,const std::string& message){if(!v)throw std::runtime_error(message);}
 std::string dump(Operation *op){std::string s;llvm::raw_string_ostream out(s);op->print(out);return s;}
-std::string checkBinding(MLIRContext& ctx) {
+std::string checkBinding(MLIRContext& ctx,unsigned width,unsigned id) {
   auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
   auto circuit=*root->getOps<CircuitOp>().begin();auto top=*circuit.getOps<FModuleOp>().begin();OpBuilder b(&ctx);
   auto bit=UIntType::get(&ctx,1);
@@ -23,8 +23,8 @@ std::string checkBinding(MLIRContext& ctx) {
   top.insertPorts(ports);
   auto key=b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr("midas.widgets.AssertBridgeParameters")),
     b.getNamedAttr("assertPortName",b.getStringAttr("asserts")),b.getNamedAttr("resetPortName",b.getStringAttr("globalReset")),
-    b.getNamedAttr("assertMessages",b.getArrayAttr({b.getStringAttr("assert zero\n"),b.getStringAttr("assert one\n"),b.getStringAttr("assert two\n")}))});
-  auto clock=b.getDictionaryAttr({b.getNamedAttr("name",b.getStringAttr("clock")),b.getNamedAttr("multiplier",b.getI64IntegerAttr(1)),b.getNamedAttr("divisor",b.getI64IntegerAttr(1))});
+    b.getNamedAttr("assertMessages",b.getArrayAttr({b.getStringAttr("assert zero\n"),b.getStringAttr("~Top|Top>literal assertion\n"),b.getStringAttr("assert two\n")}))});
+  auto clock=b.getDictionaryAttr({b.getNamedAttr("name",b.getStringAttr("~Top|Top>literal clock")),b.getNamedAttr("multiplier",b.getI64IntegerAttr(1)),b.getNamedAttr("divisor",b.getI64IntegerAttr(1))});
   SmallVector<Attribute> annotations;
   annotations.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::BridgeIO)),
     b.getNamedAttr("target",b.getStringAttr("~Top|Top>asserts")),b.getNamedAttr("widgetClass",b.getStringAttr("midas.widgets.AssertBridgeModule")),
@@ -35,9 +35,12 @@ std::string checkBinding(MLIRContext& ctx) {
     b.getNamedAttr("globalName",b.getStringAttr(globals[i])),b.getNamedAttr("channelInfo",b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::PipeChannel)),b.getNamedAttr("latency",b.getI64IntegerAttr(0))})),
     b.getNamedAttr("clock",b.getStringAttr("~Top|Top>hostClock")),b.getNamedAttr("sources",b.getArrayAttr({b.getStringAttr(std::string("~Top|Top>")+targets[i]+".bits")}))}));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));std::string error;SmallVector<FModuleOp> hosts,discovered;
-  require(succeeded(goldengate::materializeAssertionBridgeHosts(circuit,32,12,hosts,error)),error);
+  require(succeeded(goldengate::materializeAssertionBridgeHosts(circuit,width,id,hosts,error)),error);
   require(succeeded(goldengate::bindAssertionBridgeHosts(circuit,hosts,error)),error);
   require(succeeded(verify(*root)),"bound IR verification");
+  auto retained=cast<DictionaryAttr>(circuit->getAttrOfType<ArrayAttr>("rawAnnotations")[0]);
+  require(retained.get("widgetConstructorKey")==key&&retained.get("clockInfo")==clock,
+      "binding changed literal constructor messages or clock names");
   require(succeeded(goldengate::discoverBoundAssertionBridgeHosts(circuit,discovered,error))&&discovered==hosts,error);
   SmallVector<goldengate::ControlMMIOWidget> widgets;
   require(succeeded(goldengate::deriveAssertionControlMMIOCatalog(circuit,hosts,widgets,error))&&widgets.size()==1&&widgets[0].registerCount==6,error);
@@ -52,28 +55,31 @@ std::string checkBinding(MLIRContext& ctx) {
 int main(int argc,char **argv) {
   try {
     MLIRContext ctx;ctx.getOrLoadDialect<FIRRTLDialect>();ctx.getOrLoadDialect<circt::hw::HWDialect>();
-    for(unsigned bits:{25u,32u}) {
+    for(unsigned bits:{12u,13u,16u,25u,32u}) {
+      unsigned id=bits<=16?1:12;
       auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
       require(bool(root),"parse fixture");auto circuit=*root->getOps<CircuitOp>().begin();OpBuilder b(&ctx);
       auto key=b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr("midas.widgets.AssertBridgeParameters")),
         b.getNamedAttr("assertPortName",b.getStringAttr("asserts")),b.getNamedAttr("resetPortName",b.getStringAttr("globalReset")),
-        b.getNamedAttr("assertMessages",b.getArrayAttr({b.getStringAttr("assert zero\n"),b.getStringAttr("assert one\n"),b.getStringAttr("assert two\n")}))});
+        b.getNamedAttr("assertMessages",b.getArrayAttr({b.getStringAttr("assert zero\n"),b.getStringAttr("~Top|Top>literal assertion\n"),b.getStringAttr("assert two\n")}))});
       auto bridge=b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::BridgeIO)),b.getNamedAttr("target",b.getStringAttr("~Top|Top>asserts")),b.getNamedAttr("widgetClass",b.getStringAttr("midas.widgets.AssertBridgeModule")),b.getNamedAttr("widgetConstructorKey",key)});
       circuit->setAttr("rawAnnotations",b.getArrayAttr({bridge}));
       SmallVector<FModuleOp> hosts;std::string error;
-      require(succeeded(goldengate::materializeAssertionBridgeHosts(circuit,bits,12,hosts,error)),error);
+      require(succeeded(goldengate::materializeAssertionBridgeHosts(circuit,bits,id,hosts,error)),error);
       require(hosts.size()==1&&succeeded(verify(*root)),"invalid assertion hardware");
       auto info=hosts[0]->getAttrOfType<DictionaryAttr>("goldengate.assertionHost");
       require(info&&info.getAs<IntegerAttr>("queueDepth").getInt()==2,"queue depth");
       auto before=dump(*root);auto count=hosts.size();
-      require(failed(goldengate::materializeAssertionBridgeHosts(circuit,bits,12,hosts,error))&&hosts.size()==count&&dump(*root)==before,"module collision must be atomic");
+      require(failed(goldengate::materializeAssertionBridgeHosts(circuit,bits,id,hosts,error))&&hosts.size()==count&&dump(*root)==before,"module collision must be atomic");
       if(argc>=2&&bits==32) {
         circuit.setName("GGAssertionBridgeBank");
         circuit->removeAttr("rawAnnotations");
         std::error_code ec;llvm::raw_fd_ostream out(argv[1],ec);require(!ec,"open output");root->print(out);
       }
     }
-    auto header=checkBinding(ctx);
+    checkBinding(ctx,12,1);checkBinding(ctx,13,1);checkBinding(ctx,16,1);
+    checkBinding(ctx,13,12);checkBinding(ctx,16,12);checkBinding(ctx,25,12);
+    auto header=checkBinding(ctx,32,12);
     if(argc>=3){std::error_code ec;llvm::raw_fd_ostream out(argv[2],ec);require(!ec,"open header output");out<<header;}
     llvm::outs()<<"PASS native assertion bridge hardware, token binding, MMIO/header and atomic rejection\n";
   }catch(const std::exception &e){llvm::errs()<<e.what()<<'\n';return 1;}

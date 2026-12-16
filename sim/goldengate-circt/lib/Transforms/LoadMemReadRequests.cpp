@@ -6,15 +6,18 @@
 // Mutation: two-entry asynchronous-read UInt34 RAM queue, three reset control
 // bits, unreset R_ADDRESS_H register and decoded MCR words 6/7. Hierarchy
 // analyses must be rebuilt. Reset flushes pointers only; writes remain active.
-// Preserve the oracle's Cat(high2, queued34) truncated to addr34: the high
-// register remains readable but does not affect AR address. No bypass or
-// full-with-pop enqueue. AR sidebands, R data and MCR transport are later ports.
+// Capture the full high/low address when the low word is enqueued. Subsequent
+// high-word writes leave pending AR payloads stable. No bypass or full-with-pop
+// enqueue. AR sidebands, R data and MCR transport are later ports.
 #include "goldengate/LoadMemWriter.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::addLoadMemReadRequests(CircuitOp circuit, std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr llvm::StringLiteral wrapperName = "GGLoadMemReadRequestWrapper";
   constexpr llvm::StringLiteral helperName = "GGLoadMemReadRequests";
   constexpr llvm::StringLiteral controlName = "loadmemRead_mcr";
@@ -46,7 +49,7 @@ LogicalResult goldengate::addLoadMemReadRequests(CircuitOp circuit, std::string 
   const llvm::StringRef names[]{"clock","reset","write_6_ready","write_6_valid","write_6_bits",
       "read_6_valid","read_6_bits","write_7_ready","write_7_valid","write_7_bits",
       "read_7_valid","read_7_bits","read_7_ready","mem_ar_ready","mem_ar_valid","mem_ar_bits_addr"};
-  const unsigned widths[]{0,1,1,1,32,1,32,1,1,32,1,32,1,1,1,34};
+  const unsigned widths[]{0,1,1,1,32,1,32,1,1,32,1,32,1,1,1,hostAddrBits};
   SmallVector<PortInfo> hp;
   for (unsigned i=0;i<16;++i) hp.push_back({b.getStringAttr(names[i]),
       i==0 ? Type(ClockType::get(context)) : Type(uint(widths[i])),
@@ -56,7 +59,7 @@ LogicalResult goldengate::addLoadMemReadRequests(CircuitOp circuit, std::string 
   helper->setAttr("goldengate.queueDepth",b.getI32IntegerAttr(2));
   helper->setAttr("goldengate.queueFlow",b.getBoolAttr(false));
   helper->setAttr("goldengate.queuePipe",b.getBoolAttr(false));
-  helper->setAttr("goldengate.addressBits",b.getI32IntegerAttr(34));
+  helper->setAttr("goldengate.addressBits",b.getI32IntegerAttr(hostAddrBits));
   b.setInsertionPointToStart(helper.getBodyBlock());
   auto arg=[&](unsigned i) { return helper.getBodyBlock()->getArgument(i); };
   auto constant=[&](unsigned w,uint64_t n) -> Value { return b.create<ConstantOp>(loc,uint(w),APInt(w,n)); };
@@ -73,20 +76,26 @@ LogicalResult goldengate::addLoadMemReadRequests(CircuitOp circuit, std::string 
   connect(arg(7),ready); connect(arg(14),valid);
   connect(enq,mux(push,invert(enq),enq)); connect(deq,mux(pop,invert(deq),deq));
   connect(full,mux(b.create<XorPrimOp>(loc,push,pop),push,full));
-  SmallVector<Type> types{MemOp::getTypeForPort(2,uint(34),MemOp::PortKind::Read),
-      MemOp::getTypeForPort(2,uint(34),MemOp::PortKind::Write)};
+  SmallVector<Type> types{MemOp::getTypeForPort(2,uint(hostAddrBits),MemOp::PortKind::Read),
+      MemOp::getTypeForPort(2,uint(hostAddrBits),MemOp::PortKind::Write)};
   SmallVector<Attribute> portNames{b.getStringAttr("read"),b.getStringAttr("write")};
   auto ram=b.create<MemOp>(loc,types,0,1,2,RUWAttr::Undefined,portNames,"ram");
   Value rd=ram.getResult(0),wr=ram.getResult(1);
   connect(field(rd,"clk"),arg(0)); connect(field(rd,"en"),constant(1,1)); connect(field(rd,"addr"),deq);
   connect(field(wr,"clk"),arg(0)); connect(field(wr,"en"),push); connect(field(wr,"addr"),enq);
-  connect(field(wr,"mask"),constant(1,1)); connect(field(wr,"data"),b.create<PadPrimOp>(loc,arg(9),34));
-  Value high=b.create<RegOp>(loc,uint(2),arg(0),"R_ADDRESS_H").getResult();
-  connect(high,mux(arg(3),b.create<BitsPrimOp>(loc,arg(4),1,0),high));
+  connect(field(wr,"mask"),constant(1,1));
+  Value writeLow=arg(9);
+  if(hostAddrBits<32)writeLow=b.create<BitsPrimOp>(loc,writeLow,hostAddrBits-1,0);
+  unsigned highBits=getHostMemoryHighAddressBits(hostAddrBits);
+  Value high=b.create<RegOp>(loc,uint(highBits),arg(0),"R_ADDRESS_H").getResult();
+  connect(field(wr,"data"),b.create<CatPrimOp>(loc,high,writeLow));
+  Value writeHigh=highBits?Value(b.create<BitsPrimOp>(loc,arg(4),highBits-1,0)):
+      Value(b.create<TailPrimOp>(loc,arg(4),32));
+  connect(high,mux(arg(3),writeHigh,high));
   connect(arg(2),constant(1,1)); connect(arg(5),constant(1,1));
   connect(arg(6),b.create<PadPrimOp>(loc,high,32));
   connect(arg(10),constant(1,0)); connect(arg(11),constant(32,0));
-  connect(arg(15),b.create<BitsPrimOp>(loc,b.create<CatPrimOp>(loc,high,field(rd,"data")),33,0));
+  connect(arg(15),field(rd,"data"));
   b.create<AssertOp>(loc,arg(0),invert(arg(12)),invert(arg(1)),
       "Can only write to this decoupled sink",ValueRange{},"");
   auto token=BundleType::get(context,{{b.getStringAttr("ready"),true,bit},

@@ -14,6 +14,7 @@
 // B, AR, R buffering and the FPGA shell remain subsequent compiler stages.
 #include "goldengate/TracerVTokenEngine.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -27,6 +28,9 @@ LogicalResult goldengate::addCPUStreamWriteBuffer(CircuitOp circuit,
 LogicalResult goldengate::attachCPUStreamWriteBuffer(
     CircuitOp circuit, llvm::StringRef inputBoundary,
     llvm::StringRef wrapperName, std::string &error) {
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   constexpr llvm::StringLiteral awName = "GGCPUStreamAWQueue2";
   constexpr llvm::StringLiteral wName = "GGCPUStreamWQueue2";
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
@@ -45,7 +49,7 @@ LogicalResult goldengate::attachCPUStreamWriteBuffer(
   auto bit = uint(1);
   const llvm::StringRef names[]{"hostClock", "hostReset", "cpu_stream_aw_ready", "cpu_stream_aw_valid",
       "cpu_stream_aw_bits_id", "cpu_stream_aw_bits_size", "cpu_stream_w_ready", "cpu_stream_w_valid", "cpu_stream_w_bits_strb"};
-  const unsigned widths[]{0, 1, 1, 1, 16, 3, 1, 1, 64};
+  const unsigned widths[]{0, 1, 1, 1, cpuIDBits, 3, 1, 1, cpuDataBits / 8};
   const Direction dirs[]{Direction::In, Direction::In, Direction::Out, Direction::In,
       Direction::In, Direction::In, Direction::Out, Direction::In, Direction::In};
   unsigned indices[9];
@@ -60,7 +64,7 @@ LogicalResult goldengate::attachCPUStreamWriteBuffer(
   // Live write transport presents all three additional payload fields. Accept
   // only the complete, correctly typed group before creating any operations.
   const llvm::StringRef liveNames[]{"cpu_stream_aw_bits_addr", "cpu_stream_aw_bits_len", "cpu_stream_w_bits_data"};
-  const unsigned liveWidths[]{64, 8, 512};
+  const unsigned liveWidths[]{64, 8, cpuDataBits};
   SmallVector<unsigned> liveIndices;
   for (unsigned j = 0; j < 3; ++j)
     for (auto [i, p] : llvm::enumerate(inner.getPorts()))
@@ -127,10 +131,10 @@ LogicalResult goldengate::attachCPUStreamWriteBuffer(
     // RAM even during reset; no empty bypass or full-with-pop acceptance.
     return queue;
   };
-  auto awPayload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(16)},
+  auto awPayload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(cpuIDBits)},
       {b.getStringAttr("addr"), false, uint(64)}, {b.getStringAttr("len"), false, uint(8)}, {b.getStringAttr("size"), false, uint(3)}});
-  SmallVector<BundleType::BundleElement> wFields{{b.getStringAttr("strb"), false, uint(64)}};
-  if (live) wFields.push_back({b.getStringAttr("data"), false, uint(512)});
+  SmallVector<BundleType::BundleElement> wFields{{b.getStringAttr("strb"), false, uint(cpuDataBits / 8)}};
+  if (live) wFields.push_back({b.getStringAttr("data"), false, uint(cpuDataBits)});
   auto wPayload = BundleType::get(context, wFields);
   auto awQueue = makeQueue(awName, awPayload), wQueue = makeQueue(wName, wPayload);
   SmallVector<PortInfo> ports(inner.getPorts());

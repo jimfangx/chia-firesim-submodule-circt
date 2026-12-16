@@ -10,31 +10,34 @@
 #include "goldengate/FASEDIngressOrder.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include "llvm/Support/MathExtras.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::addFASEDIngressOrder(CircuitOp circuit,std::string &error) {
-  const bool selected = circuit.getName() == "GGSelectedPrintFASEDIngressCreditsWrapper";
-  const llvm::StringRef wrapperName = selected ? "GGSelectedPrintFASEDIngressOrderWrapper"
-                                             : "GGFASEDIngressOrderWrapper";
+static LogicalResult addFASEDIngressOrderOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selected,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selected,validateOnly,"FASEDIngressCreditsWrapper","FASEDIngressOrderWrapper");
+  const llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
   auto reject=[&](llvm::StringRef s){error=s.str();return failure();};
-  if(!selected && circuit.getName()!="GGFASEDIngressCreditsWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED ingress order needs the active credit wrapper");
   FModuleOp inner,engine;
   for(auto m:circuit.getOps<FModuleLike>()){
     if(m.getModuleName()==wrapperName)
       return reject("FASED ingress order helper or wrapper already exists");
     if(m.getModuleName()==circuit.getName())inner=dyn_cast<FModuleOp>(m.getOperation());
-    if(m.getModuleName()=="GGFASEDTokenEngine")engine=dyn_cast<FModuleOp>(m.getOperation());
+    if(m.getModuleName()==modelName("GGFASEDTokenEngine"))engine=dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(!inner||!engine||!raw)return reject("FASED ingress order needs top, engine and annotations");
   unsigned depth, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, depth, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"), depth, countWidth, error)))
     return failure();
   const unsigned pointerWidth=std::max(1u,llvm::Log2_64_Ceil(depth));
-  const std::string helperName="GGFASEDIngressOrder"+std::to_string(2*depth);
+  const std::string helperName=modelName("GGFASEDIngressOrder"+std::to_string(2*depth));
   for(auto m:circuit.getOps<FModuleLike>())if(m.getModuleName()==helperName)
     return reject("FASED ingress order helper already exists");
   auto *context=circuit.getContext();OpBuilder b(context);auto loc=circuit.getLoc();
@@ -42,7 +45,7 @@ LogicalResult goldengate::addFASEDIngressOrder(CircuitOp circuit,std::string &er
   auto status=BundleType::get(context,{{b.getStringAttr("awValue"),false,uint(countWidth)},
       {b.getStringAttr("wValue"),false,uint(countWidth)},{b.getStringAttr("awEmpty"),false,bit},
       {b.getStringAttr("wEmpty"),false,bit},{b.getStringAttr("writeReqDone"),false,bit}});
-  const llvm::StringRef required[]{"hostClock","fased_ingress_reset","fased_ingress_ar_enq_fire","fased_ingress_credits"};
+  const std::string required[]{"hostClock",modelName("fased_ingress_reset"),modelName("fased_ingress_ar_enq_fire"),modelName("fased_ingress_credits")};
   const Type types[]{ClockType::get(context),bit,bit,status};unsigned indices[4];
   for(unsigned j=0;j<4;++j){
     std::optional<unsigned> index;
@@ -51,10 +54,11 @@ LogicalResult goldengate::addFASEDIngressOrder(CircuitOp circuit,std::string &er
     if(!index)return reject("FASED ingress order needs exact clock, reset, AR pulse and credit status");
     indices[j]=*index;
   }
-  for(auto p:inner.getPorts())if(p.name=="fased_ingress_order"||p.name=="fased_ingress_order_ready")
+  for(auto p:inner.getPorts())if(p.name==modelName("fased_ingress_order")||p.name==modelName("fased_ingress_order_ready"))
     return reject("FASED ingress order boundary already exists");
   bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==inner.getName();});
   if(used)return reject("FASED ingress order needs uninstantiated top");
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   SmallVector<PortInfo> hp;
   for(auto n:{"clock","reset","enqA_valid","enqB_valid","deq_ready"})
@@ -107,8 +111,8 @@ LogicalResult goldengate::addFASEDIngressOrder(CircuitOp circuit,std::string &er
   unsigned added=ports.size();
   auto token=BundleType::get(context,{{b.getStringAttr("ready"),true,bit},{b.getStringAttr("valid"),false,bit},{b.getStringAttr("bits"),false,bit}});
   auto readiness=BundleType::get(context,{{b.getStringAttr("read"),false,bit},{b.getStringAttr("write"),false,bit}});
-  ports.push_back({b.getStringAttr("fased_ingress_order"),token,Direction::Out});
-  ports.push_back({b.getStringAttr("fased_ingress_order_ready"),readiness,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_ingress_order")),token,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_ingress_order_ready")),readiness,Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());auto sim=b.create<InstanceOp>(loc,inner,"sim");
@@ -148,4 +152,8 @@ LogicalResult goldengate::addFASEDIngressOrder(CircuitOp circuit,std::string &er
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::addFASEDIngressOrder(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDIngressOrderOne);
 }

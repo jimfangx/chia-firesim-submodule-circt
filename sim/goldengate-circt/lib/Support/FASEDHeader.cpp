@@ -1,3 +1,4 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Oracle: FASEDMemoryTimingModel.genHeader and MCRFileMap.genAddressMap.
 // Input: LatencyPipe 21-word or selected FRFCFS 68-word profile, retained
@@ -13,18 +14,29 @@
 #include "goldengate/FASEDFRFCFSMMIO.h"
 #include "mlir/IR/Builders.h"
 #include "goldengate/FASEDGeometry.h"
+#include "goldengate/FASEDModelStage.h"
+#include "goldengate/FASEDControlBanks.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
 #include <functional>
+#include <map>
 #include "goldengate/FASEDDRAMProfile.h"
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
-                                             std::string &error) {
+static LogicalResult buildFASEDHeader(CircuitOp circuit,unsigned modelIndex,
+    unsigned modelCount,const goldengate::detail::AllocatedWidgetHeaderControl *allocated,
+    std::string &snippet,std::string &error) {
+  using namespace goldengate;
+  auto modelName=[&](StringRef name){return indexedFASEDName(name,modelIndex);};
+  auto wrapperName=[&](StringRef stem,bool selected) {
+    return FASEDModelStage(modelIndex,modelCount,selected,false,"","").modelWrapper(stem);
+  };
+  FASEDDRAMGeometry organization;
+  if (failed(getFASEDDRAMGeometry(circuit, organization, error))) return failure();
   auto reject = [&](StringRef why) {
     error = why.str();
     return failure();
@@ -94,35 +106,38 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
                    (base.getInt() != 16 && base.getInt() != 32)))
     return reject(
         "FASED header needs an integer base capacity of sixteen or thirty-two");
-  bool frfcfs = circuit->hasAttr("goldengate.fasedDRAMProfile") ||
-                (base && base.getInt() == 32);
+  bool explicitLatencyPipe;
+  if (failed(getExplicitFASEDLatencyPipe(circuit, explicitLatencyPipe, error)))
+    return failure();
+  bool latencyLLC=isFASEDLatencyPipeLLC(circuit);
+  bool frfcfs = latencyLLC || circuit->hasAttr("goldengate.fasedDRAMProfile") ||
+                (!explicitLatencyPipe && base && base.getInt() == 32);
   if (frfcfs && (!base || base.getInt() != getFASEDDRAMBaseCapacity(circuit)))
     return reject(
         "FASED DDR3 header base capacity differs from its memory profile");
-  auto dramRegisters = getFASEDFRFCFSMMIORegisters(circuit);
+  auto engine = liveModule(modelName("GGFASEDTokenEngine"));
+  auto selectedConstructor=engine?engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"):DictionaryAttr{};
+  auto dramRegisters = getFASEDFRFCFSMMIORegisters(circuit,selectedConstructor);
   unsigned registerCount = frfcfs ? dramRegisters.size() : 21;
-  unsigned regionBytes = frfcfs ? (registerCount > 64 ? 512 : 256) : 128;
-  auto bank = liveModule("GGFASEDMMIOWrapper");
-  auto selectedBank = liveModule("GGSelectedPrintFASEDMMIOWrapper");
+  unsigned regionBytes = frfcfs && !latencyLLC ? (registerCount > 64 ? 512 : 256) : 128;
+  auto bank = liveModule(wrapperName("FASEDMMIOWrapper",false));
+  auto selectedBank = liveModule(wrapperName("FASEDMMIOWrapper",true));
   if (bank && selectedBank)
     return reject("ambiguous FASED MMIO wrapper profile");
   bool selected = bool(selectedBank);
   if (selected)
     bank = selectedBank;
-  auto engine = liveModule("GGFASEDTokenEngine");
   auto decoder = liveModule("GGControlAddressDecode");
-  auto bound = liveModule(selected ? "GGSelectedPrintFASEDBridgeBoundWrapper"
-                                   : "GGFASEDBridgeBoundWrapper");
-  auto control =
-      liveModule(selected ? "GGSelectedPrintFASEDBridgeControlWrapper"
-                          : "GGFASEDBridgeControlWrapper");
-  auto adapter = liveModule("GGFASEDMCRFile");
-  if (!bank || !engine || !decoder || !bound || !control || !adapter)
+  auto bound = liveModule(wrapperName("FASEDBridgeBoundWrapper",selected));
+  auto control = liveModule(wrapperName("FASEDBridgeControlWrapper",selected));
+  auto adapter = liveModule(modelName("GGFASEDMCRFile"));
+  if (!bank || !engine || !control || !adapter || (!allocated && (!decoder || !bound)))
     return reject("FASED header needs unique live engine, MMIO, MCRFile and "
                   "control binding paths");
-  auto slave = bound->getAttrOfType<IntegerAttr>("goldengate.fasedSlave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
-  if (!slave || slave.getInt() < 0 || !regions ||
+  auto allocationBinding=allocated?allocated->binding(modelName("fasedBridge_ctrl")):DictionaryAttr{};
+  auto slave=allocated?(allocationBinding?allocationBinding.getAs<IntegerAttr>("slave"):IntegerAttr{}):bound->getAttrOfType<IntegerAttr>(modelName("goldengate.fasedSlave"));
+  auto regions=allocated?allocated->regions:decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  if (!slave || isa<BoolAttr>(slave) || slave.getValue().getBitWidth()>64 || slave.getInt() < 0 || !regions ||
       uint64_t(slave.getInt()) >= regions.size())
     return reject("missing FASEDMemoryTimingModel control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -133,14 +148,12 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
   unsigned widgetIndex = 0;
   StringRef identity = name ? name.getValue() : StringRef();
   if (!identity.consume_front("FASEDMemoryTimingModel_") || identity.empty() ||
-      identity.getAsInteger(10, widgetIndex) || !regionSlave ||
+      identity.getAsInteger(10, widgetIndex) || (modelCount>1 && widgetIndex!=modelIndex) || !regionSlave ||
       regionSlave.getInt() != slave.getInt() || !start || start.getInt() < 0 ||
       start.getInt() % regionBytes || !size || size.getInt() != regionBytes)
     return reject(
         "invalid FASEDMemoryTimingModel widget identity or MMIO region");
-  auto address = decoder.getNumPorts()
-                     ? dyn_cast<UIntType>(decoder.getPortType(0))
-                     : UIntType();
+  auto address=allocated?UIntType::get(circuit.getContext(),allocated->addressBits):(decoder.getNumPorts()?dyn_cast<UIntType>(decoder.getPortType(0)):UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 ||
       *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
@@ -189,22 +202,21 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
   auto dataBits =
       widths ? widths.getAs<IntegerAttr>("dataBits") : IntegerAttr();
   auto idBits = widths ? widths.getAs<IntegerAttr>("idBits") : IntegerAttr();
-  auto edge = key ? key.getAs<DictionaryAttr>("axi4Edge") : DictionaryAttr();
+  auto edge = goldengate::getFASEDEffectiveEdge(circuit, key);
   auto flight = edge ? edge.getAs<IntegerAttr>("maxFlight") : IntegerAttr();
   auto timing = port(engine, "timing");
   auto hPort = port(engine, "hPort");
   if (!key ||
       key.getAs<StringAttr>("class") != "firesim.lib.bridges.CompleteConfig" ||
       !addrBits || addrBits.getInt() < 1 || addrBits.getInt() > 62 ||
-      !dataBits || !validFASEDGeometry(getFASEDGeometry(circuit)) || !idBits ||
-      idBits.getInt() != 4 || !flight || flight.getValue().getBitWidth() > 64 ||
+      !dataBits || !validFASEDGeometry(getFASEDGeometryFromConstructor(key, goldengate::getFASEDConfiguredCapacity(circuit))) || !idBits ||
+      !flight || flight.getValue().getBitWidth() > 64 ||
       flight.getInt() <= 0 || !timing || !hPort ||
       engine.getPortDirection(*timing) != Direction::Out ||
       engine.getPortDirection(*hPort) != Direction::In)
     return reject("FASED header requires a retained positive maxFlight "
                   "constructor and target AXI types");
-  if (frfcfs && (addrBits.getInt() != 35 || idBits.getInt() != 4 ||
-                 !validFASEDGeometry(getFASEDGeometry(circuit))))
+  if (frfcfs && !validFASEDGeometry(getFASEDGeometryFromConstructor(key, goldengate::getFASEDConfiguredCapacity(circuit))))
     return reject("FASED DDR3 header needs valid target AXI geometry");
   // genHeader uses the target Nasti address space, before host translation.
   Type target =
@@ -234,7 +246,7 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
                             {b.getStringAttr("write"), true, words},
                             {b.getStringAttr("wstrb"), true, uint(4)}});
   };
-  auto aggregatePort = port(bank, "fasedBridge_mcr");
+  auto aggregatePort = port(bank, modelName("fasedBridge_mcr"));
   if (!aggregatePort ||
       bank.getPortDirection(*aggregatePort) != Direction::Out ||
       bank.getPortType(*aggregatePort) != mcr(registerCount) ||
@@ -286,6 +298,10 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
   // Verify the six native banks are the source of the aggregate lanes. Walk
   // stateless aggregate forwarding through the retained wrapper hierarchy.
   auto arg = [](FModuleOp m, unsigned i) { return m.getArgument(i); };
+  std::map<std::string,std::pair<InstanceOp,unsigned>> instanceUses;
+  circuit.walk([&](InstanceOp instance) {
+    auto &entry=instanceUses[instance.getModuleName().str()];entry.first=instance;++entry.second;
+  });
   auto trace = [&](Value startValue, Value expected) {
     llvm::DenseSet<Value> seen;
     std::function<bool(Value)> follow = [&](Value value) {
@@ -314,15 +330,9 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
         if (!module ||
             module.getPortDirection(a.getArgNumber()) != Direction::In)
           return false;
-        InstanceOp inst;
-        unsigned uses = 0;
-        circuit.walk([&](InstanceOp i) {
-          if (i.getModuleName() == module.getName()) {
-            inst = i;
-            ++uses;
-          }
-        });
-        return uses == 1 && follow(inst.getResult(a.getArgNumber()));
+        auto entry=instanceUses.find(module.getName().str());
+        return entry!=instanceUses.end() && entry->second.second==1 &&
+               follow(entry->second.first.getResult(a.getArgNumber()));
       }
       if (auto i = value.getDefiningOp<InstanceOp>()) {
         auto *node = graph.lookup(i.getModuleNameAttr().getAttr());
@@ -359,8 +369,10 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
   };
   if (!frfcfs) {
     InstanceOp inner;
+    FASEDModelStage aggregateStage(modelIndex,modelCount,selected,false,"FASEDHistogramsWrapper","FASEDMMIOWrapper");
+    std::string aggregateInput=modelIndex?aggregateStage.wrapperBase+"_"+std::to_string(modelIndex-1):aggregateStage.predecessor;
     for (auto inst : bank.getOps<InstanceOp>())
-      if (inst.getModuleName() == "GGFASEDHistogramsWrapper") {
+      if (inst.getModuleName() == aggregateInput) {
         if (inner)
           return reject("ambiguous FASED bank forwarding instance");
         inner = inst;
@@ -368,12 +380,13 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
     if (!inner)
       return reject("FASED bank lost its native fragments");
     for (unsigned j = 0; j < 6; ++j) {
-      auto fragmentBank = liveModule(modules[j]);
+      auto fragmentBank = liveModule(modelName(modules[j]));
+      if(modelCount>1 && failed(validateFASEDControlBankIdentity(circuit,modelName(modules[j]),modelIndex,modelCount,error)))return failure();
       auto fragmentPort =
           fragmentBank ? port(fragmentBank, "mcr") : std::nullopt;
       std::optional<unsigned> innerPort;
       for (auto [i, name] : llvm::enumerate(inner.getPortNames()))
-        if (cast<StringAttr>(name).getValue() == fragments[j])
+        if (cast<StringAttr>(name).getValue() == modelName(fragments[j]))
           innerPort = i;
       auto fragmentRows = fragmentBank ? fragmentBank->getAttrOfType<ArrayAttr>(
                                              "goldengate.mmioRegisters")
@@ -407,10 +420,14 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
       }
     }
   } else {
-    auto native = liveModule("GGFASEDFRFCFSMMIO");
-    auto bridge =
-        liveModule(selected ? "GGSelectedPrintFASEDFRFCFSBridgeWrapper"
-                            : "GGFASEDFRFCFSBridgeWrapper");
+    auto native = liveModule(modelName("GGFASEDFRFCFSMMIO"));
+    FASEDModelStage mmioStage(modelIndex,modelCount,selected,false,
+        "FASEDFRFCFSBridgeWrapper","FASEDMMIOWrapper");
+    auto predecessor = modelIndex ? mmioStage.wrapperBase+"_"+std::to_string(modelIndex-1)
+                                  : mmioStage.predecessor;
+    auto bridge = liveModule(predecessor);
+    if(failed(validateFASEDControlBankIdentity(circuit,modelName("GGFASEDFRFCFSMMIO"),
+        modelIndex,modelCount,error)))return failure();
     auto nativeMCR = native ? port(native, "mcr") : std::nullopt;
     if (!native || !bridge || !nativeMCR ||
         native.getPortType(*nativeMCR) != mcr(registerCount) ||
@@ -459,8 +476,8 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
       if (n == "rValid" || n == "rReady" || n == "rResp" || n == "bValid" ||
           n == "bReady" || n == "bResp") {
         bool readResponse = n.starts_with("r");
-        StringRef response = readResponse ? "fased_host_read_response"
-                                          : "fased_host_write_response";
+        auto response = modelName(readResponse ? "fased_host_read_response"
+                                               : "fased_host_write_response");
         auto outer = port(bank, response), inner = port(bridge, response);
         if (!outer || !inner)
           return reject("FASED FRFCFS response observation is missing");
@@ -493,6 +510,7 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
                            : n == "llc_peakMSHRsUsed"
                                ? "fased_frfcfs_llc_peakMSHRs"
                                : ("fased_frfcfs_" + n).str();
+      target = modelName(target);
       auto index = port(bridge, target);
       if (!index || bridge.getPortType(*index) != p.type ||
           bridge.getPortDirection(*index) == p.direction ||
@@ -506,7 +524,7 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
   }
   if (!trace(arg(adapter, 3), aggregate))
     return reject("FASED MCRFile is disconnected from the advertised bank");
-  auto controlPort = port(control, "fasedBridge_ctrl");
+  auto controlPort = port(control, modelName("fasedBridge_ctrl"));
   if (!controlPort || control.getPortDirection(*controlPort) != Direction::In)
     return reject("FASED header needs a typed host control port");
   for (StringRef channel : {"aw", "ar"})
@@ -530,7 +548,7 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
         request.getInput() != arg(adapter, 2))
       continue;
     if ((request.getFieldName() != "aw" && request.getFieldName() != "ar") ||
-        slice.getHi() != (frfcfs ? (registerCount > 64 ? 8 : 7) : 6) ||
+        slice.getHi() != (frfcfs && !latencyLLC ? (registerCount > 64 ? 8 : 7) : 6) ||
         slice.getLo() != 2)
       return reject("FASED MCRFile local word selection differs from the "
                     "profile allocation");
@@ -542,6 +560,7 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
   if (awSelectors != 1 || arSelectors != 1)
     return reject(
         "FASED MCRFile needs one profile-sized AW and AR word selector");
+  if(!allocated) {
   // Both request channels must select the allocated slave, and both response
   // ready signals must return from that slave's arbiters.
   std::function<std::string(Value)> path = [&](Value v) -> std::string {
@@ -578,23 +597,27 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
     return matches == 1;
   };
   std::string si = std::to_string(slave.getInt());
-  unsigned controlInstances = 0;
+  unsigned controlInstances = 0;InstanceOp boundChild;
+  FASEDModelStage boundStage(modelIndex,modelCount,selected,false,"FASEDBridgeControlWrapper","FASEDBridgeBoundWrapper");
+  std::string boundInput=modelIndex?boundStage.wrapperBase+"_"+std::to_string(modelIndex-1):boundStage.predecessor;
   for (auto inst : bound.getOps<InstanceOp>())
-    if (inst.getModuleName() == control.getName() && inst.getName() == "sim")
-      ++controlInstances;
-  if (controlInstances != 1 ||
-      !route("sim.fasedBridge_ctrl.aw.bits.addr",
+    if (inst.getModuleName() == boundInput && inst.getName() == "sim") {++controlInstances;boundChild=inst;}
+  std::optional<unsigned> childControl;
+  if(boundChild)for(auto [i,n]:llvm::enumerate(boundChild.getPortNames()))if(cast<StringAttr>(n).getValue()==modelName("fasedBridge_ctrl"))childControl=i;
+  if (controlInstances != 1 || !childControl ||
+      !trace(arg(control,*controlPort),boundChild.getResult(*childControl)) ||
+      !route("sim."+modelName("fasedBridge_ctrl")+".aw.bits.addr",
              "sim.ctrl_write_dispatch_slave_" + si + "_aw_bits_addr") ||
-      !route("sim.fasedBridge_ctrl.ar",
+      !route("sim."+modelName("fasedBridge_ctrl")+".ar",
              "sim.ctrl_read_dispatch_slave_" + si + "_ar") ||
-      !route("sim.fasedBridge_ctrl.r.ready",
+      !route("sim."+modelName("fasedBridge_ctrl")+".r.ready",
              "sim.ctrl_read_arb_in_" + si + "_ready") ||
-      !route("sim.fasedBridge_ctrl.b.ready",
+      !route("sim."+modelName("fasedBridge_ctrl")+".b.ready",
              "sim.ctrl_write_arb_in_" + si + "_ready"))
     return reject("FASED control request/response routes disagree with the "
                   "allocated slave");
 
-  std::string snippet;
+  }
   llvm::raw_string_ostream out(snippet);
   out << "\n#ifdef GET_INCLUDES\n#include "
          "\"bridges/fased_memory_timing_model.h\"\n#endif // GET_INCLUDES\n"
@@ -618,11 +641,40 @@ LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,
       << widgetIndex << ".csv\"),\n  1L << " << addrBits.getInt()
       << "U\n));\n#endif // GET_BRIDGE_CONSTRUCTOR\n";
   out.flush();
-  NamedAttrList updated(output);
-  updated.set("body", b.getStringAttr(previous.getValue().str() + snippet));
-  updated.set("goldengate.fasedHeader", b.getBoolAttr(true));
-  SmallVector<Attribute> annotations(raw.begin(), raw.end());
-  annotations[outputIndex] = updated.getDictionary(ctx);
-  circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations));
   return success();
+}
+
+static LogicalResult prepareFASEDHeaderImpl(CircuitOp circuit,
+    const goldengate::detail::AllocatedWidgetHeaderControl *allocated,std::string &error) {
+  using namespace goldengate;
+  unsigned count;
+  if(failed(getFASEDModelCount(circuit,count,error)))return failure();
+  std::string combined;
+  // Every model's full live hardware/control contract is checked before the
+  // sole output annotation changes. A late-model failure publishes no fragment.
+  for(unsigned i=0;i<count;++i) {
+    std::string snippet;
+    if(failed(buildFASEDHeader(circuit,i,count,allocated,snippet,error)))return failure();
+    combined+=snippet;
+  }
+  auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  SmallVector<Attribute> annotations(raw.begin(),raw.end());OpBuilder b(circuit.getContext());
+  for(auto &attr:annotations) {
+    auto row=dyn_cast<DictionaryAttr>(attr);
+    if(row && row.getAs<StringAttr>("class")==AnnotationClasses::OutputFile &&
+       row.getAs<StringAttr>("fileSuffix")==".const.h") {
+      NamedAttrList updated(row);
+      updated.set("body",b.getStringAttr(row.getAs<StringAttr>("body").getValue().str()+combined));
+      updated.set("goldengate.fasedHeader",b.getBoolAttr(true));attr=updated.getDictionary(circuit.getContext());
+    }
+  }
+  circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));return success();
+}
+
+LogicalResult goldengate::prepareFASEDHeader(CircuitOp circuit,std::string &error) {
+  return prepareFASEDHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedFASEDHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareFASEDHeaderImpl(circuit,&control,error);
 }

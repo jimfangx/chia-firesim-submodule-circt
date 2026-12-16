@@ -1,3 +1,4 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Oracle: PeekPokeIO.scala.genHeader/genPortLists and Widget.genConstructor.
 // Requires a unique live bank and matching control read/write allocation.
@@ -5,6 +6,7 @@
 // before appending the three-register driver ABI and port maps.
 #include "goldengate/PeekPokeHeader.h"
 #include "goldengate/AnnotationClasses.h"
+#include "PeekPokeMultiPortHeader.h"
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/DenseMap.h"
@@ -16,8 +18,9 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::preparePeekPokeHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult preparePeekPokeHeaderImpl(
+    CircuitOp circuit, const goldengate::detail::AllocatedWidgetHeaderControl *allocated, std::string &error) {
+  using namespace goldengate;
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("PeekPokeBridge header needs retained annotations");
@@ -64,7 +67,7 @@ LogicalResult goldengate::preparePeekPokeHeader(
   auto decoder = liveModule("GGControlAddressDecode");
   auto writes = liveModule("GGControlWidgetWriteWrapper");
   auto reads = liveModule("GGControlReadDispatchWrapper");
-  if (!bank || !decoder || !writes || !reads)
+  if (!bank || (!allocated && (!decoder || !writes || !reads)))
     return reject("PeekPokeBridge bank, decoder and read/write bindings need unique live instance paths");
   auto findBinding = [&](FModuleOp module, StringRef attribute) -> DictionaryAttr {
     auto bindings = module->getAttrOfType<ArrayAttr>(attribute);
@@ -79,11 +82,11 @@ LogicalResult goldengate::preparePeekPokeHeader(
     }
     return found;
   };
-  auto binding = findBinding(writes, "goldengate.controlWriteBindings");
-  if (!binding || binding != findBinding(reads, "goldengate.controlReadBindings"))
+  auto binding = allocated ? allocated->binding("peekPokeBridge_ctrl") : findBinding(writes, "goldengate.controlWriteBindings");
+  if (!binding || (!allocated && binding != findBinding(reads, "goldengate.controlReadBindings")))
     return reject("PeekPokeBridge read and write control identities differ");
   auto slave = binding.getAs<IntegerAttr>("slave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto regions = allocated ? allocated->regions : decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing PeekPokeBridge control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -97,7 +100,7 @@ LogicalResult goldengate::preparePeekPokeHeader(
       identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 28)
     return reject("invalid PeekPokeBridge widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address = allocated ? UIntType::get(circuit.getContext(), allocated->addressBits) : (decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -120,6 +123,10 @@ LogicalResult goldengate::preparePeekPokeHeader(
   auto queue = liveModule("GGPeekPokeStepQueue");
   if (!engine || !queue || engine.getNumPorts() != 4 || queue.getNumPorts() != 4)
     return reject("PeekPoke header needs a unique live cycle engine and STEP queue");
+  if (engine->hasAttr("goldengate.peekPokeMultiPort"))
+    return appendMultiPortPeekPokeHeader(circuit, engine, bank, queue, output,
+        outputIndex, previous, start.getInt(), size.getInt(), widgetIndex,
+        *address.getWidth(), allocated != nullptr, error);
   auto key = engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
   auto cls = key ? key.getAs<StringAttr>("class") : StringAttr();
   auto maximum = key ? key.getAs<IntegerAttr>("maxChannelDecoupling") : IntegerAttr();
@@ -275,4 +282,12 @@ LogicalResult goldengate::preparePeekPokeHeader(
   annotations[outputIndex] = updated.getDictionary(circuit.getContext());
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations));
   return success();
+}
+
+LogicalResult goldengate::preparePeekPokeHeader(CircuitOp circuit, std::string &error) {
+  return preparePeekPokeHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedPeekPokeHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return preparePeekPokeHeaderImpl(circuit,&control,error);
 }

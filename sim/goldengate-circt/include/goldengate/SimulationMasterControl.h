@@ -15,7 +15,7 @@ mlir::LogicalResult bindSimulationMasterControl(circt::firrtl::CircuitOp circuit
 mlir::LogicalResult bindTSIBridgeControl(circt::firrtl::CircuitOp circuit,
                                        std::string &error);
 mlir::LogicalResult bindBlockDevBridgeControl(circt::firrtl::CircuitOp circuit,
-                                            std::string &error);
+                                            std::string &error, unsigned index = 0);
 mlir::LogicalResult bindFASEDBridgeControl(circt::firrtl::CircuitOp circuit,
                                          std::string &error);
 // Assemble the host control master after the widget controls are bound.

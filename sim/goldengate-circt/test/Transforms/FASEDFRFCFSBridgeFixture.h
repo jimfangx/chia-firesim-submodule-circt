@@ -39,7 +39,8 @@ inline void initializeFASEDFRFCFSWriteEgressFixture(FModuleOp top) {
     initialize(top.getArgument(i), p.type, p.direction == Direction::Out);
 }
 inline OwningOpRef<ModuleOp> makeFASEDFRFCFSWriteEgressFixture(
-    MLIRContext &ctx, unsigned flight, bool selected, unsigned mode = 0) {
+    MLIRContext &ctx, unsigned flight, bool selected, unsigned mode = 0,
+    unsigned addrBits = 35, unsigned idBits = 4, unsigned dataBits = 64) {
   auto oldRoot = [&]() -> std::string {
     return selected ? "GGSelectedPrintFASEDWriteEgressWrapper"
                     : "GGFASEDWriteEgressWrapper";
@@ -77,9 +78,9 @@ inline OwningOpRef<ModuleOp> makeFASEDFRFCFSWriteEgressFixture(
                    {b.getStringAttr("bits"), flipped, bits}});
   };
   auto valid = bundle({{b.getStringAttr("valid"), false, bit},
-                       {b.getStringAttr("bits"), false, uint(4)}});
+                       {b.getStringAttr("bits"), false, uint(idBits)}});
   auto address = payload({{"user", 1},
-                          {"id", 4},
+                          {"id", idBits},
                           {"region", 4},
                           {"qos", 4},
                           {"prot", 3},
@@ -88,12 +89,12 @@ inline OwningOpRef<ModuleOp> makeFASEDFRFCFSWriteEgressFixture(
                           {"burst", 2},
                           {"size", 3},
                           {"len", 8},
-                          {"addr", 35}});
+                          {"addr", addrBits}});
   auto data =
-      payload({{"user", 1}, {"strb", 8}, {"id", 4}, {"last", 1}, {"data", 64}});
-  auto write = payload({{"user", 1}, {"id", 4}, {"resp", 2}});
+      payload({{"user", 1}, {"strb", dataBits / 8}, {"id", idBits}, {"last", 1}, {"data", dataBits}});
+  auto write = payload({{"user", 1}, {"id", idBits}, {"resp", 2}});
   auto read =
-      payload({{"user", 1}, {"id", 4}, {"last", 1}, {"data", 64}, {"resp", 2}});
+      payload({{"user", 1}, {"id", idBits}, {"last", 1}, {"data", dataBits}, {"resp", 2}});
   auto response = [&](BundleType bits) {
     return bundle({{b.getStringAttr("tReady"), true, bit},
                    {b.getStringAttr("hValid"), false, bit},
@@ -186,11 +187,11 @@ inline OwningOpRef<ModuleOp> makeFASEDFRFCFSWriteEgressFixture(
                b.getNamedAttr(
                    "axi4Widths",
                    b.getDictionaryAttr(
-                       {b.getNamedAttr("addrBits", b.getI64IntegerAttr(35)),
+                       {b.getNamedAttr("addrBits", b.getI64IntegerAttr(addrBits)),
                         b.getNamedAttr(
                             "dataBits",
-                            b.getI64IntegerAttr(mode == 17 ? 32 : 64)),
-                        b.getNamedAttr("idBits", b.getI64IntegerAttr(4))}))}));
+                            b.getI64IntegerAttr(mode == 17 ? 32 : dataBits)),
+                        b.getNamedAttr("idBits", b.getI64IntegerAttr(idBits))}))}));
   }
   if (mode == 13 || mode == 14)
     b.create<FModuleOp>(loc,

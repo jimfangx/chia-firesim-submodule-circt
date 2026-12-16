@@ -3,11 +3,19 @@
 // comparisons and one-hot/encoded selections directly as CIRCT FIRRTL ops.
 // The encoder's no-match value selects NastiRouter's stateful error endpoint.
 #include "goldengate/ControlRegionGeometry.h"
+#include "goldengate/AnnotationClasses.h"
 #include "goldengate/ControlAddressDecode.h"
+#include "goldengate/CospikeControl.h"
+#include "goldengate/BlockDevInstances.h"
 #include "goldengate/CPUStreamRead.h"
 #include "goldengate/AutoCounterBridge.h"
 #include "goldengate/AssertionBridge.h"
 #include "goldengate/FASEDDRAMProfile.h"
+#include "goldengate/FASEDControlBanks.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/UARTSerialEngine.h"
+#include "goldengate/TSITokenEngine.h"
+#include "goldengate/DMIBridge.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -218,6 +226,46 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
     ArrayRef<FModuleOp> printHosts, SmallVectorImpl<ControlMMIOWidget> &widgets,
     std::string &error) {
   SmallVector<ControlMMIOWidget> catalog;
+  bool hasMemory;
+  if(failed(getHostMemoryEnabled(circuit,hasMemory,error)))return failure();
+  auto blockDevRaw = circuit->getAttr("goldengate.blockDevEnabled");
+  auto blockDevEnabled = dyn_cast_or_null<BoolAttr>(blockDevRaw);
+  if (blockDevRaw && !blockDevEnabled) {
+    error = "BlockDev catalog selection must be Boolean"; return failure();
+  }
+  bool hasBlockDev = !blockDevEnabled || blockDevEnabled.getValue();
+  if (!hasBlockDev && llvm::any_of(circuit.getOps<FModuleLike>(), [](FModuleLike m) {
+        return m.getModuleName() == "GGBlockDevMMIOBank";
+      })) {
+    error = "disabled BlockDev has an orphan programming bank"; return failure();
+  }
+  auto uartRaw = circuit->getAttr("goldengate.uartEnabled");
+  auto uartEnabled = dyn_cast_or_null<BoolAttr>(uartRaw);
+  if (uartRaw && !uartEnabled) {
+    error = "UART catalog selection must be Boolean"; return failure();
+  }
+  unsigned uartCount;
+  if (failed(getUARTBridgeCount(circuit, uartCount, error))) return failure();
+  bool hasUART = uartCount != 0;
+  if (!hasUART && llvm::any_of(circuit.getOps<FModuleLike>(), [](FModuleLike m) {
+        return m.getModuleName().starts_with("GGUARTMMIOBank") ||
+               m.getModuleName().starts_with("GGUARTMCRFile");
+      })) {
+    error = "disabled UART has an orphan programming bank"; return failure();
+  }
+  auto tsiRaw = circuit->getAttr("goldengate.tsiEnabled");
+  auto tsiEnabled = dyn_cast_or_null<BoolAttr>(tsiRaw);
+  if (tsiRaw && !tsiEnabled) {
+    error = "TSI catalog selection must be Boolean"; return failure();
+  }
+  unsigned tsiCount;if(failed(getTSIBridgeCount(circuit,tsiCount,error)))return failure();
+  bool hasTSI = tsiCount!=0;
+  if (!hasTSI && llvm::any_of(circuit.getOps<FModuleLike>(), [](FModuleLike m) {
+        return m.getModuleName().starts_with("GGTSIMMIOBank") ||
+               m.getModuleName().starts_with("GGTSIMCRFile");
+      })) {
+    error = "disabled TSI has an orphan programming bank"; return failure();
+  }
   auto bank = [&](StringRef name, StringRef mcr, ArrayRef<StringRef> registers,
                   Direction direction = Direction::In) {
     ControlMMIOWidget descriptor;
@@ -228,9 +276,30 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
   if (failed(bank("SimulationMaster_0", "GGSimulationMasterBank",
                   {"GGSimulationMasterBank"}, Direction::Out)) ||
       failed(bank("PeekPokeBridgeModule_0", "GGPeekPokeMCRFile", {"GGPeekPokeMMIOBank"})) ||
-      failed(bank("ResetPulseBridgeModule_0", "GGResetPulseBridgeMCRFile", {"GGResetPulseBridge"})) ||
-      failed(bank("BlockDevBridgeModule_0", "GGBlockDevMMIOBank", {"GGBlockDevMMIOBank"}, Direction::Out)) ||
-      failed(bank("UARTBridgeModule_0", "GGUARTMCRFile", {"GGUARTMMIOBank"}))) return failure();
+      failed(bank("ResetPulseBridgeModule_0", "GGResetPulseBridgeMCRFile", {"GGResetPulseBridge"})))
+    return failure();
+  auto count = circuit->getAttrOfType<IntegerAttr>("goldengate.blockDevCount");
+  unsigned blockDevices = hasBlockDev ? 1 : 0;
+  if (count) {
+    if (count.getInt() < 0 || count.getInt() > 4096 ||
+        (count.getInt() != 0) != hasBlockDev) {
+      error = "BlockDev count disagrees with control catalog selection";
+      return failure();
+    }
+    blockDevices = count.getInt();
+  }
+  for (unsigned i = 0; i < blockDevices; ++i) {
+    auto module = blockDevBankName(i);
+    auto widget = StringAttr::get(circuit.getContext(), "BlockDevBridgeModule_" + std::to_string(i));
+    if (failed(bank(widget.getValue(), module, {module}, Direction::Out))) return failure();
+  }
+  for (unsigned i = 0; i < uartCount; ++i) {
+    auto adapter = indexedUARTName("GGUARTMCRFile", i);
+    auto registers = indexedUARTName("GGUARTMMIOBank", i);
+    auto widgetName = StringAttr::get(circuit.getContext(), "UARTBridgeModule_" + std::to_string(i));
+    if (failed(bank(widgetName.getValue(), adapter, {registers}))) return failure();
+  }
+  if(hasMemory) {
   // FASED's adapter is assembled later. FCFS and LatencyPipe both use base16;
   // the explicit DDR profile distinguishes their programming banks. Preserve
   // the legacy base32 selection for callers without an explicit DDR profile.
@@ -245,7 +314,7 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
   auto profileRaw = circuit->getAttr("goldengate.fasedDRAMProfile");
   auto profile = dyn_cast_or_null<StringAttr>(profileRaw);
   if (profileRaw && (!profile ||
-      (profile.getValue() != "fcfs" && profile.getValue() != "frfcfs" &&
+      (profile.getValue() != "fcfs" && profile.getValue() != "fcfs-llc" && profile.getValue() != "frfcfs" &&
        profile.getValue() != "frfcfs-llc"))) {
     error = "control catalog requires a validated FASED DDR profile";
     return failure();
@@ -255,32 +324,65 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
     error = "FASED DDR profile conflicts with the explicit base capacity";
     return failure();
   }
-  bool dram = profile || (capacity && capacity.getInt() == 32);
-  for (auto m : circuit.getOps<FModuleLike>()) {
-    bool wrongBank = dram ? m.getModuleName() == "GGFASEDLatencyRegisters" ||
-                            m.getModuleName() == "GGFASEDRequestLimits"
-                          : m.getModuleName() == "GGFASEDFRFCFSMMIO";
-    if (wrongBank) {
-      error = "FASED programming banks conflict with the explicit platform profile";
-      return failure();
+  bool explicitLatencyPipe;
+  if (failed(getExplicitFASEDLatencyPipe(circuit, explicitLatencyPipe, error)))
+    return failure();
+  bool dram = isFASEDLatencyPipeLLC(circuit) || profile || (!explicitLatencyPipe && capacity && capacity.getInt() == 32);
+  unsigned fasedCount = getFASEDControlModelCount(circuit);
+  for (unsigned index = 0; index < fasedCount; ++index) {
+    auto indexed = [&](StringRef name) { return indexedFASEDName(name, index); };
+    for (auto m : circuit.getOps<FModuleLike>()) {
+      bool wrongBank = dram ? m.getModuleName() == indexed("GGFASEDLatencyRegisters") ||
+                              m.getModuleName() == indexed("GGFASEDRequestLimits")
+                            : m.getModuleName() == indexed("GGFASEDFRFCFSMMIO");
+      if (wrongBank) {
+        error = "FASED programming banks conflict with the explicit platform profile";
+        return failure();
+      }
     }
+    auto widgetName = StringAttr::get(circuit.getContext(), "FASEDMemoryTimingModel_" + std::to_string(index));
+    if (dram) {
+      auto name = indexed("GGFASEDFRFCFSMMIO");
+      if (failed(validateFASEDControlBankIdentity(circuit, name, index, fasedCount, error)) ||
+          failed(deriveControlMMIOWidget(circuit, widgetName.getValue(), name, {name},
+              fased, error, Direction::Out))) return failure();
+      unsigned expectedWords = isFASEDLatencyPipeLLC(circuit) ? 29 : isFASEDFCFS(circuit) ? (hasFASEDLLC(circuit) ? 66 : 58)
+                               : hasFASEDLLC(circuit) ? 68 : 60;
+      if (fased.registerCount != expectedWords) {
+        error = "selected DDR control bank requires " + std::to_string(expectedWords) + " implemented register words";
+        return failure();
+      }
+    } else {
+      SmallVector<std::string> storage;
+      SmallVector<StringRef> registers;
+      for (StringRef base : {StringRef("GGFASEDLatencyRegisters"), StringRef("GGFASEDRequestLimits"),
+           StringRef("GGFASEDHistograms"), StringRef("GGFASEDStatistics"),
+           StringRef("GGFASEDFunctionalModelRegister"), StringRef("GGFASEDResponseErrors")})
+        storage.push_back(indexed(base));
+      for (const auto &name : storage) {
+        if (failed(validateFASEDControlBankIdentity(circuit, name, index, fasedCount, error))) return failure();
+        registers.push_back(name);
+      }
+      if (failed(deriveControlMMIORegistry(circuit, widgetName.getValue(), registers, fased, error))) return failure();
+    }
+    catalog.push_back(fased);
   }
-  if (dram) {
-    if (failed(deriveControlMMIOWidget(circuit, "FASEDMemoryTimingModel_0",
-        "GGFASEDFRFCFSMMIO", {"GGFASEDFRFCFSMMIO"}, fased, error,
-        Direction::Out))) return failure();
-    unsigned expectedWords = isFASEDFCFS(circuit) ? 58
-                             : hasFASEDLLC(circuit) ? 68 : 60;
-    if (fased.registerCount != expectedWords) {
-      error = "selected DDR control bank requires " +
-              std::to_string(expectedWords) + " implemented register words";
-      return failure();
+  }
+  unsigned groundTests=0;
+  if(auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
+    for(auto a:raw) {
+      auto row=dyn_cast<DictionaryAttr>(a);
+      groundTests+=row&&row.getAs<StringAttr>("class")=="firesim.lib.bridgeutils.BridgeIOAnnotation"&&
+        row.getAs<StringAttr>("widgetClass")=="firechip.goldengateimplementations.GroundTestBridgeModule";
     }
-  } else if (failed(deriveControlMMIORegistry(circuit, "FASEDMemoryTimingModel_0",
-        {"GGFASEDLatencyRegisters", "GGFASEDRequestLimits", "GGFASEDHistograms",
-         "GGFASEDStatistics", "GGFASEDFunctionalModelRegister", "GGFASEDResponseErrors"},
-        fased, error))) return failure();
-  catalog.push_back(fased);
+  bool groundTestBank=llvm::any_of(circuit.getOps<FModuleLike>(),[](FModuleLike m){
+    return m.getModuleName()=="GGGroundTestBridge"||m.getModuleName()=="GGGroundTestMCRFile";
+  });
+  if(groundTests>1||groundTestBank!=bool(groundTests)) {
+    error="GroundTest catalog requires one matching constructor and live bank";return failure();
+  }
+  if(groundTests&&failed(bank("GroundTestBridgeModule_0","GGGroundTestMCRFile",{"GGGroundTestBridge"})))
+    return failure();
   SmallVector<FModuleOp> nics, tracers;
   if (failed(nicAdapters(circuit, nics, error)) ||
       failed(tracerVBanks(circuit, tracers, error))) return failure();
@@ -308,7 +410,9 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
   };
   // Match the actual bridge registration order. Stable size sorting later
   // preserves this order for equal-size regions, as HasWidgets does in SFC.
-  unsigned ni = 0, ti = 0;
+  SmallVector<CospikeControlEntry> cospikes;
+  if (failed(discoverCospikeControls(circuit, cospikes, error))) return failure();
+  unsigned ni = 0, ti = 0, ci = 0;
   if (auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
     for (auto a : raw) {
       auto row = dyn_cast<DictionaryAttr>(a);
@@ -318,6 +422,12 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
         if (ni >= nics.size() || row.get("widgetConstructorKey") || failed(addNIC(ni++))) {
           error = "NIC constructor catalog differs from live adapters"; return failure();
         }
+      } else if (cls == "firechip.goldengateimplementations.CTCBridgeModule") {
+        if (failed(bank("CTCBridgeModule_0", "GGCTCMCRFile", {"GGCTCMMIOBank"})))
+          return failure();
+      } else if (cls == "firechip.goldengateimplementations.CospikeBridgeModule") {
+        if (ci >= cospikes.size()) { error = "Cospike constructor has no empty control endpoint"; return failure(); }
+        catalog.push_back({cospikes[ci++].widgetName.getValue(), 0, 2});
       } else if (cls == "firechip.goldengateimplementations.TracerVBridgeModule") {
         if (ti >= tracers.size() || failed(addTracer(ti++))) {
           error = "TracerV constructor catalog differs from live adapters"; return failure();
@@ -326,7 +436,8 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
     }
   // Legacy focused register fixtures have no BridgeIO constructors. A partial
   // real constructor list cannot silently hide a widget.
-  if (ni || ti) {
+  if (ci != cospikes.size()) { error = "Control catalog omits a Cospike empty endpoint"; return failure(); }
+  if (ni || ti || ci) {
     if (ni != nics.size() || ti != tracers.size()) {
       error = "Control catalog omits a live NIC or TracerV constructor"; return failure();
     }
@@ -334,8 +445,18 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
     for (unsigned i = 0; i < nics.size(); ++i) if (failed(addNIC(i))) return failure();
     for (unsigned i = 0; i < tracers.size(); ++i) if (failed(addTracer(i))) return failure();
   }
-  if (failed(bank("TSIBridgeModule_0", "GGTSIMMIOBank", {"GGTSIMMIOBank"}, Direction::Out)) ||
-      failed(bank("ClockBridgeModule_0", "GGClockBridgeMCRFile", {"GGSingleClockBridge"}))) return failure();
+  for(unsigned i=0;i<tsiCount;++i) {
+    auto module=indexedTSIName("GGTSIMMIOBank",i);
+    auto widget=StringAttr::get(circuit.getContext(),"TSIBridgeModule_"+std::to_string(i));
+    if(failed(bank(widget.getValue(),module,{module},Direction::Out)))return failure();
+  }
+  unsigned dmiCount;if(failed(getDMIBridgeCount(circuit,dmiCount,error)))return failure();
+  for(unsigned i=0;i<dmiCount;++i) {
+    auto module=indexedDMIName("GGDMIBridge",i);
+    auto widget=StringAttr::get(circuit.getContext(),"DMIBridgeModule_"+std::to_string(i));
+    if(failed(bank(widget.getValue(),module,{module},Direction::Out)))return failure();
+  }
+  if(failed(bank("ClockBridgeModule_0", "GGClockBridgeMCRFile", {"GGSingleClockBridge"})))return failure();
   SmallVector<FModuleOp> assertionHosts;
   SmallVector<ControlMMIOWidget> assertionCatalog;
   if (failed(discoverBoundAssertionBridgeHosts(circuit, assertionHosts, error)) ||
@@ -387,7 +508,7 @@ LogicalResult goldengate::deriveRocketControlMMIOCatalog(CircuitOp circuit,
       importedLoadMem ? "CatalogRocket_GGLoadMemWriteDataFIFO" : "GGLoadMemWriteDataWrapper",
       importedLoadMem ? "CatalogRocket_GGLoadMemReadRequests" : "GGLoadMemReadRequestWrapper",
       importedLoadMem ? "CatalogRocket_GGLoadMemReadDataFIFO" : "GGLoadMemReadDataWrapper"};
-  if (failed(bank("LoadMemWidget_0", "GGLoadMemMCRFile", loadmemRegisters))) return failure();
+  if (hasMemory && failed(bank("LoadMemWidget_0", "GGLoadMemMCRFile", loadmemRegisters))) return failure();
   bool hasCPU = llvm::any_of(circuit.getOps<FModuleOp>(), [](FModuleOp m) {
     return m.getName() == "GGCPUStreamCountBank" || m.getName() == "GGCPUStreamMCRFile";
   });
@@ -419,19 +540,34 @@ LogicalResult goldengate::allocateRocketControlMMIORegions(CircuitOp circuit,
   unsigned nicCount = llvm::count_if(catalog, [](const auto &w) {
     return w.name.starts_with("SimpleNICBridgeModule_");
   });
-  bool nic = bool(nicBank);
-  if (nic != bool(writer) || nic != bool(nicCount) || (nic && (!sinks || sinks.size() != nicCount)))
-    return reject("Rocket MMIO allocation requires the complete duplex NIC catalog");
+  // Cospike registers an outgoing stream and no widget control words. Its
+  // occupancy still belongs to the shared CPUManagedStreamEngine count bank.
+  unsigned cospikeCount = 0;
+  if (auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
+    for (auto attr : raw) {
+      auto row = dyn_cast<DictionaryAttr>(attr);
+      if (row && row.getAs<StringAttr>("class") == AnnotationClasses::BridgeIO &&
+          row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.CospikeBridgeModule")
+        ++cospikeCount;
+    }
+  unsigned ctcCount = llvm::count_if(catalog, [](const auto &w) {
+    return w.name == "CTCBridgeModule_0";
+  });
+  unsigned sinkCount = nicCount + ctcCount;
+  bool duplex = sinkCount != 0;
+  if (duplex != bool(writer) || bool(nicBank) != bool(nicCount) || ctcCount > 1 ||
+      (duplex && (!sinks || sinks.size() != sinkCount)))
+    return reject("Rocket MMIO allocation requires the complete duplex bridge catalog");
   auto words = counts ? counts->getAttrOfType<ArrayAttr>("goldengate.mmioRegisters") : ArrayAttr{};
-  if (!reader && !counts && printHosts.empty() && !tracerCount && !nicCount) {
+  if (!reader && !counts && printHosts.empty() && !tracerCount && !duplex && !cospikeCount) {
     SmallVector<ControlMMIORegion> allocated;
     if (failed(allocateControlMMIORegions(addressBits, catalog, allocated, error))) return failure();
     widgets.assign(catalog.begin(), catalog.end());
     regions.assign(allocated.begin(), allocated.end());
     return success();
   }
-  if (!sources || !words || sources.size() != printHosts.size() + tracerCount + nicCount ||
-      words.size() != sources.size() + (nic ? sinks.size() : 0))
+  if (!sources || !words || sources.size() != printHosts.size() + tracerCount + sinkCount + cospikeCount ||
+      words.size() != sources.size() + sinkCount)
     return reject("Rocket MMIO allocation requires one count word per registered DMA source and sink");
   if (!printHosts.empty()) {
     auto bindings = bound ? bound->getAttrOfType<ArrayAttr>("goldengate.printHostBindings") : ArrayAttr{};
@@ -466,29 +602,44 @@ LogicalResult goldengate::allocateRocketControlMMIORegions(CircuitOp circuit,
     if (!name || !registers.try_emplace(name.getValue(), row).second)
       return reject("Rocket MMIO count register names must be complete and unique");
   }
-  SmallVector<std::string> expectedSources;
-  unsigned ni = 0, ti = 0;
+  SmallVector<std::string> expectedSources, expectedSinks;
+  unsigned ni = 0, ti = 0, ci = 0, ctc = 0;
   if (auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
     for (auto a : raw) {
       auto row = dyn_cast<DictionaryAttr>(a);
       if (!row || row.getAs<StringAttr>("class") != "firesim.lib.bridgeutils.BridgeIOAnnotation") continue;
       auto cls = row.getAs<StringAttr>("widgetClass");
-      if (cls == "firechip.goldengateimplementations.SimpleNICBridgeModule")
-        expectedSources.push_back("SIMPLENICBRIDGEMODULE_" + std::to_string(ni++) + "_to_cpu_stream");
+      if (cls == "firechip.goldengateimplementations.SimpleNICBridgeModule") {
+        auto prefix = "SIMPLENICBRIDGEMODULE_" + std::to_string(ni++);
+        expectedSources.push_back(prefix + "_to_cpu_stream");
+        expectedSinks.push_back(prefix + "_from_cpu_stream");
+      }
+      if (cls == "firechip.goldengateimplementations.CTCBridgeModule") {
+        ++ctc;
+        expectedSources.push_back("CTCBRIDGEMODULE_0_to_cpu_stream");
+        expectedSinks.push_back("CTCBRIDGEMODULE_0_from_cpu_stream");
+      }
       if (cls == "firechip.goldengateimplementations.TracerVBridgeModule")
         expectedSources.push_back("TRACERVBRIDGEMODULE_" + std::to_string(ti++) + "_to_cpu_stream");
+      if (cls == "firechip.goldengateimplementations.CospikeBridgeModule")
+        expectedSources.push_back("COSPIKEBRIDGEMODULE_" + std::to_string(ci++) + "_to_cpu_stream");
     }
-  if (ni || ti) {
-    if (ni != nicCount || ti != tracerCount)
+  if (ni || ti || ci || ctc) {
+    if (ni != nicCount || ti != tracerCount || ci != cospikeCount || ctc != ctcCount)
       return reject("MMIO source catalog differs from constructor order");
   } else {
-    for (unsigned i = 0; i < nicCount; ++i)
-      expectedSources.push_back("SIMPLENICBRIDGEMODULE_" + std::to_string(i) + "_to_cpu_stream");
+    for (unsigned i = 0; i < nicCount; ++i) {
+      auto prefix = "SIMPLENICBRIDGEMODULE_" + std::to_string(i);
+      expectedSources.push_back(prefix + "_to_cpu_stream");
+      expectedSinks.push_back(prefix + "_from_cpu_stream");
+    }
     for (unsigned i = 0; i < tracerCount; ++i)
       expectedSources.push_back("TRACERVBRIDGEMODULE_" + std::to_string(i) + "_to_cpu_stream");
   }
   for (unsigned i = 0; i < printHosts.size(); ++i)
     expectedSources.push_back("PRINTBRIDGEMODULE_" + std::to_string(i) + "_to_cpu_stream");
+  if (expectedSources.size() != sources.size())
+    return reject("MMIO source names differ from the complete constructor allocation");
   bool f2Ack = reader->hasAttr("goldengate.f2CPUWordReads");
   if (f2Ack && failed(validateF2CPUStreamWordReads(reader, error))) return failure();
   for (auto attr : sources) {
@@ -511,11 +662,13 @@ LogicalResult goldengate::allocateRocketControlMMIORegions(CircuitOp circuit,
   }
   // CPUManagedStreamEngine registers all sources before all sinks; the sink
   // index belongs to its own address space, while its MMIO word follows sources.
-  for (unsigned i = 0; i < nicCount; ++i) {
+  if (expectedSinks.size() != sinkCount)
+    return reject("MMIO sink names differ from the complete constructor allocation");
+  for (unsigned i = 0; i < sinkCount; ++i) {
     auto sink = dyn_cast<DictionaryAttr>(sinks[i]);
     auto name = sink ? sink.getAs<StringAttr>("name") : StringAttr{};
     auto index = sink ? sink.getAs<IntegerAttr>("index") : IntegerAttr{};
-    auto expected = "SIMPLENICBRIDGEMODULE_" + std::to_string(i) + "_from_cpu_stream";
+    const auto &expected = expectedSinks[i];
     auto found = registers.find(expected + "_count");
     auto word = found == registers.end() ? DictionaryAttr{} : found->second;
     auto offset = word ? word.getAs<IntegerAttr>("offset") : IntegerAttr{};

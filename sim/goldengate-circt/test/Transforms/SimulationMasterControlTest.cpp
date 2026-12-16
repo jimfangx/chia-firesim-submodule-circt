@@ -50,6 +50,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, const BindingSpec &spec,
   const std::pair<const char*,unsigned> address[]{{"addr",addressBits},{"len",8},{"size",3},{"burst",2},{"lock",1},
     {"cache",4},{"prot",3},{"qos",4},{"region",4},{"id",12},{"user",1}};
   const std::pair<const char*,unsigned> data[]{{"data",32},{"last",1},{"id",12},{"strb",4},{"user",1}};
+  const std::pair<const char*,unsigned> responses[]{{"resp",2},{"id",12},{"user",1}};
   for (auto ch : {"aw","w"}) {
     scalar("ctrl_write_dispatch_slave_"+slot+"_"+std::string(ch)+"_ready",1,true);
     scalar("ctrl_write_dispatch_slave_"+slot+"_"+std::string(ch)+"_valid",1,false);
@@ -65,7 +66,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, const BindingSpec &spec,
   for (auto ch : {"r","b"}) {
     std::string prefix = ch == StringRef("r") ? "ctrl_read_arb_in_"+slot : "ctrl_write_arb_in_"+slot;
     scalar(prefix+"_ready",1,false); scalar(prefix+"_valid",1,true);
-    for (auto [n,w] : ArrayRef<std::pair<const char*,unsigned>>{{"resp",2},{"id",12},{"user",1}})
+    for (auto [n,w] : responses)
       scalar(prefix+"_bits_"+n,w,true);
     if (ch == StringRef("r")) { scalar(prefix+"_bits_data",32,true); scalar(prefix+"_bits_last",1,true); }
   }
@@ -107,6 +108,11 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, const BindingSpec &spec,
     b.getNamedAttr("slave",b.getI32IntegerAttr(i)),
     b.getNamedAttr("start",b.getI64IntegerAttr(base+i*0x80)),
     b.getNamedAttr("size",b.getI64IntegerAttr(0x80))}));
+  if(bad==32) {
+    // Large catalogs are supported; reject a malformed index in the last row.
+    NamedAttrList row(cast<DictionaryAttr>(rows.back()));
+    row.set("slave",b.getI32IntegerAttr(0));rows.back()=row.getDictionary(&ctx);
+  }
   auto decoder = named(c,"GGControlAddressDecode");
   if (bad == 12) rows.clear();
   if (bad == 14) rows[spec.slave] = b.getStringAttr("malformed row");
@@ -307,7 +313,7 @@ int main(int argc, char **argv) {
     for (const auto &spec : specs) {
       test(ctx,spec); ++cases;
       test(ctx,spec,11,false,32); ++cases;
-      for (unsigned count : {1u,2u,3u,11u,12u,13u,31u,63u})
+      for (unsigned count : {1u,2u,3u,11u,12u,13u,31u,63u,64u,65u,127u})
         for (unsigned slot : std::set<unsigned>{0,count/2,count-1}) {
           auto shifted = spec; shifted.slave = slot;
           test(ctx,shifted,count,false); ++cases;

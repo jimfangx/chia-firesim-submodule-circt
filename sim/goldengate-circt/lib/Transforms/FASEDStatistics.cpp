@@ -14,8 +14,10 @@
 // 32 bits; state/reset advance only on targetFire. Read-only assertions use
 // host reset independently. Counter state is independent of request capacity.
 // Existing response and request drivers unchanged.
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/FASEDStatistics.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDBankStage.h"
 #include <functional>
 #include <tuple>
 using namespace mlir;
@@ -23,10 +25,6 @@ using namespace circt::firrtl;
 
 namespace {
 constexpr llvm::StringLiteral bankName = "GGFASEDStatistics";
-llvm::StringRef wrapperName(CircuitOp circuit) {
-  return circuit.getName() == "GGSelectedPrintFASEDResponseErrorsWrapper"
-      ? "GGSelectedPrintFASEDStatisticsWrapper" : "GGFASEDStatisticsWrapper";
-}
 constexpr llvm::StringLiteral controlName = "fased_statistics_mcr";
 SmallVector<PortInfo> statisticsPorts(MLIRContext *ctx) {
   OpBuilder b(ctx);
@@ -51,25 +49,29 @@ struct StatisticsAttachment {
   InstanceOp releaser;
   unsigned rIndex;
 };
-LogicalResult attachmentBoundary(CircuitOp circuit, StatisticsAttachment &boundary,
+LogicalResult attachmentBoundary(CircuitOp circuit,const goldengate::FASEDModelStage &stage, StatisticsAttachment &boundary,
     std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGFASEDResponseErrorsWrapper" &&
-      circuit.getName() != "GGSelectedPrintFASEDResponseErrorsWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED statistics require the active response-error wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
-    if (m.getName() == wrapperName(circuit))
+    if (m.getName() == stage.wrapper)
       return reject("FASED statistics wrapper already exists");
     if (m.getName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("FASED statistics need a top and retained annotations");
   auto key = engine ? engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor") : DictionaryAttr();
-  auto edge = key ? key.getAs<DictionaryAttr>("axi4Edge") : DictionaryAttr();
+  auto edge = goldengate::getFASEDEffectiveEdge(circuit, key);
   auto flight = edge ? edge.getAs<IntegerAttr>("maxFlight") : IntegerAttr();
-  if (!flight || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0)
+  if (!flight || isa<BoolAttr>(flight) || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0)
     return reject("FASED statistics require a positive retained maxFlight constructor");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx);
   auto uint = [&](unsigned width) { return UIntType::get(ctx, width, false); };
@@ -83,13 +85,13 @@ LogicalResult attachmentBoundary(CircuitOp circuit, StatisticsAttachment &bounda
     return BundleType::get(ctx, {{b.getStringAttr("ready"), flip, bit},
       {b.getStringAttr("valid"), false, bit}, {b.getStringAttr("bits"), false, bits}});
   };
-  auto address = payload({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},{"cache",4},
-      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
-  auto data = payload({{"user",1},{"strb",8},{"id",4},{"last",1},{"data",64}});
+  auto address = payload({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},{"cache",4},
+      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
+  auto data = payload({{"user",1},{"strb",geometry.dataBits/8},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits}});
   auto requests = BundleType::get(ctx, {{b.getStringAttr("aw"),false,channel(address,false)},
       {b.getStringAttr("w"),false,channel(data,false)}, {b.getStringAttr("ar"),false,channel(address,false)}});
-  auto response = channel(payload({{"user",1},{"id",4},{"last",1},{"data",64},{"resp",2}}), true);
-  const llvm::StringRef required[]{"hostClock","hostReset","fased_model_reset","fased_tfire","fased_timing_requests"};
+  auto response = channel(payload({{"user",1},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits},{"resp",2}}), true);
+  const std::string required[]{"hostClock","hostReset",modelName("fased_model_reset"),modelName("fased_tfire"),modelName("fased_timing_requests")};
   const Type types[]{ClockType::get(ctx),bit,bit,bit,requests};
   const Direction directions[]{Direction::In,Direction::In,Direction::Out,Direction::Out,Direction::Out};
   unsigned indices[5];
@@ -100,36 +102,13 @@ LogicalResult attachmentBoundary(CircuitOp circuit, StatisticsAttachment &bounda
     if (!index) return reject("FASED statistics need exact clock/reset/fire and timing request ports");
     indices[j]=*index;
   }
-  constexpr llvm::StringLiteral observationName = "fased_accepted_r_fire";
-  const llvm::StringRef hierarchy[]{"GGFASEDResponseErrorsWrapper", "GGFASEDFunctionalModelRegisterWrapper",
-      "GGFASEDLatencyRegistersWrapper", "GGFASEDRequestLimitsWrapper", "GGFASEDReadAdmissionWrapper",
-      "GGFASEDWriteAdmissionWrapper", "GGFASEDWriteRetirementWrapper", "GGFASEDWritePairingWrapper",
-      "GGFASEDTimingAWQueueWrapper", "GGFASEDWriteLatencyWrapper", "GGFASEDReadLatencyWrapper",
-      "GGFASEDTimingCycleWrapper", "GGFASEDResponseReleaserWrapper"};
-  SmallVector<FModuleOp> modules; SmallVector<InstanceOp> chain;
-  bool selected = circuit.getName() == "GGSelectedPrintFASEDResponseErrorsWrapper";
-  for (auto legacyName : hierarchy) {
-    std::string name = selected
-        ? "GGSelectedPrint" + legacyName.drop_front(2).str() : legacyName.str();
-    FModuleOp found;
-    for (auto m : circuit.getOps<FModuleOp>()) if (m.getName()==name) found=m;
-    if (!found) return reject("FASED statistics need the recorded response hierarchy");
-    for (auto p : found.getPorts()) if (p.name==observationName || p.name==controlName)
-      return reject("FASED statistics observation or MCR boundary already exists");
-    SmallVector<InstanceOp> uses;
-    circuit.walk([&](InstanceOp i) { if (i.getModuleName()==name) uses.push_back(i); });
-    if (modules.empty() ? !uses.empty() : uses.size()!=1)
-      return reject("FASED statistics need unique response instances and an uninstantiated top");
-    if (!modules.empty()) {
-      if (uses[0]->getParentOfType<FModuleOp>()!=modules.back() || uses[0].getName()!="sim")
-        return reject("FASED statistics need the recorded sim instance chain");
-      chain.push_back(uses[0]);
-    }
-    modules.push_back(found);
-  }
+  const std::string observationName = modelName("fased_accepted_r_fire");
+  SmallVector<FModuleOp> modules;SmallVector<InstanceOp> chain;
+  if(failed(goldengate::getFASEDResponsePath(circuit,stage.modelWrapper("FASEDResponseReleaserWrapper"),observationName,modules,chain,error)))return failure();
+  for(auto m:modules)for(auto p:m.getPorts())if(p.name==modelName(controlName))return reject("FASED statistics MCR boundary already exists");
   InstanceOp releaser; std::optional<unsigned> rIndex;
   for (auto i : modules.back().getOps<InstanceOp>())
-    if (i.getName()=="releaser" && i.getModuleName()=="GGFASEDResponseReleaser") releaser=i;
+    if (i.getName()=="releaser" && i.getModuleName()==modelName("GGFASEDResponseReleaser")) releaser=i;
   if (releaser) for (unsigned i=0; i<releaser.getNumResults(); ++i)
     if (releaser.getPortNameStr(i)=="r" && releaser.getResult(i).getType()==response &&
         releaser.getPortDirection(i)==Direction::Out) rIndex=i;
@@ -197,12 +176,13 @@ LogicalResult goldengate::materializeFASEDStatistics(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,
-    FModuleOp bank, std::string &error) {
+static LogicalResult attachFASEDStatisticsOne(CircuitOp circuit,
+    FModuleOp bank,const goldengate::FASEDModelStage &stage,std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   StatisticsAttachment boundary;
-  if (failed(attachmentBoundary(circuit, boundary, error))) return failure();
+  if (failed(attachmentBoundary(circuit,stage,boundary,error))) return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
+  if (!bank || (bank->getParentOp()!=circuit.getOperation() && !stage.validateOnly) || bank.getName() != modelName(bankName))
     return reject("FASED statistics attachment requires its materialized bank in this circuit");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto expected = statisticsPorts(ctx); auto actual = bank.getPorts();
@@ -219,7 +199,8 @@ LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,
   auto releaser = boundary.releaser; auto rIndex = boundary.rIndex;
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   auto bit = UIntType::get(ctx, 1, false); auto mcr = expected[8].type;
-  constexpr llvm::StringLiteral observationName = "fased_accepted_r_fire";
+  const std::string observationName = modelName("fased_accepted_r_fire");
+  if(stage.validateOnly)return success();
   // All validation precedes mutations. The appended observation is consumed
   // internally by this wrapper, so the original top interface is preserved.
   auto originalPorts=inner.getPorts();
@@ -252,9 +233,9 @@ LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,
   for (auto [i, port] : llvm::enumerate(originalPorts)) {
     copied.push_back(i); ports.push_back(port);
   }
-  ports.push_back({b.getStringAttr(controlName), mcr, Direction::Out});
+  ports.push_back({b.getStringAttr(modelName(controlName)), mcr, Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
-  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName(circuit)), inner.getConventionAttr(), ports);
+  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(llvm::StringRef(stage.wrapper)), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
   auto sim = b.create<InstanceOp>(loc, inner, "sim"), mmio = b.create<InstanceOp>(loc, bank, "statistics");
   auto outer = [&](unsigned i) { return wrapper.getBodyBlock()->getArgument(llvm::find(copied, i) - copied.begin()); };
@@ -273,7 +254,7 @@ LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,
   connect(mmio.getResult(7),sim.getResults().back());
   b.create<ConnectOp>(loc,wrapper.getArguments().back(),mmio.getResult(8));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName(circuit).str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + llvm::StringRef(stage.wrapper).str();
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute a) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(a)) {
@@ -284,7 +265,7 @@ LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,
       if (ref.consume_front(modulePrefix)) {
         auto local = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (local == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName(circuit).str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + llvm::StringRef(stage.wrapper).str() + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -293,15 +274,13 @@ LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,
     if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), retarget(v.getValue())); return vs.getDictionary(ctx); }
     return a;
   };
-  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(wrapperName(circuit));
+  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(llvm::StringRef(stage.wrapper));
   return success();
 }
 
-LogicalResult goldengate::addFASEDStatistics(CircuitOp circuit, std::string &error) {
-  // Preflight the full hierarchy before creating a bank so rejection is atomic.
-  StatisticsAttachment boundary;
-  if (failed(attachmentBoundary(circuit, boundary, error))) return failure();
-  FModuleOp bank;
-  if (failed(materializeFASEDStatistics(circuit, bank, error))) return failure();
-  return attachFASEDStatistics(circuit, bank, error);
+LogicalResult goldengate::attachFASEDStatistics(CircuitOp circuit,FModuleOp bank,std::string &error) {
+  return runFASEDBankStage(circuit,bank,bankName,"FASEDResponseErrorsWrapper","FASEDStatisticsWrapper",attachFASEDStatisticsOne,error);
+}
+LogicalResult goldengate::addFASEDStatistics(CircuitOp circuit,std::string &error) {
+  return runFASEDBankStage(circuit,FModuleOp(),bankName,"FASEDResponseErrorsWrapper","FASEDStatisticsWrapper",attachFASEDStatisticsOne,error,materializeFASEDStatistics);
 }

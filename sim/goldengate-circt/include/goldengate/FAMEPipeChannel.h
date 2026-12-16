@@ -5,6 +5,16 @@
 #include <string>
 
 namespace goldengate {
+// SFC FAMETransform.transformTop also channelizes direct bridge-to-bridge
+// connections, independently of model bindings. Match transformedLoopbacks:
+// replace complete raw source/sink groups with Decoupled ports, retain their
+// explicit payload wiring, and connect valid/ready without adding target state.
+// Supports passive integer/aggregate payloads, including ordered multiport
+// groups. Existing model channels and absent loopbacks are unchanged. Validate
+// groups, exclusive input uses, names and metadata before mutating any IR.
+// Retarget only serialized annotation targets, preserving opaque constructors.
+mlir::LogicalResult channelizeFAMEBridgeLoopbacks(
+    circt::firrtl::CircuitOp circuit, unsigned &converted, std::string &error);
 // Materialize a two-entry UInt PipeChannel. Latency one inserts a zero
 // token after reset; latency zero starts empty, as in Scala PipeChannel.
 mlir::LogicalResult addFAMEPipeChannel(circt::firrtl::CircuitOp circuit,

@@ -3,6 +3,7 @@
 #include "goldengate/AutoCounterBridge.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/TargetUtils.h"
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Verifier.h"
@@ -96,13 +97,15 @@ LogicalResult goldengate::bindAutoCounterBridgeHosts(CircuitOp circuit,
     }
     auto axi=dyn_cast<BundleType>(host.getPortType(7));auto addressBits=info.getAs<IntegerAttr>("addressBits");
     auto idBits=info.getAs<IntegerAttr>("idBits");
-    if(!axi||!addressBits||(addressBits.getInt()!=25&&addressBits.getInt()!=32)||!idBits||idBits.getInt()!=12)
+    if(!axi||!addressBits||!idBits||
+       !(addressBits.getInt()>=3&&addressBits.getInt()<=63&&
+         (idBits.getInt()==12||idBits.getInt()==1)))
       return reject("AutoCounter binding needs the supported local control transport");
     for(auto name:{"aw","ar"}) {
       auto channel=axi.getElement(name);auto token=channel?dyn_cast<BundleType>(channel->type):BundleType();
       auto bits=token?token.getElement("bits"):std::nullopt;auto payload=bits?dyn_cast<BundleType>(bits->type):BundleType();
       auto addr=payload?payload.getElement("addr"):std::nullopt;auto id=payload?payload.getElement("id"):std::nullopt;
-      if(!addr||addr->type!=UIntType::get(ctx,addressBits.getInt())||!id||id->type!=UIntType::get(ctx,12))
+      if(!addr||addr->type!=UIntType::get(ctx,addressBits.getInt())||!id||id->type!=UIntType::get(ctx,idBits.getInt()))
         return reject("AutoCounter binding local control address/ID width mismatch");
     }
     bool instantiated=false;circuit.walk([&](InstanceOp i){instantiated|=i.getModuleName()==host.getName();});
@@ -183,7 +186,7 @@ LogicalResult goldengate::bindAutoCounterBridgeHosts(CircuitOp circuit,
       return b.getStringAttr(newPrefix+suffix);
     }
     if(auto a=dyn_cast<ArrayAttr>(attr)){SmallVector<Attribute> result;for(auto v:a)result.push_back(retarget(v));return b.getArrayAttr(result);}
-    if(auto d=dyn_cast<DictionaryAttr>(attr)){NamedAttrList result;for(auto v:d)result.set(v.getName(),retarget(v.getValue()));return result.getDictionary(ctx);}
+    if(auto d=dyn_cast<DictionaryAttr>(attr)){NamedAttrList result;for(auto v:d)result.set(v.getName(),isRetainedAnnotationLiteral(v.getName().getValue())?v.getValue():retarget(v.getValue()));return result.getDictionary(ctx);}
     return attr;
   };
   SmallVector<Attribute> annotations;for(auto attr:raw)annotations.push_back(retarget(attr));
@@ -237,6 +240,7 @@ LogicalResult collectCSVHeaderWidgets(CircuitOp circuit, ArrayRef<FModuleOp> hos
     auto bankName=info?info.getAs<StringAttr>("bankModule"):StringAttr();
     auto mcr=info?info.getAs<StringAttr>("mcrModule"):StringAttr();
     auto addressBits=info?info.getAs<IntegerAttr>("addressBits"):IntegerAttr();
+    auto idBits=info?info.getAs<IntegerAttr>("idBits"):IntegerAttr();
     auto name=row?row.getAs<StringAttr>("widgetName"):StringAttr();
     auto control=row?row.getAs<StringAttr>("controlPort"):StringAttr();
     auto clock=row?row.getAs<DictionaryAttr>("clockInfo"):DictionaryAttr();
@@ -244,7 +248,8 @@ LogicalResult collectCSVHeaderWidgets(CircuitOp circuit, ArrayRef<FModuleOp> hos
        !name||name.getValue()!="AutoCounterBridgeModule_"+std::to_string(i)||!names.insert(name.getValue()).second||
        !control||control.getValue()!="autocounter_"+std::to_string(i)+"_ctrl"||
        !textIs(key,"class","midas.widgets.AutoCounterParameters")||!bankName||!mcr||!addressBits||
-       (addressBits.getInt()!=25&&addressBits.getInt()!=32))
+       !idBits||!(addressBits.getInt()>=3&&addressBits.getInt()<=63&&
+         (idBits.getInt()==12||idBits.getInt()==1)))
       return reject("AutoCounter catalog host identity, order or control width mismatch");
     unsigned instances=0;InstanceOp bound;
     for(auto instance:wrapper.getOps<InstanceOp>())if(instance.getModuleName()==host.getName()&&instance.getName()==name){++instances;bound=instance;}

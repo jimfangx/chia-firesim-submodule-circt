@@ -1,3 +1,4 @@
+#include "CPUStreamGeometryFixture.h"
 // See LICENSE for license details.
 #include "goldengate/TracerVTokenEngine.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -71,8 +72,8 @@ struct Interpreter {
   APInt output(unsigned i) { return eval(drivers.at(key(arg(i)))); }
   void edge() { state = eval(counter.getResetSignal()).isZero() ? eval(drivers.at(key(counter.getResult()))).getZExtValue() : eval(counter.getResetValue()).getZExtValue(); }
 };
-void behavior(MLIRContext &context) {
-  auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void behavior(MLIRContext &context, unsigned idBits=16) {
+  auto root = fixture(context);setCPUStreamTestIDBits(root,idBits); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addCPUStreamRead(c, error)), error); require(succeeded(verify(*root)), "IR invalid");
   Interpreter sim(named(c, "GGCPUStreamRead")); std::mt19937_64 rng(161); unsigned cases = 0, transfers = 0;
   auto sample = [&](unsigned beats, unsigned len, bool reset, bool ar, bool ready, bool valid, uint64_t addr, unsigned size) {
@@ -137,7 +138,7 @@ void mapping(MLIRContext &context) {
   }
 }
 void rejection(MLIRContext &context) {
-  for (unsigned bad = 0; bad < 8; ++bad) {
+  for (unsigned bad = 0; bad < 11; ++bad) {
     auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); auto top = named(c, "GGTracerVStreamQueueWrapper"); OpBuilder b(&context);
     if (bad == 0) c.setName("WrongTop"); if (bad == 1) c->removeAttr("rawAnnotations");
     if (bad >= 2 && bad <= 4) {
@@ -145,7 +146,10 @@ void rejection(MLIRContext &context) {
       names[bad == 2 ? 2 : bad == 3 ? 3 : 4] = b.getStringAttr(bad == 4 ? "cpu_stream_ar_valid" : "WrongPort"); top.setPortNames(names);
     }
     if (bad == 5) { b.setInsertionPointToStart(top.getBodyBlock()); b.create<InstanceOp>(c.getLoc(), top, "used"); }
-    if (bad >= 6) { b.setInsertionPointToEnd(c.getBodyBlock()); b.create<FModuleOp>(c.getLoc(), b.getStringAttr(bad == 6 ? "GGCPUStreamRead" : "GGCPUStreamReadWrapper"), top.getConventionAttr(), ArrayRef<PortInfo>{}); }
+    if (bad >= 6 && bad <= 7) { b.setInsertionPointToEnd(c.getBodyBlock()); b.create<FModuleOp>(c.getLoc(), b.getStringAttr(bad == 6 ? "GGCPUStreamRead" : "GGCPUStreamReadWrapper"), top.getConventionAttr(), ArrayRef<PortInfo>{}); }
+    if(bad==8)c->setAttr("goldengate.cpuManagedIDBits",b.getI32IntegerAttr(0));
+    if(bad==9)c->setAttr("goldengate.cpuManagedIDBits",b.getI32IntegerAttr(33));
+    if(bad==10)c->setAttr("goldengate.cpuManagedIDBits",b.getStringAttr("6"));
     std::string before, after, error; { llvm::raw_string_ostream out(before); root->print(out); }
     require(failed(goldengate::addCPUStreamRead(c, error)), "invalid boundary accepted");
     { llvm::raw_string_ostream out(after); root->print(out); } require(before == after, "rejection mutated IR");
@@ -153,6 +157,6 @@ void rejection(MLIRContext &context) {
 }
 }
 int main() {
-  try { MLIRContext context; context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>(); behavior(context); mapping(context); rejection(context); return 0; }
+  try { MLIRContext context; context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>(); behavior(context,4); behavior(context,6); behavior(context); mapping(context); rejection(context); return 0; }
   catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

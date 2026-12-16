@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "FASEDGeometryFixture.h"
 #include "goldengate/FASEDLLCMSHRTable.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -83,9 +84,10 @@ struct Model {
  unsigned next()const{for(unsigned i=0;i<8;++i)if(free(i))return i;return 7;}
  bool collision(unsigned set)const{for(unsigned i=0;i<8;++i)if(valid(i)&&entries[i][0]==set)return true;return false;}
 };
-void behavior(MLIRContext &ctx,llvm::StringRef output){
+void behavior(MLIRContext &ctx,llvm::StringRef output,unsigned addrBits=35){
  auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
  auto circuit=*root->getOps<CircuitOp>().begin();auto top=*circuit.getOps<FModuleOp>().begin();auto original=print(top);
+ setFASEDTestAddressWidth(circuit,addrBits);
  FModuleOp helper;std::string error;require(succeeded(goldengate::materializeFASEDLLCMSHRTable(circuit,helper,error)),error);
  require(succeeded(verify(*root)),"invalid MSHR IR");require(original==print(top),"preexisting module changed");require(helper.getNumPorts()==28,"MSHR interface differs");
  Interpreter sim(helper);Model model;std::mt19937_64 rng(0x11c8e57);unsigned cases=0,full=0,alias=0,priority=0,stalledReset=0,disabledBusy=0,assertionFailures=0;
@@ -111,7 +113,7 @@ void behavior(MLIRContext &ctx,llvm::StringRef output){
   }
   sim.edge();++cases;
  };
- auto directed=[&](bool reset,bool fire,unsigned active,bool allocate,bool cr,unsigned cri,bool cw,unsigned cwi){sample(reset,fire,active,allocate,23,11,197,true,(uint64_t(1)<<34)|0x1007,true,true,cr,cri,cw,cwi,23,24);};
+ auto directed=[&](bool reset,bool fire,unsigned active,bool allocate,bool cr,unsigned cri,bool cw,unsigned cwi){sample(reset,fire,active,allocate,23,11,197,true,(uint64_t(1)<<(addrBits-1))|0x1007,true,true,cr,cri,cw,cwi,23,24);};
  directed(true,true,8,false,false,0,false,0);
  for(unsigned i=0;i<8;++i)directed(false,true,8,true,false,0,false,0);
  require(!model.available()&&model.next()==7&&model.count()==8,"full table boundary differs");
@@ -123,11 +125,11 @@ void behavior(MLIRContext &ctx,llvm::StringRef output){
  // Payload allocation remains live on reset; flight flags reset, enabled resets
  // true, and the subsequent nonreset target edge applies the runtime limit.
  directed(true,false,0,true,false,0,false,0);
- sample(true,true,0,true,1207,5,117,false,(uint64_t(1)<<33)|99,true,true,false,0,false,0,1207,23);require(model.available()&&model.entries[0][1]==5&&model.entries[0][2]==117,"reset payload/allocation semantics differ");
+ sample(true,true,0,true,1207,5,117,false,(uint64_t(1)<<(addrBits-2))|99,true,true,false,0,false,0,1207,23);require(model.available()&&model.entries[0][1]==5&&model.entries[0][2]==117,"reset payload/allocation semantics differ");
  directed(false,true,0,false,false,0,false,0);require(!model.available()&&model.next()==7,"zero-active boundary differs");
  for(unsigned i=0;i<24000;++i){
   unsigned set=rng()%4096,readSet=rng()%2?set:23,writeSet=rng()%2?set:23;
-  sample(rng()%173==0,rng()%5!=0,rng()%16,rng()%2,set,rng()%16,rng()%256,rng()%2,rng()&((uint64_t(1)<<35)-1),rng()%2,rng()%2,rng()%2,rng()%16,rng()%2,rng()%16,readSet,writeSet);
+  sample(rng()%173==0,rng()%5!=0,rng()%16,rng()%2,set,rng()%16,rng()%256,rng()%2,rng()&((uint64_t(1)<<addrBits)-1),rng()%2,rng()%2,rng()%2,rng()%16,rng()%2,rng()%16,readSet,writeSet);
  }
  require(full&&alias&&priority&&stalledReset&&disabledBusy&&assertionFailures,"missing MSHR boundary coverage");
  auto unchanged=print(root->getOperation());FModuleOp sentinel=top;require(failed(goldengate::materializeFASEDLLCMSHRTable(circuit,sentinel,error)),"duplicate accepted");require(sentinel==top&&unchanged==print(root->getOperation()),"duplicate rejection mutated IR/result");
@@ -135,4 +137,4 @@ void behavior(MLIRContext &ctx,llvm::StringRef output){
  llvm::outs()<<"FASED LLC MSHRs: "<<cases<<" transitions; "<<full<<" full cycles; "<<alias<<" alias IDs; "<<priority<<" allocation/completion overlaps; "<<stalledReset<<" stalled resets; registered enables, independent completion flags, collision masks and reset-time metadata writes pass\n";
 }
 }
-int main(int argc,char **argv){try{require(argc<=2,"usage: goldengate-fased-llc-mshr-table-test [helper.mlir]");MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();behavior(ctx,argc==2?argv[1]:"");return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}}
+int main(int argc,char **argv){try{require(argc<=2,"usage: goldengate-fased-llc-mshr-table-test [helper.mlir]");MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();if(argc==2)behavior(ctx,argv[1]);else for(unsigned addrBits:{32u,33u,35u,40u})behavior(ctx,"",addrBits);return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}}

@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "HostMemoryGeometryFixture.h"
 #include "goldengate/FPGATopShell.h"
 #include "llvm/ADT/APSInt.h"
 #include "goldengate/F1Shim.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <set>
 #include <stdexcept>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -24,10 +26,17 @@ void require(bool v,StringRef s){if(!v)throw std::runtime_error(s.str());}
 std::string dump(Operation *m){std::string s;llvm::raw_string_ostream os(s);m->print(os,OpPrintingFlags().useLocalScope());return s;}
 FModuleOp top(CircuitOp c,StringRef n){for(auto m:c.getOps<FModuleOp>())if(m.getName()==n)return m;throw std::runtime_error("missing module");}
 void replace(std::string &s,StringRef from,StringRef to){auto i=s.find(from.str());require(i!=std::string::npos,"replacement not found");s.replace(i,from.size(),to.str());}
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,unsigned mode=0) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,unsigned mode=0,unsigned cpuIDBits=16) {
   // Exact recorded U250 ctrl/mem/CPU port contracts; representative private
   // scalar, bundle and clock diagnostics. No SFC implementation logic.
   std::string source=R"mlir(module { firrtl.circuit "GGCPUStreamPlatformWrapper" { firrtl.module @GGCPUStreamPlatformWrapper(in %hostClock: !firrtl.clock, in %hostReset: !firrtl.uint<1>, out %ep_clock: !firrtl.clock, out %fased_pending_reads: !firrtl.bundle<value: uint<4>, full: uint<1>>, in %ctrl: !firrtl.bundle<aw: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<addr: uint<25>, len: uint<8>, size: uint<3>, burst: uint<2>, lock: uint<1>, cache: uint<4>, prot: uint<3>, qos: uint<4>, region: uint<4>, id: uint<12>, user: uint<1>>>, w: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<data: uint<32>, last: uint<1>, id: uint<12>, strb: uint<4>, user: uint<1>>>, b flip: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<resp: uint<2>, id: uint<12>, user: uint<1>>>, ar: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<addr: uint<25>, len: uint<8>, size: uint<3>, burst: uint<2>, lock: uint<1>, cache: uint<4>, prot: uint<3>, qos: uint<4>, region: uint<4>, id: uint<12>, user: uint<1>>>, r flip: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<resp: uint<2>, data: uint<32>, last: uint<1>, id: uint<12>, user: uint<1>>>>, out %mem_0: !firrtl.bundle<aw: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, qos: uint<4>, prot: uint<3>, cache: uint<4>, lock: uint<1>, burst: uint<2>, size: uint<3>, len: uint<8>, addr: uint<34>>>, w: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<strb: uint<8>, last: uint<1>, data: uint<64>>>, b flip: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, resp: uint<2>>>, ar: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, qos: uint<4>, prot: uint<3>, cache: uint<4>, lock: uint<1>, burst: uint<2>, size: uint<3>, len: uint<8>, addr: uint<34>>>, r flip: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, last: uint<1>, data: uint<64>, resp: uint<2>>>>, in %cpu_managed_axi4: !firrtl.bundle<aw: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, addr: uint<64>, len: uint<8>, size: uint<3>, burst: uint<2>, lock: uint<1>, cache: uint<4>, prot: uint<3>, qos: uint<4>>>, w: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<data: uint<512>, strb: uint<64>, last: uint<1>>>, b flip: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, resp: uint<2>>>, ar: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, addr: uint<64>, len: uint<8>, size: uint<3>, burst: uint<2>, lock: uint<1>, cache: uint<4>, prot: uint<3>, qos: uint<4>>>, r flip: bundle<ready flip: uint<1>, valid: uint<1>, bits: bundle<id: uint<16>, data: uint<512>, resp: uint<2>, last: uint<1>>>>, out %ctrl_diagnostic: !firrtl.uint<4>) {} } })mlir";
+  if(cpuIDBits!=16) {
+    auto begin=source.find("in %cpu_managed_axi4:"),end=source.find(", out %ctrl_diagnostic:",begin);
+    require(begin!=std::string::npos && end!=std::string::npos,"missing CPU fixture contract");
+    auto cpu=source.substr(begin,end-begin);
+    while(cpu.find("uint<16>")!=std::string::npos)replace(cpu,"uint<16>","uint<"+std::to_string(cpuIDBits)+">");
+    source.replace(begin,end-begin,cpu);
+  }
   if(mode==1)replace(source,"out %ctrl_diagnostic","in %ctrl_diagnostic");
   if(mode==2)replace(source,"ctrl_diagnostic","unknown_output");
   if(mode==3)replace(source,"in %hostClock: !firrtl.clock","in %hostClock: !firrtl.uint<1>");
@@ -59,16 +68,21 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,unsigned mode=0) {
   }
   return root;
 }
-void checkShim(CircuitOp c,unsigned oldAnnotations, bool isF2=false) {
+void checkShim(CircuitOp c,unsigned oldAnnotations, bool isF2=false,
+               StringRef preLinkPath="firesim_top", StringRef postLinkPath="") {
   auto shim=top(c,"F1Shim");
+  auto qsfp=c->getAttrOfType<BoolAttr>("goldengate.platformHasQSFP");
+  bool hasQSFP=qsfp?qsfp.getValue():!isF2;
+  bool hasPCIM;std::string pcimError;require(succeeded(goldengate::getPlatformHasPCIM(c,isF2,hasPCIM,pcimError)),pcimError);
   require(c.getName() == "F1Shim" &&
               shim.getNumPorts() ==
-                  (isF2 ? (goldengate::hasF2PCIM(c) ? 6u : 5u) : 8u),
+                  (5u+(hasQSFP?3u:0u)+(hasPCIM?1u:0u)),
           "shim schema");
-  if (isF2) {
+  if(!hasQSFP)for(auto p:shim.getPorts())require(!p.name.getValue().starts_with("io_qsfp"),"unexpected physical QSFP");
+  if (isF2 || hasPCIM) {
     unsigned pcim=0;
     for (auto p:shim.getPorts()) {
-      require(!p.name.getValue().starts_with("io_qsfp"),"F2 exposed physical QSFP");
+      if(isF2)require(!p.name.getValue().starts_with("io_qsfp"),"F2 exposed physical QSFP");
       if (p.name.getValue()!="io_pcim") continue;
       ++pcim;
       auto channels=cast<BundleType>(p.type);
@@ -82,7 +96,7 @@ void checkShim(CircuitOp c,unsigned oldAnnotations, bool isF2=false) {
           require(cast<UIntType>(bits.getElement("data")->type).getWidth()==512,"F2 physical PCIM data width");
       }
     }
-    require(pcim == unsigned(goldengate::hasF2PCIM(c)),
+    require(pcim == unsigned(hasPCIM),
             "F2 physical PCIM count");
     unsigned invalids=0, inactive=0;
     shim.walk([&](InvalidValueOp){++invalids;});
@@ -92,8 +106,8 @@ void checkShim(CircuitOp c,unsigned oldAnnotations, bool isF2=false) {
       auto zero=c.getSrc().getDefiningOp<ConstantOp>();
       if(zero && zero.getValue().isZero())++inactive;
     });
-    require(invalids == (goldengate::hasF2PCIM(c) ? 3u : 0u) &&
-                inactive == (goldengate::hasF2PCIM(c) ? 5u : 0u),
+    require(invalids == (hasPCIM ? 3u : 0u) &&
+                inactive == (hasPCIM ? 5u : 0u),
             "inactive F2 PCIM requests and responses");
   }
   unsigned regs=0;
@@ -111,18 +125,20 @@ void checkShim(CircuitOp c,unsigned oldAnnotations, bool isF2=false) {
           output.getAs<StringAttr>("fileSuffix").getValue()==".defines.vh"&&!output.get("target"),"DDR output annotation schema");
   auto paths=cast<DictionaryAttr>(ann[ann.size()-1]);
   require(paths.getAs<StringAttr>("class").getValue()==goldengate::AnnotationClasses::XDCPaths&&
-          paths.getAs<StringAttr>("preLinkPath").getValue()=="firesim_top"&&
-          paths.getAs<StringAttr>("postLinkPath").getValue()==(isF2?"WRAPPER/CL/firesim_top":"firesim_top"),"platform XDC paths");
+          paths.getAs<StringAttr>("preLinkPath").getValue()==preLinkPath&&
+          paths.getAs<StringAttr>("postLinkPath").getValue()==(postLinkPath.empty() ?
+              (isF2?"WRAPPER/CL/firesim_top":"firesim_top") : postLinkPath),"platform XDC paths");
   unsigned sources=0;for(auto a:ann){auto d=cast<DictionaryAttr>(a);if(d.getAs<StringAttr>("class").getValue()==goldengate::AnnotationClasses::HostClockSource){require(d.getAs<StringAttr>("target").getValue()=="~F1Shim|FPGATop>clock","retained host clock identity");++sources;}}
   require(sources==1,"host source count");
 }
-void applyShim(CircuitOp c, bool isF2=false) {
+void applyShim(CircuitOp c, bool isF2=false,
+               StringRef preLinkPath="firesim_top", StringRef postLinkPath="") {
   std::string error;
   std::map<std::string,std::string> bodies;for(auto m:c.getOps<FModuleOp>())bodies[m.getName().str()]=dump(m);
   auto count=c->getAttrOfType<ArrayAttr>("rawAnnotations").size();
-  require(succeeded(goldengate::assembleF1Shim(c,error,isF2)),error);
+  require(succeeded(goldengate::assembleF1Shim(c,error,isF2,preLinkPath,postLinkPath)),error);
   require(succeeded(verify(c)),"invalid shim IR");
-  checkShim(c,count,isF2);
+  checkShim(c,count,isF2,preLinkPath,postLinkPath);
   for(auto [n,s]:bodies)require(dump(top(c,n))==s,"retained body changed");
 }
 void emitCollateral(CircuitOp c,StringRef boundary) {
@@ -208,6 +224,116 @@ int main(int argc,char **argv) {
     }
     auto make=[&](){auto r=fixture(ctx);auto c=*r->getOps<CircuitOp>().begin();require(succeeded(goldengate::assembleFPGATopShell(c,error)),error);return r;};
     auto root=make();auto c=*root->getOps<CircuitOp>().begin();applyShim(c);
+    auto ec2f1=fixture(ctx);auto f1c=*ec2f1->getOps<CircuitOp>().begin();OpBuilder f1b(&ctx);
+    f1c->setAttr("goldengate.hostMemoryChannels",f1b.getI32IntegerAttr(4));
+    f1c->setAttr("goldengate.hostMemoryConnectedChannels",f1b.getI32IntegerAttr(1));
+    f1c->setAttr("goldengate.hostMemoryChannelAddressBits",f1b.getI32IntegerAttr(34));
+    f1c->setAttr("goldengate.platformHasQSFP",f1b.getBoolAttr(false));
+    f1c->setAttr("goldengate.platformHasPCIM",f1b.getBoolAttr(true));
+    require(succeeded(goldengate::assembleFPGATopShell(f1c,error)),error);
+    applyShim(f1c,false,"firesim_top","WRAPPER_INST/CL/firesim_top");
+    for(auto p:top(f1c,"F1Shim").getPorts())if(p.name=="io_slave")
+      require(cast<FVectorType>(p.type).getNumElements()==4,"F1 physical DDR count");
+    for(auto bad:SmallVector<Attribute>{f1b.getStringAttr("true"),f1b.getI32IntegerAttr(1),f1b.getUnitAttr()}) {
+      auto test=make();auto tc=*test->getOps<CircuitOp>().begin();tc->setAttr("goldengate.platformHasPCIM",bad);
+      auto before=dump(*test);
+      require(failed(goldengate::assembleF1Shim(tc,error))&&!error.empty()&&before==dump(*test),"malformed physical PCIM flag accepted or mutated IR");
+    }
+    auto corigine=fixture(ctx);setHostMemoryTestBits(corigine,33);
+    auto corigineCircuit=*corigine->getOps<CircuitOp>().begin();
+    require(succeeded(goldengate::assembleFPGATopShell(corigineCircuit,error)),error);
+    applyShim(corigineCircuit);
+    BundleType mem;
+    for(auto p:top(corigineCircuit,"F1Shim").getPorts())
+      if(p.name.getValue()=="io_slave")mem=cast<BundleType>(cast<FVectorType>(p.type).getElementType());
+    require(bool(mem),"Corigine memory port missing");
+    for(auto name:{"aw","ar"}) {
+      auto bits=cast<BundleType>(cast<BundleType>(mem.getElement(name)->type).getElement("bits")->type);
+      require(cast<UIntType>(bits.getElement("addr")->type).getWidth()==33,"Corigine physical address width");
+    }
+    auto v80=fixture(ctx,0,6);setHostMemoryTestBits(v80,35);
+    auto v80c=*v80->getOps<CircuitOp>().begin();OpBuilder vb(&ctx);
+    v80c->setAttr("goldengate.cpuManagedIDBits",vb.getI32IntegerAttr(6));
+    v80c->setAttr("goldengate.platformHasQSFP",vb.getBoolAttr(false));
+    require(succeeded(goldengate::assembleFPGATopShell(v80c,error)),error);applyShim(v80c);
+    for(auto p:top(v80c,"F1Shim").getPorts())if(p.name.getValue()=="io_pcis") {
+      auto channels=cast<BundleType>(p.type);
+      for(auto name:{"aw","ar","w","b","r"}) {
+        auto bits=cast<BundleType>(cast<BundleType>(channels.getElement(name)->type).getElement("bits")->type);
+        require(cast<UIntType>(bits.getElement("id")->type).getWidth()==6,"V80 physical PCIS ID width");
+      }
+    }
+    for(unsigned connected:{1u,2u}) {
+      auto vcu=fixture(ctx,0,4);setHostMemoryTestBits(vcu,31);
+      auto text=dump(*vcu);
+      while(text.find("uint<16>")!=std::string::npos)replace(text,"uint<16>","uint<6>");
+      vcu=parseSourceString<ModuleOp>(text,&ctx);require(bool(vcu),"VCU118 fixture parse");
+      auto vc=*vcu->getOps<CircuitOp>().begin();OpBuilder b(&ctx);auto loc=vc.getLoc();
+      vc->setAttr("goldengate.hostMemoryAddressBits",b.getI32IntegerAttr(connected==1?31:32));
+      vc->setAttr("goldengate.hostMemoryChannels",b.getI32IntegerAttr(2));
+      vc->setAttr("goldengate.hostMemoryConnectedChannels",b.getI32IntegerAttr(connected));
+      vc->setAttr("goldengate.hostMemoryChannelAddressBits",b.getI32IntegerAttr(31));
+      vc->setAttr("goldengate.hostMemoryIDBits",b.getI32IntegerAttr(6));
+      vc->setAttr("goldengate.cpuManagedIDBits",b.getI32IntegerAttr(4));
+      vc->setAttr("goldengate.platformHasQSFP",b.getBoolAttr(false));
+      if(connected==2) {
+        auto boundary=top(vc,"GGCPUStreamPlatformWrapper"),child=top(vc,"GGHostMemoryPlatformWrapper");
+        auto addMemory=[&](FModuleOp m) {
+          auto info=m.getPorts()[0];for(auto p:m.getPorts())if(p.name=="mem_0")info=p;
+          info.name=b.getStringAttr("mem_1");m.insertPorts({{m.getNumPorts(),info}});
+        };
+        InstanceOp prior;for(auto i:boundary.getOps<InstanceOp>())if(i.getName()=="sim")prior=i;
+        addMemory(child);addMemory(boundary);b.setInsertionPoint(prior);
+        auto next=b.create<InstanceOp>(loc,child,"sim");
+        for(unsigned i=0;i<prior.getNumResults();++i)prior.getResult(i).replaceAllUsesWith(next.getResult(i));
+        prior.erase();b.setInsertionPointToEnd(boundary.getBodyBlock());
+        b.create<ConnectOp>(loc,boundary.getArgument(boundary.getNumPorts()-1),next.getResult(child.getNumPorts()-1));
+      }
+      require(succeeded(verify(*vcu)),"VCU118 source platform fixture invalid");
+      require(succeeded(goldengate::assembleFPGATopShell(vc,error)),error);
+      auto platform=top(vc,"FPGATop");require(platform.getNumPorts()==6,"VCU118 must expose both physical channels and CPU");
+      if(connected==1) {
+        std::function<std::string(Value)> path=[&](Value v)->std::string {
+          if(auto f=v.getDefiningOp<SubfieldOp>())return path(f.getInput())+"."+f.getFieldName().str();
+          if(auto arg=dyn_cast<BlockArgument>(v))return platform.getPortName(arg.getArgNumber()).str();
+          return "other";
+        };
+        std::set<std::string> ties;
+        for(auto conn:platform.getOps<StrictConnectOp>()) {
+          auto zero=conn.getSrc().getDefiningOp<ConstantOp>();
+          if(path(conn.getDest()).find("mem_1.")==0) {
+            require(zero&&zero.getValue().isZero(),"unused VCU118 channel must not assert request valid or response ready");ties.insert(path(conn.getDest()));
+          }
+        }
+        require(ties==std::set<std::string>{"mem_1.aw.valid","mem_1.w.valid","mem_1.ar.valid","mem_1.b.ready","mem_1.r.ready"},"unused memory channel tie-off contract");
+        require(llvm::range_size(platform.getOps<InvalidValueOp>())==3,"unused channel request payloads must retain DontCare");
+      }
+      require(succeeded(goldengate::assembleF1Shim(vc,error,false,"partition/firesim_top","partition_wrapper/partition/firesim_top")),error);
+      require(succeeded(verify(*vcu)),"VCU118 two-channel shim IR invalid");
+      bool defines=false;
+      for(auto a:vc->getAttrOfType<ArrayAttr>("rawAnnotations"))if(auto row=dyn_cast<DictionaryAttr>(a))
+        if(auto suffix=row.getAs<StringAttr>("fileSuffix");suffix&&suffix.getValue()==".defines.vh") {
+          auto body=row.getAs<StringAttr>("body").getValue();
+          require(body.contains("USE_DDR_CHANNEL_A "+std::to_string(connected==2?1:0))&&body.contains("USE_DDR_CHANNEL_B 0")&&body.contains("USE_DDR_CHANNEL_D 0"),"DDR defines must follow connected channels, not physical ports");defines=true;
+        }
+      require(defines,"VCU118 DDR define annotation missing");
+      auto shim=top(vc,"F1Shim");
+      for(auto p:shim.getPorts()) {
+        require(!p.name.getValue().starts_with("io_qsfp"),"VCU118 must omit physical QSFP");
+        if(p.name=="io_slave") {
+          auto channels=cast<FVectorType>(p.type);require(channels.getNumElements()==2,"VCU118 shim lost physical channel");
+          auto mem=cast<BundleType>(channels.getElementType());
+          for(auto ch:{"aw","ar"}) {
+            auto bits=cast<BundleType>(cast<BundleType>(mem.getElement(ch)->type).getElement("bits")->type);
+            require(cast<UIntType>(bits.getElement("addr")->type).getWidth()==31&&cast<UIntType>(bits.getElement("id")->type).getWidth()==6,"VCU118 physical memory geometry");
+          }
+        }
+      }
+    }
+    llvm::outs()<<"VCU118: one/two connected channels retain both31-bit/6-ID physical ports,4-bit CPU IDs and exact inactive-channel tie-offs\n";
+    auto wrappedAlveo=make();auto wrappedCircuit=*wrappedAlveo->getOps<CircuitOp>().begin();
+    applyShim(wrappedCircuit,false,"design_1_i/firesim_wrapper_0/inst/firesim_top",
+              "design_1_i/firesim_wrapper_0/inst/firesim_top");
     auto f2=fixture(ctx);
     auto f2text=dump(*f2);
     while(f2text.find("uint<25>")!=std::string::npos) replace(f2text,"uint<25>","uint<32>");
@@ -262,6 +388,40 @@ int main(int argc,char **argv) {
         if(value && value.getValue().isZero()) ++zeros;
       }
       require(zeros>=14,"no-stream PCIS response and ready outputs are not tied off");
+    }
+    for(unsigned physical:{1u,2u,4u})for(bool cpu:{false,true}) {
+      // A source FPGATop with no DRAM allocation has no logical mem ports.
+      // The shim must retain and tie off every physical channel independently.
+      OwningOpRef<ModuleOp> memoryless(ModuleOp::create(UnknownLoc::get(&ctx)));
+      OpBuilder b(&ctx);b.setInsertionPointToStart(memoryless->getBody());
+      auto nc=b.create<CircuitOp>(memoryless->getLoc(),b.getStringAttr("FPGATop"));
+      b.setInsertionPointToStart(nc.getBodyBlock());SmallVector<PortInfo> ports;
+      for(auto p:top(c,"FPGATop").getPorts())
+        if(!p.name.getValue().starts_with("mem_")&&(cpu||p.name!="cpu_managed_axi4"))ports.push_back(p);
+      b.create<FModuleOp>(nc.getLoc(),b.getStringAttr("FPGATop"),
+          ConventionAttr::get(&ctx,Convention::Internal),ports);
+      nc->setAttr("goldengate.hostMemoryEnabled",b.getBoolAttr(false));
+      nc->setAttr("goldengate.hostMemoryChannels",b.getI32IntegerAttr(physical));
+      nc->setAttr("goldengate.hostMemoryConnectedChannels",b.getI32IntegerAttr(0));
+      nc->setAttr("rawAnnotations",b.getArrayAttr({b.getDictionaryAttr({
+          b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::HostClockSource)),
+          b.getNamedAttr("target",b.getStringAttr("~FPGATop|FPGATop>clock"))})}));
+      require(succeeded(goldengate::assembleF1Shim(nc,error)),error);
+      require(succeeded(verify(*memoryless)),"invalid memoryless shim");
+      auto shim=top(nc,"F1Shim");unsigned physicalPort=0,zeroHandshake=0;
+      for(unsigned i=0;i<shim.getNumPorts();++i)if(shim.getPortName(i)=="io_slave") {
+        auto vector=dyn_cast<FVectorType>(shim.getPortType(i));
+        require(vector&&vector.getNumElements()==physical,"memoryless physical channel count changed");physicalPort=i;
+      }
+      for(auto connect:shim.getOps<StrictConnectOp>()) {
+        auto field=connect.getDest().getDefiningOp<SubfieldOp>();
+        auto channel=field?field.getInput().getDefiningOp<SubfieldOp>():SubfieldOp();
+        auto element=channel?channel.getInput().getDefiningOp<SubindexOp>():SubindexOp();
+        if(!element||element.getInput()!=shim.getArgument(physicalPort))continue;
+        auto zero=connect.getSrc().getDefiningOp<ConstantOp>();
+        require(zero&&zero.getValue().isZero(),"memoryless physical handshake is active");++zeroHandshake;
+      }
+      require(zeroHandshake==5*physical,"memoryless physical handshakes are incomplete");
     }
     auto before=dump(*root);require(failed(goldengate::assembleF1Shim(c,error)),"repeat accepted");require(before==dump(*root),"repeat changed IR");
     llvm::outs()<<"U250 F1Shim, two 12-bit host counters, retained bodies/clock identity; 12 atomic rejections\n";

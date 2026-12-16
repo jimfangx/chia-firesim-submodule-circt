@@ -19,7 +19,23 @@ add_executable(goldengate-circt
   lib/Support/NICHeader.cpp
   lib/Analysis/BridgeClockInfo.cpp
   lib/Support/TracerVHeader.cpp
+  lib/Support/CospikeHeader.cpp
+  lib/Support/CospikeDriverHeader.cpp
+  lib/Support/CospikeValidation.cpp
+  lib/Support/FPGAManagedCospikeHeader.cpp
+  lib/Transforms/CospikeTokenEngine.cpp
+  lib/Transforms/CospikeBoundary.cpp
+  lib/Transforms/CospikeStreamQueue.cpp
+  lib/Transforms/CospikeEmptyControl.cpp
+  lib/Transforms/CospikeControlBinding.cpp
+  lib/Transforms/CospikeControlAttachment.cpp
+  lib/Transforms/CTCBridge.cpp
   lib/Support/PrintBridgeHeader.cpp
+  lib/Support/FPGAManagedPrintHeader.cpp
+  lib/Support/FPGAManagedTracerVHeader.cpp
+  lib/Support/FPGAManagedWidgetHeaders.cpp
+  lib/Support/FPGAManagedInterfaceHeader.cpp
+  lib/Support/FPGAManagedDriverHeader.cpp
   lib/Support/RocketDriverHeader.cpp
   lib/Support/CPUManagedStreamHeader.cpp
   lib/Support/FASEDHeader.cpp
@@ -36,6 +52,7 @@ add_executable(goldengate-circt
   lib/Analysis/FAMEOutputSelection.cpp
   lib/Analysis/FAMEChannelClockDomains.cpp
   lib/Analysis/CombDependencyAnalysis.cpp
+  lib/Analysis/ExternalModuleDependencies.cpp
   lib/Transforms/FAMEOutputValid.cpp
   lib/Transforms/FAMEDefaults.cpp
   lib/Transforms/FindDefaultClocks.cpp
@@ -124,7 +141,12 @@ add_executable(goldengate-circt
   lib/Transforms/HostMemoryReadResponses.cpp
   lib/Transforms/HostMemoryOutputBuffer.cpp
   lib/Transforms/HostMemoryPort.cpp
+  lib/Transforms/HostMemoryCrossbar.cpp
+  lib/Transforms/HostMemoryCrossbarAttachment.cpp
   lib/Transforms/CPUStreamPort.cpp
+  lib/Transforms/FPGAManagedTopShell.cpp
+  lib/Transforms/VitisShim.cpp
+  lib/Transforms/VitisSimulator.cpp
   lib/Transforms/FPGATopShell.cpp
   lib/Transforms/F1Shim.cpp
   lib/Transforms/XilinxHostSpecialization.cpp
@@ -145,9 +167,11 @@ add_executable(goldengate-circt
   lib/Transforms/FASEDLLCMetadata.cpp
   lib/Transforms/FASEDLLCMSHRTable.cpp
   lib/Transforms/FASEDLLCModel.cpp
+  lib/Transforms/FASEDBankedLLCModel.cpp
   lib/Transforms/FASEDAXI4Releaser.cpp
   lib/Transforms/FASEDTimingMonitor.cpp
   lib/Transforms/FASEDFRFCFSTimingModel.cpp
+  lib/Transforms/FASEDLatencyPipeTimingModel.cpp
   lib/Transforms/FASEDFRFCFSBridge.cpp
   lib/Transforms/FASEDFRFCFSMMIO.cpp
   lib/Transforms/FASEDFRFCFSBridgeMMIO.cpp
@@ -164,6 +188,7 @@ add_executable(goldengate-circt
   lib/Transforms/FASEDFunctionalModelRegister.cpp
   lib/Transforms/FASEDLatencyRegisters.cpp
   lib/Transforms/FASEDRequestLimits.cpp
+  lib/Transforms/FASEDControlBanks.cpp
   lib/Transforms/FASEDReadAdmission.cpp
   lib/Transforms/FASEDIngressOrder.cpp
   lib/Transforms/FASEDIngressCredits.cpp
@@ -172,12 +197,14 @@ add_executable(goldengate-circt
   lib/Transforms/FASEDIngressAWQueue.cpp
   lib/Transforms/BlockDevResponseScheduler.cpp
   lib/Transforms/BlockDevTokenEngine.cpp
+  lib/Transforms/BlockDevInstances.cpp
   lib/Transforms/BlockDevRequestQueue.cpp
   lib/Transforms/BlockDevDataQueue.cpp
   lib/Transforms/BlockDevReadResponseQueue.cpp
   lib/Transforms/BlockDevMMIOBank.cpp
   lib/Transforms/BlockDevWriteAckQueue.cpp
   lib/Transforms/TSITokenEngine.cpp
+  lib/Transforms/DMIBridge.cpp
   lib/Transforms/TSIWordQueues.cpp
   lib/Transforms/NICTokenQueues.cpp
   lib/Transforms/NICPacketAdapters.cpp
@@ -188,6 +215,7 @@ add_executable(goldengate-circt
   lib/Transforms/ControlReadArbiter.cpp
   lib/Transforms/ControlWriteArbiter.cpp
   lib/Transforms/ResetPulseBridge.cpp
+  lib/Transforms/GroundTestBridge.cpp
   lib/Transforms/UARTSerialEngine.cpp
   lib/Transforms/UARTByteQueues.cpp
   lib/Transforms/UARTMMIOBank.cpp
@@ -196,6 +224,13 @@ add_executable(goldengate-circt
   lib/Transforms/TracerVTokenEngine.cpp
   lib/Transforms/TracerVTriggerConfig.cpp
   lib/Transforms/CPUStreamQueue.cpp
+  lib/Transforms/FPGAManagedStream.cpp
+  lib/Transforms/FPGAManagedStreamEngine.cpp
+  lib/Transforms/FPGAManagedStreamFabric.cpp
+  lib/Transforms/FPGAManagedBridgeCatalog.cpp
+  lib/Transforms/FPGAManagedControl.cpp
+  lib/Transforms/FPGAManagedControlRouter.cpp
+  lib/Transforms/FPGAManagedControlRouting.cpp
   lib/Transforms/TracerVStreamQueue.cpp
   lib/Transforms/CPUStreamRead.cpp
   lib/Transforms/CPUStreamCountBank.cpp
@@ -286,6 +321,13 @@ if(BUILD_TESTING)
       -DCOMPILER=$<TARGET_FILE:goldengate-circt>
       -DWORK=${CMAKE_CURRENT_BINARY_DIR}/baseline-sram-config-test
       -P ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/BaselineSRAMConfigTest.cmake)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME goldengate-single-model-donttouch
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/SingleModelDontTouchTest.py
+        --compiler $<TARGET_FILE:goldengate-circt>
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/single-model-donttouch)
+  endif()
 endif()
 if(BUILD_TESTING)
   add_executable(goldengate-bridge-promotion-test
@@ -400,6 +442,17 @@ if(BUILD_TESTING)
     CIRCTFIRRTL CIRCTFIRRTLTransforms CIRCTHW CIRCTSupport
     MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-comb-dependency COMMAND goldengate-comb-dependency-test)
+  add_executable(goldengate-external-dependency-test
+    test/Analysis/ExternalModuleDependenciesTest.cpp
+    lib/Analysis/ExternalModuleDependencies.cpp lib/Analysis/CombDependencyAnalysis.cpp)
+  target_compile_features(goldengate-external-dependency-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-external-dependency-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-external-dependency-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-external-dependency-test PRIVATE
+    CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-external-dependency
+    COMMAND goldengate-external-dependency-test ${CMAKE_CURRENT_BINARY_DIR}/external-dependency)
   add_executable(goldengate-trigger-wiring-test
     test/Transforms/TriggerWiringTest.cpp lib/Transforms/TriggerWiring.cpp
     lib/Transforms/LowerTypes.cpp lib/Support/TargetUtils.cpp)
@@ -564,6 +617,7 @@ if(BUILD_TESTING)
     lib/Transforms/ControlWriteArbiter.cpp
     lib/Transforms/ControlWriteTracker.cpp
     lib/Transforms/BlockDevTokenEngine.cpp
+  lib/Transforms/BlockDevInstances.cpp
     lib/Transforms/BlockDevRequestQueue.cpp
     lib/Transforms/BlockDevDataQueue.cpp
     lib/Transforms/BlockDevReadResponseQueue.cpp
@@ -645,6 +699,13 @@ if(BUILD_TESTING)
     --annotation-file ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/InstrumentationControl.anno.json
     --output-dir ${CMAKE_CURRENT_BINARY_DIR}/test/Transforms/InstrumentationControl
     --synthesize-instrumentation-control)
+  target_sources(goldengate-print-binding-test PRIVATE
+    lib/Transforms/FPGAManagedBridgeCatalog.cpp
+    lib/Transforms/FPGAManagedStreamEngine.cpp
+    lib/Transforms/FPGAManagedStreamFabric.cpp
+    lib/Transforms/FPGAManagedStream.cpp
+    lib/Transforms/AutoCounterBridgeBinding.cpp
+    lib/Transforms/AssertionBridgeBinding.cpp)
   target_compile_features(goldengate-print-binding-test PRIVATE cxx_std_17)
   target_compile_options(goldengate-print-binding-test PRIVATE -fno-rtti)
   target_include_directories(goldengate-print-binding-test PRIVATE
@@ -656,6 +717,8 @@ if(BUILD_TESTING)
     --f2-control ${CMAKE_CURRENT_BINARY_DIR}/print-f2-control)
   add_test(NAME goldengate-print-nested-cpu-allocation
     COMMAND goldengate-print-binding-test --nested-cpu-allocation-test)
+  add_test(NAME goldengate-fpga-bridge-catalog
+    COMMAND goldengate-print-binding-test --fpga-bridge-catalog-test)
   add_executable(goldengate-print-axi-test
     test/Transforms/PrintBridgeAXITest.cpp
     lib/Transforms/PrintBridgePayload.cpp lib/Transforms/PrintBridgeTokenStage.cpp
@@ -798,6 +861,17 @@ if(BUILD_TESTING)
     CIRCTFIRRTL CIRCTFIRRTLTransforms CIRCTHW CIRCTSupport
     MLIRParser MLIRPass MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-lower-types-targets COMMAND goldengate-lower-types-targets-test)
+  add_executable(goldengate-source-sink-wiring-test
+    test/Transforms/SourceSinkWiringTest.cpp lib/Transforms/LowerTypes.cpp
+    lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-source-sink-wiring-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-source-sink-wiring-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-source-sink-wiring-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-source-sink-wiring-test PRIVATE
+    CIRCTFIRRTL CIRCTFIRRTLTransforms CIRCTHW CIRCTSupport
+    MLIRParser MLIRPass MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-source-sink-wiring COMMAND goldengate-source-sink-wiring-test)
   add_executable(goldengate-autoila-analysis-test
     test/Analysis/AutoILAAnalysisTest.cpp lib/Analysis/AutoILAAnalysis.cpp
     lib/Support/TargetUtils.cpp)
@@ -1021,6 +1095,24 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-fased-header-test PRIVATE
     CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-fased-header COMMAND goldengate-fased-header-test)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME goldengate-fased-multi-header
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/MultiFASEDHeaderTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-header-test>
+        --cxx ${CMAKE_CXX_COMPILER}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/Inputs/MultiFASEDHeader
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-header)
+    set_tests_properties(goldengate-fased-multi-header PROPERTIES TIMEOUT 900)
+    add_test(NAME goldengate-fased-multi-ddr-header
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/MultiFASEDHeaderTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-header-test>
+        --cxx ${CMAKE_CXX_COMPILER}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/Inputs/MultiFASEDDDRHeader
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-ddr-header)
+    set_tests_properties(goldengate-fased-multi-ddr-header PROPERTIES TIMEOUT 900)
+  endif()
   add_executable(goldengate-cpu-managed-stream-header-test
     test/Support/CPUManagedStreamHeaderTest.cpp
     lib/Support/CPUManagedStreamHeader.cpp lib/Support/MetasimInterfaceHeader.cpp
@@ -1095,6 +1187,20 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-tsi-header-test PRIVATE
     CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-tsi-header COMMAND goldengate-tsi-header-test)
+  add_executable(goldengate-tsi-multi-header-test
+    test/Support/TSIMultiHeaderTest.cpp
+    lib/Support/TSIHeader.cpp lib/Support/UARTHeader.cpp lib/Support/PeekPokeHeader.cpp lib/Support/LoadMemHeader.cpp
+    lib/Support/ResetPulseHeader.cpp lib/Support/ClockBridgeHeader.cpp
+    lib/Support/SimulationMasterHeader.cpp lib/Support/MetasimInterfaceHeader.cpp
+    lib/Support/AnnotationEmission.cpp lib/Support/TargetUtils.cpp
+    lib/Transforms/TSITokenEngine.cpp lib/Transforms/TSIWordQueues.cpp lib/Transforms/TSIMMIOBank.cpp)
+  target_compile_features(goldengate-tsi-multi-header-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-tsi-multi-header-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-tsi-multi-header-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-tsi-multi-header-test PRIVATE
+    CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-tsi-multi-header COMMAND goldengate-tsi-multi-header-test)
   add_executable(goldengate-uart-header-test
     test/Support/UARTHeaderTest.cpp
     lib/Support/UARTHeader.cpp lib/Support/PeekPokeHeader.cpp lib/Support/LoadMemHeader.cpp
@@ -1204,6 +1310,23 @@ if(BUILD_TESTING)
     include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
   target_link_libraries(goldengate-simulator-rtl-test PRIVATE
     CIRCTFirtool CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  foreach(output_path absolute relative filename)
+    set(rtl_test_dir "${CMAKE_CURRENT_BINARY_DIR}/simulator-rtl-${output_path}")
+    file(MAKE_DIRECTORY "${rtl_test_dir}/nested")
+    if(output_path STREQUAL "absolute")
+      set(rtl_test_output "${rtl_test_dir}/boundary.sv")
+    elseif(output_path STREQUAL "relative")
+      set(rtl_test_output "nested/boundary.sv")
+    else()
+      set(rtl_test_output "boundary.sv")
+    endif()
+    add_test(NAME goldengate-simulator-rtl-${output_path}
+      COMMAND goldengate-simulator-rtl-test
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/SimulatorBoundary.mlir
+        ${rtl_test_output})
+    set_tests_properties(goldengate-simulator-rtl-${output_path} PROPERTIES
+      WORKING_DIRECTORY "${rtl_test_dir}")
+  endforeach()
   add_executable(goldengate-xilinx-host-specialization-test
     test/Transforms/XilinxHostSpecializationTest.cpp
     lib/Transforms/XilinxHostSpecialization.cpp
@@ -1291,6 +1414,16 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-fased-request-profile-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-fased-request-profile COMMAND goldengate-fased-request-profile-test)
+  add_executable(goldengate-fased-optional-edge-test
+    test/Transforms/FASEDOptionalEdgeTest.cpp lib/Transforms/FASEDRequestLimits.cpp)
+  target_compile_features(goldengate-fased-optional-edge-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-optional-edge-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-optional-edge-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-optional-edge-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-optional-edge COMMAND goldengate-fased-optional-edge-test
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/FASEDOptionalEdgeReference.json)
   add_executable(goldengate-fased-request-limits-test
     test/Transforms/FASEDRequestLimitsTest.cpp lib/Transforms/FASEDRequestLimits.cpp)
   target_compile_features(goldengate-fased-request-limits-test PRIVATE cxx_std_17)
@@ -1521,6 +1654,110 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-fased-token-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-fased-token COMMAND goldengate-fased-token-test)
+  add_executable(goldengate-fased-multi-token-test
+    test/Transforms/FASEDMultiTokenTest.cpp lib/Transforms/FASEDTokenEngine.cpp
+    lib/Transforms/FASEDHostOutstanding.cpp lib/Transforms/FASEDRequestLimits.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-fased-multi-token-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-multi-token-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-multi-token-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-multi-token-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-multi-token COMMAND goldengate-fased-multi-token-test)
+  add_executable(goldengate-fased-multi-ingress-test
+    test/Transforms/FASEDMultiIngressTest.cpp lib/Transforms/FASEDTokenEngine.cpp
+    lib/Transforms/FASEDHostOutstanding.cpp lib/Transforms/FASEDRequestLimits.cpp lib/Support/TargetUtils.cpp
+    lib/Transforms/FASEDIngressAWQueue.cpp lib/Transforms/FASEDIngressWQueue.cpp
+    lib/Transforms/FASEDIngressARQueue.cpp lib/Transforms/FASEDIngressCredits.cpp
+    lib/Transforms/FASEDIngressOrder.cpp lib/Transforms/FASEDIngressIssue.cpp
+    lib/Transforms/FASEDIngressDeadlock.cpp)
+  target_compile_features(goldengate-fased-multi-ingress-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-multi-ingress-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-multi-ingress-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-multi-ingress-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-multi-ingress COMMAND goldengate-fased-multi-ingress-test)
+  add_executable(goldengate-fased-multi-egress-test
+    test/Transforms/FASEDMultiEgressTest.cpp lib/Transforms/FASEDTokenEngine.cpp
+    lib/Transforms/FASEDHostOutstanding.cpp lib/Transforms/FASEDRequestLimits.cpp lib/Support/TargetUtils.cpp
+    lib/Transforms/FASEDIngressAWQueue.cpp lib/Transforms/FASEDIngressWQueue.cpp
+    lib/Transforms/FASEDIngressARQueue.cpp lib/Transforms/FASEDIngressCredits.cpp
+    lib/Transforms/FASEDIngressOrder.cpp lib/Transforms/FASEDIngressIssue.cpp
+    lib/Transforms/FASEDIngressDeadlock.cpp
+    lib/Transforms/FASEDReadBuffer.cpp lib/Transforms/FASEDReadScheduler.cpp
+    lib/Transforms/FASEDWriteEgress.cpp lib/Transforms/FASEDResponseReleaser.cpp
+    lib/Support/SimulatorRTL.cpp lib/Transforms/LowerTypes.cpp)
+  target_compile_features(goldengate-fased-multi-egress-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-multi-egress-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-multi-egress-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-multi-egress-test PRIVATE
+    CIRCTFirtool CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-multi-egress COMMAND goldengate-fased-multi-egress-test)
+  add_executable(goldengate-fased-multi-timing-test
+    test/Transforms/FASEDMultiTimingTest.cpp lib/Transforms/FASEDTokenEngine.cpp
+    lib/Transforms/FASEDHostOutstanding.cpp lib/Transforms/FASEDRequestLimits.cpp lib/Support/TargetUtils.cpp
+    lib/Transforms/FASEDIngressAWQueue.cpp lib/Transforms/FASEDIngressWQueue.cpp
+    lib/Transforms/FASEDIngressARQueue.cpp lib/Transforms/FASEDIngressCredits.cpp
+    lib/Transforms/FASEDIngressOrder.cpp lib/Transforms/FASEDIngressIssue.cpp
+    lib/Transforms/FASEDIngressDeadlock.cpp
+    lib/Transforms/FASEDReadBuffer.cpp lib/Transforms/FASEDReadScheduler.cpp
+    lib/Transforms/FASEDWriteEgress.cpp lib/Transforms/FASEDResponseReleaser.cpp
+    lib/Transforms/FASEDTimingCycle.cpp lib/Transforms/FASEDReadLatency.cpp
+    lib/Transforms/FASEDWriteLatency.cpp lib/Transforms/FASEDTimingAWQueue.cpp
+    lib/Transforms/FASEDWritePairing.cpp lib/Transforms/FASEDWriteRetirement.cpp
+    lib/Transforms/FASEDWriteAdmission.cpp lib/Transforms/FASEDReadAdmission.cpp
+    lib/Support/SimulatorRTL.cpp lib/Transforms/LowerTypes.cpp)
+  target_compile_features(goldengate-fased-multi-timing-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-multi-timing-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-multi-timing-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-multi-timing-test PRIVATE
+    CIRCTFirtool CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-multi-timing COMMAND goldengate-fased-multi-timing-test)
+  add_executable(goldengate-fased-multi-mmio-test
+    test/Transforms/FASEDMultiMMIOTest.cpp lib/Transforms/FASEDTokenEngine.cpp
+    lib/Transforms/FASEDHostOutstanding.cpp lib/Transforms/FASEDRequestLimits.cpp lib/Support/TargetUtils.cpp
+    lib/Transforms/FASEDIngressAWQueue.cpp lib/Transforms/FASEDIngressWQueue.cpp
+    lib/Transforms/FASEDIngressARQueue.cpp lib/Transforms/FASEDIngressCredits.cpp
+    lib/Transforms/FASEDIngressOrder.cpp lib/Transforms/FASEDIngressIssue.cpp
+    lib/Transforms/FASEDIngressDeadlock.cpp
+    lib/Transforms/FASEDReadBuffer.cpp lib/Transforms/FASEDReadScheduler.cpp
+    lib/Transforms/FASEDWriteEgress.cpp lib/Transforms/FASEDResponseReleaser.cpp
+    lib/Transforms/FASEDTimingCycle.cpp lib/Transforms/FASEDReadLatency.cpp
+    lib/Transforms/FASEDWriteLatency.cpp lib/Transforms/FASEDTimingAWQueue.cpp
+    lib/Transforms/FASEDWritePairing.cpp lib/Transforms/FASEDWriteRetirement.cpp
+    lib/Transforms/FASEDWriteAdmission.cpp lib/Transforms/FASEDReadAdmission.cpp
+    lib/Transforms/FASEDControlBanks.cpp lib/Transforms/FASEDFRFCFSMMIO.cpp
+    lib/Transforms/FASEDLatencyRegisters.cpp lib/Transforms/FASEDFunctionalModelRegister.cpp
+    lib/Transforms/FASEDResponseErrors.cpp lib/Transforms/FASEDStatistics.cpp
+    lib/Transforms/FASEDHistograms.cpp lib/Transforms/FASEDMMIOBank.cpp
+    lib/Transforms/ClockBridgeControl.cpp lib/Transforms/SimulationMasterControl.cpp
+    lib/Transforms/ControlAddressDecode.cpp
+    lib/Support/SimulatorRTL.cpp lib/Transforms/LowerTypes.cpp)
+  target_compile_features(goldengate-fased-multi-mmio-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-multi-mmio-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-multi-mmio-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-multi-mmio-test PRIVATE
+    CIRCTFirtool CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-multi-mmio COMMAND goldengate-fased-multi-mmio-test)
+  add_executable(goldengate-fased-multi-host-test
+    test/Transforms/FASEDMultiHostTest.cpp lib/Support/TargetUtils.cpp
+    lib/Transforms/FASEDHostMemory.cpp lib/Transforms/FASEDHostWidthAdapter.cpp
+    lib/Transforms/FASEDAddressTranslation.cpp lib/Transforms/FASEDReadDeinterleaver.cpp
+    lib/Transforms/FASEDHostMemoryBuffer.cpp
+    lib/Transforms/HostMemoryCrossbar.cpp lib/Transforms/HostMemoryCrossbarAttachment.cpp
+    lib/Support/SimulatorRTL.cpp lib/Transforms/LowerTypes.cpp)
+  target_compile_features(goldengate-fased-multi-host-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-multi-host-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-multi-host-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-multi-host-test PRIVATE
+    CIRCTFirtool CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-multi-host COMMAND goldengate-fased-multi-host-test)
+  add_test(NAME goldengate-fased-multi-crossbar-attachment COMMAND goldengate-fased-multi-host-test --xbar)
   add_executable(goldengate-blockdev-response-scheduler-test
     test/Transforms/BlockDevResponseSchedulerTest.cpp lib/Transforms/BlockDevResponseScheduler.cpp
     lib/Support/TargetUtils.cpp)
@@ -1601,6 +1838,7 @@ if(BUILD_TESTING)
   add_test(NAME goldengate-blockdev-request-queue COMMAND goldengate-blockdev-request-queue-test)
   add_executable(goldengate-blockdev-token-test
     test/Transforms/BlockDevTokenEngineTest.cpp lib/Transforms/BlockDevTokenEngine.cpp
+  lib/Transforms/BlockDevInstances.cpp
     lib/Support/TargetUtils.cpp)
   target_compile_features(goldengate-blockdev-token-test PRIVATE cxx_std_17)
   target_compile_options(goldengate-blockdev-token-test PRIVATE -fno-rtti)
@@ -1609,6 +1847,26 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-blockdev-token-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-blockdev-token COMMAND goldengate-blockdev-token-test)
+  add_executable(goldengate-dmi-binding-test
+    test/Transforms/DMIBridgeBindingTest.cpp lib/Transforms/DMIBridge.cpp
+    lib/Transforms/DMIBridgeBinding.cpp lib/Transforms/ClockBridgeControl.cpp
+    lib/Transforms/ControlAddressDecode.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-dmi-binding-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-dmi-binding-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-dmi-binding-test PRIVATE
+    include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-dmi-binding-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-dmi-binding COMMAND goldengate-dmi-binding-test)
+  add_executable(goldengate-dmi-bridge-test
+    test/Transforms/DMIBridgeTest.cpp lib/Transforms/DMIBridge.cpp)
+  target_compile_features(goldengate-dmi-bridge-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-dmi-bridge-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-dmi-bridge-test PRIVATE
+    include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-dmi-bridge-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-dmi-bridge COMMAND goldengate-dmi-bridge-test)
   add_executable(goldengate-tsi-mmio-test
     test/Transforms/TSIMMIOBankTest.cpp lib/Transforms/TSIMMIOBank.cpp
     lib/Transforms/ControlAddressDecode.cpp)
@@ -1628,6 +1886,18 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-tsi-word-queues-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-tsi-word-queues COMMAND goldengate-tsi-word-queues-test)
+  add_executable(goldengate-tsi-multi-test
+    test/Transforms/TSIMultiTest.cpp lib/Transforms/TSITokenEngine.cpp
+    lib/Transforms/TSIWordQueues.cpp lib/Transforms/TSIMMIOBank.cpp
+    lib/Transforms/ClockBridgeControl.cpp lib/Transforms/ControlAddressDecode.cpp
+    lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-tsi-multi-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-tsi-multi-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-tsi-multi-test PRIVATE
+    include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-tsi-multi-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-tsi-multi COMMAND goldengate-tsi-multi-test)
   add_executable(goldengate-tsi-token-test
     test/Transforms/TSITokenEngineTest.cpp lib/Transforms/TSITokenEngine.cpp
     lib/Support/TargetUtils.cpp)
@@ -1737,6 +2007,17 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-f1-shim-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-f1-shim COMMAND goldengate-f1-shim-test)
+  add_executable(goldengate-vitis-shim-test
+    test/Transforms/VitisShimTest.cpp lib/Transforms/VitisShim.cpp)
+  target_compile_features(goldengate-vitis-shim-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-vitis-shim-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-vitis-shim-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-vitis-shim-test PRIVATE
+    CIRCTImportFIRFile CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-vitis-shim COMMAND goldengate-vitis-shim-test
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/Inputs/VitisShim
+    ${CMAKE_CURRENT_BINARY_DIR}/vitis-shim-reference)
   add_executable(goldengate-host-memory-port-test
     test/Transforms/HostMemoryPortTest.cpp lib/Transforms/HostMemoryPort.cpp
     lib/Transforms/HostMemoryOutputBuffer.cpp)
@@ -1785,6 +2066,17 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-fased-address-translation-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-fased-address-translation COMMAND goldengate-fased-address-translation-test)
+  add_executable(goldengate-fased-read-translation-test
+    test/Transforms/FASEDReadTranslationTest.cpp
+    lib/Transforms/FASEDReadBuffer.cpp lib/Transforms/FASEDReadScheduler.cpp
+    lib/Support/SimulatorRTL.cpp lib/Transforms/LowerTypes.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-fased-read-translation-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-read-translation-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-read-translation-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-read-translation-test PRIVATE
+    CIRCTFirtool CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-read-translation COMMAND goldengate-fased-read-translation-test)
   add_executable(goldengate-simulation-master-test
     test/Transforms/SimulationMasterTest.cpp lib/Transforms/SimulationMaster.cpp
     lib/Transforms/ControlAddressDecode.cpp)
@@ -1869,6 +2161,24 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-pipe-channel-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-pipe-channel COMMAND goldengate-pipe-channel-test)
+  if(Python3_Interpreter_FOUND AND GOLDENGATE_ASSERT_FIRTOOL AND GOLDENGATE_ASSERT_VERILATOR)
+    add_test(NAME goldengate-dmi-bridge-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/DMIBridgeRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-dmi-bridge-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/dmi-bridge-source-rtl)
+    set_tests_properties(goldengate-dmi-bridge-source-rtl PROPERTIES TIMEOUT 600)
+    add_test(NAME goldengate-bridge-loopback-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/FAMEBridgeLoopbackRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-pipe-channel-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/bridge-loopback-source-rtl)
+    set_tests_properties(goldengate-bridge-loopback-source-rtl PROPERTIES TIMEOUT 600)
+  endif()
   add_executable(goldengate-pipe-fanout-test
     test/Transforms/FAMEPipeFanoutTest.cpp
     lib/Transforms/RemainingFanout.cpp
@@ -2019,6 +2329,41 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-uart-mmio-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-uart-mmio COMMAND goldengate-uart-mmio-test)
+  add_executable(goldengate-uart-multi-test
+    test/Transforms/UARTMultiTest.cpp
+    lib/Transforms/UARTSerialEngine.cpp lib/Transforms/UARTByteQueues.cpp
+    lib/Transforms/UARTMMIOBank.cpp lib/Transforms/ClockBridgeControl.cpp
+    lib/Transforms/ControlAddressDecode.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-uart-multi-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-uart-multi-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-uart-multi-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-uart-multi-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-uart-multi COMMAND goldengate-uart-multi-test)
+  add_executable(goldengate-fased-control-banks-test
+    test/Transforms/FASEDControlBanksTest.cpp lib/Transforms/FASEDControlBanks.cpp
+    lib/Transforms/FASEDLatencyRegisters.cpp lib/Transforms/FASEDRequestLimits.cpp
+    lib/Transforms/FASEDFunctionalModelRegister.cpp lib/Transforms/FASEDResponseErrors.cpp
+    lib/Transforms/FASEDStatistics.cpp lib/Transforms/FASEDHistograms.cpp
+    lib/Transforms/FASEDFRFCFSMMIO.cpp lib/Transforms/ControlAddressDecode.cpp)
+  target_compile_features(goldengate-fased-control-banks-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-control-banks-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-control-banks-test PRIVATE
+    include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-control-banks-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-control-banks COMMAND goldengate-fased-control-banks-test)
+  add_executable(goldengate-host-memory-allocation-test test/Transforms/HostMemoryAllocationTest.cpp)
+  target_compile_features(goldengate-host-memory-allocation-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-host-memory-allocation-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-host-memory-allocation-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-host-memory-allocation-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-host-memory-allocation
+    COMMAND goldengate-host-memory-allocation-test
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/HostMemoryAllocation/oracle.json)
   add_executable(goldengate-peek-poke-cycle-test
     test/Transforms/PeekPokeCycleEngineTest.cpp
     lib/Transforms/PeekPokeCycleEngine.cpp
@@ -2042,6 +2387,60 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-peek-poke-mmio-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-peek-poke-mmio COMMAND goldengate-peek-poke-mmio-test)
+  add_executable(goldengate-cospike-empty-control-test
+    test/Transforms/CospikeEmptyControlTest.cpp lib/Transforms/CospikeEmptyControl.cpp)
+  target_compile_features(goldengate-cospike-empty-control-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-cospike-empty-control-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-cospike-empty-control-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-cospike-empty-control-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-cospike-empty-control COMMAND goldengate-cospike-empty-control-test)
+  add_executable(goldengate-cospike-driver-header-test
+    test/Support/CospikeDriverHeaderTest.cpp
+    lib/Support/CospikeDriverHeader.cpp lib/Support/CospikeHeader.cpp
+    lib/Transforms/CospikeTokenEngine.cpp lib/Transforms/CospikeBoundary.cpp
+    lib/Transforms/CospikeStreamQueue.cpp lib/Transforms/CPUStreamQueue.cpp
+    lib/Transforms/CPUStreamRead.cpp lib/Transforms/CPUStreamCountBank.cpp
+    lib/Transforms/EmptyCPUStreamWrite.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-cospike-driver-header-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-cospike-driver-header-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-cospike-driver-header-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-cospike-driver-header-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-cospike-driver-header COMMAND goldengate-cospike-driver-header-test)
+  add_executable(goldengate-cospike-header-test
+    test/Support/CospikeHeaderTest.cpp lib/Support/CospikeHeader.cpp)
+  target_compile_features(goldengate-cospike-header-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-cospike-header-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-cospike-header-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-cospike-header-test PRIVATE
+    MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-cospike-header COMMAND goldengate-cospike-header-test)
+  add_executable(goldengate-cospike-boundary-test
+    test/Transforms/CospikeBoundaryTest.cpp
+    lib/Transforms/CospikeBoundary.cpp
+    lib/Transforms/CospikeTokenEngine.cpp
+    lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-cospike-boundary-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-cospike-boundary-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-cospike-boundary-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-cospike-boundary-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-cospike-boundary COMMAND goldengate-cospike-boundary-test)
+  add_executable(goldengate-cospike-token-test
+    test/Transforms/CospikeTokenEngineTest.cpp
+    lib/Transforms/CospikeTokenEngine.cpp)
+  target_compile_features(goldengate-cospike-token-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-cospike-token-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-cospike-token-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${MLIR_INCLUDE_DIRS} ${CIRCT_INCLUDE_DIRS})
+  target_link_libraries(goldengate-cospike-token-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-cospike-token COMMAND goldengate-cospike-token-test)
   add_executable(goldengate-tracerv-token-test
     test/Transforms/TracerVTokenEngineTest.cpp
     lib/Transforms/TracerVTokenEngine.cpp
@@ -2283,6 +2682,17 @@ if(BUILD_TESTING)
   target_link_libraries(goldengate-cpu-stream-multi-read-test PRIVATE
     CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
   add_test(NAME goldengate-cpu-stream-multi-read COMMAND goldengate-cpu-stream-multi-read-test)
+  add_executable(goldengate-annotation-target-index-test
+    test/Analysis/AnnotationTargetIndexTest.cpp
+    lib/Analysis/ChannelAnalysis.cpp lib/Analysis/ModelAnalysis.cpp
+    lib/Analysis/HierarchyAnalysis.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-annotation-target-index-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-annotation-target-index-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-annotation-target-index-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-annotation-target-index-test PRIVATE
+    CIRCTFIRRTL CIRCTHW CIRCTSupport MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-annotation-target-index COMMAND goldengate-annotation-target-index-test)
   add_executable(goldengate-fame-output-selection-test
     test/Analysis/FAMEOutputSelectionTest.cpp
     lib/Analysis/FAMEOutputSelection.cpp lib/Analysis/FAMEPortAnalysis.cpp
@@ -2353,6 +2763,8 @@ endif()
 if(BUILD_TESTING)
   add_executable(goldengate-cpu-stream-catalog-test
     test/Transforms/CPUStreamCatalogTest.cpp lib/Transforms/CPUStreamRead.cpp
+    lib/Transforms/CospikeStreamQueue.cpp
+    lib/Transforms/EmptyCPUStreamWrite.cpp
     lib/Transforms/CPUStreamWrite.cpp
     lib/Transforms/CPUStreamCountBank.cpp lib/Transforms/CPUStreamQueue.cpp
     lib/Transforms/NICCPUStreamQueues.cpp)
@@ -2493,6 +2905,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+  add_executable(goldengate-fased-latency-pipe-timing-model-test
+    test/Transforms/FASEDLatencyPipeTimingModelTest.cpp
+    lib/Transforms/FASEDLatencyPipeTimingModel.cpp
+    lib/Transforms/FASEDAXI4Releaser.cpp lib/Transforms/FASEDLLCModel.cpp
+    lib/Transforms/FASEDLLCMetadata.cpp lib/Transforms/FASEDLLCMSHRTable.cpp)
+  target_compile_features(goldengate-fased-latency-pipe-timing-model-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-latency-pipe-timing-model-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-latency-pipe-timing-model-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-latency-pipe-timing-model-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-latency-pipe-timing-model
+    COMMAND goldengate-fased-latency-pipe-timing-model-test)
   foreach(component IN ITEMS llc-metadata llc-mshr-table llc-model axi4-releaser timing-monitor frfcfs-timing-model)
     if(component STREQUAL "llc-metadata")
       set(component_source FASEDLLCMetadata)
@@ -2513,7 +2938,7 @@ if(BUILD_TESTING)
       set(component_source FASEDFRFCFSTimingModel)
       set(component_dependencies
         lib/Transforms/FASEDAXI4Releaser.cpp lib/Transforms/FASEDTimingMonitor.cpp
-        lib/Transforms/FASEDLLCModel.cpp lib/Transforms/FASEDLLCMetadata.cpp
+        lib/Transforms/FASEDLLCModel.cpp lib/Transforms/FASEDBankedLLCModel.cpp lib/Transforms/FASEDLLCMetadata.cpp
         lib/Transforms/FASEDLLCMSHRTable.cpp lib/Transforms/FASEDFRFCFSController.cpp
         lib/Transforms/FASEDDRAMBackend.cpp lib/Transforms/FASEDUnifiedTransactionScheduler.cpp
         lib/Transforms/FASEDFRFCFSCommandScheduler.cpp
@@ -2547,8 +2972,9 @@ endif()
 if(BUILD_TESTING)
   set(frfcfs_bridge_dependencies
     lib/Transforms/FASEDFRFCFSBridge.cpp lib/Transforms/FASEDFRFCFSTimingModel.cpp
+    lib/Transforms/FASEDLatencyPipeTimingModel.cpp
     lib/Transforms/FASEDAXI4Releaser.cpp lib/Transforms/FASEDTimingMonitor.cpp
-    lib/Transforms/FASEDLLCModel.cpp lib/Transforms/FASEDLLCMetadata.cpp
+    lib/Transforms/FASEDLLCModel.cpp lib/Transforms/FASEDBankedLLCModel.cpp lib/Transforms/FASEDLLCMetadata.cpp
     lib/Transforms/FASEDLLCMSHRTable.cpp lib/Transforms/FASEDFRFCFSController.cpp
     lib/Transforms/FASEDDRAMBackend.cpp lib/Transforms/FASEDUnifiedTransactionScheduler.cpp
     lib/Transforms/FASEDFRFCFSCommandScheduler.cpp lib/Transforms/FASEDRankStateTracker.cpp
@@ -2590,6 +3016,30 @@ if(BUILD_TESTING)
     add_test(NAME goldengate-fased-frfcfs-${component}
       COMMAND goldengate-fased-frfcfs-${component}-test)
   endforeach()
+  add_executable(goldengate-fased-frfcfs-multi-test
+    test/Transforms/FASEDMultiDDRTest.cpp ${frfcfs_bridge_dependencies})
+  target_compile_features(goldengate-fased-frfcfs-multi-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-frfcfs-multi-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-frfcfs-multi-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-frfcfs-multi-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-frfcfs-multi COMMAND goldengate-fased-frfcfs-multi-test)
+  add_executable(goldengate-fased-frfcfs-multi-mmio-test
+    test/Transforms/FASEDMultiDDRMMIOTest.cpp ${frfcfs_bridge_dependencies}
+    lib/Transforms/FASEDControlBanks.cpp lib/Transforms/FASEDFRFCFSMMIO.cpp
+    lib/Transforms/FASEDFRFCFSBridgeMMIO.cpp lib/Transforms/FASEDRequestLimits.cpp
+    lib/Transforms/FASEDLatencyRegisters.cpp lib/Transforms/FASEDFunctionalModelRegister.cpp
+    lib/Transforms/FASEDResponseErrors.cpp lib/Transforms/FASEDStatistics.cpp
+    lib/Transforms/FASEDHistograms.cpp lib/Transforms/ControlAddressDecode.cpp
+    lib/Transforms/ClockBridgeControl.cpp)
+  target_compile_features(goldengate-fased-frfcfs-multi-mmio-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-frfcfs-multi-mmio-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-frfcfs-multi-mmio-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-frfcfs-multi-mmio-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-frfcfs-multi-mmio COMMAND goldengate-fased-frfcfs-multi-mmio-test)
 endif()
 
 if(BUILD_TESTING)
@@ -2940,6 +3390,16 @@ if(BUILD_TESTING)
         endif()
       endforeach()
     endif()
+    if("lib/Support/RocketDriverHeader.cpp" IN_LIST goldengate_control_sources)
+      foreach(goldengate_cospike_dependency IN ITEMS
+          lib/Support/CospikeHeader.cpp lib/Support/CospikeDriverHeader.cpp
+          lib/Transforms/CospikeTokenEngine.cpp lib/Transforms/CPUStreamQueue.cpp)
+        if(NOT goldengate_cospike_dependency IN_LIST goldengate_control_sources)
+          target_sources(${goldengate_control_target} PRIVATE ${goldengate_cospike_dependency})
+          list(APPEND goldengate_control_sources ${goldengate_cospike_dependency})
+        endif()
+      endforeach()
+    endif()
   endforeach()
 endif()
 
@@ -2985,7 +3445,194 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
   endif()
   find_program(GOLDENGATE_ASSERT_VERILATOR NAMES verilator
     HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.conda-env/bin")
+  if(GOLDENGATE_ASSERT_VERILATOR)
+    add_test(NAME goldengate-verilator-source-dependencies
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/VerilatorSourceDependenciesTest.py
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/verilator-source-dependencies)
+    set_tests_properties(goldengate-verilator-source-dependencies PROPERTIES
+      TIMEOUT 900 RUN_SERIAL TRUE)
+  endif()
   if(GOLDENGATE_ASSERT_FIRTOOL AND GOLDENGATE_ASSERT_VERILATOR)
+    add_test(NAME goldengate-retained-donttouch-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Support/RetainedDontTouchRTLTest.py
+        --emitter $<TARGET_FILE:goldengate-simulator-rtl-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/retained-donttouch-rtl)
+    set_tests_properties(goldengate-retained-donttouch-rtl PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE)
+    add_test(NAME goldengate-cpu-managed-narrow-streams-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/CPUManagedNarrowStreamsRTLTest.py
+        --read-test $<TARGET_FILE:goldengate-cpu-stream-multi-read-test>
+        --write-test $<TARGET_FILE:goldengate-cpu-stream-write-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/CPUManagedNarrowStreams
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/cpu-managed-narrow-streams-source-rtl)
+    set_tests_properties(goldengate-cpu-managed-narrow-streams-source-rtl PROPERTIES TIMEOUT 900)
+    add_test(NAME goldengate-fcfs-llc-programming-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/FCFSLLCProgrammingRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-frfcfs-mmio-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/FCFSLLCProgramming
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/fcfs-llc-programming-source-rtl)
+    set_tests_properties(goldengate-fcfs-llc-programming-source-rtl PROPERTIES TIMEOUT 360)
+    add_test(NAME goldengate-multi-uart-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiUARTRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-uart-multi-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiUART
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-uart-source-rtl)
+    set_tests_properties(goldengate-multi-uart-source-rtl PROPERTIES TIMEOUT 1800)
+    add_test(NAME goldengate-multi-tsi-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiTSIRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-tsi-multi-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiTSI
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-tsi-source-rtl)
+    set_tests_properties(goldengate-multi-tsi-source-rtl PROPERTIES TIMEOUT 1800)
+
+    add_test(NAME goldengate-multi-fased-token-counters-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDTokenCountersRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-token-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDTokenCounters
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-token-counters-source-rtl)
+    set_tests_properties(goldengate-multi-fased-token-counters-source-rtl PROPERTIES TIMEOUT 1800)
+    add_test(NAME goldengate-multi-fased-ingress-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDIngressRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-ingress-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDIngress
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-ingress-source-rtl)
+    set_tests_properties(goldengate-multi-fased-ingress-source-rtl PROPERTIES TIMEOUT 1800)
+    add_test(NAME goldengate-multi-fased-egress-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDEgressRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-egress-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDEgress
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-egress-source-rtl)
+    set_tests_properties(goldengate-multi-fased-egress-source-rtl PROPERTIES TIMEOUT 1800)
+    add_test(NAME goldengate-multi-fased-timing-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDTimingRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-timing-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDTiming
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-timing-source-rtl)
+    set_tests_properties(goldengate-multi-fased-timing-source-rtl PROPERTIES TIMEOUT 1800)
+    add_test(NAME goldengate-multi-fased-mmio-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDMMIORTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-mmio-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDMMIO
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-mmio-source-rtl)
+    set_tests_properties(goldengate-multi-fased-mmio-source-rtl PROPERTIES TIMEOUT 1800)
+
+    add_test(NAME goldengate-multi-fased-crossbar-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDXbarRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-host-memory-crossbar-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDXbar
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-crossbar-source-rtl)
+    set_tests_properties(goldengate-multi-fased-crossbar-source-rtl PROPERTIES TIMEOUT 1800)
+
+    add_test(NAME goldengate-multi-fased-host-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDHostRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-host-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDHost
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-host-source-rtl)
+    set_tests_properties(goldengate-multi-fased-host-source-rtl PROPERTIES TIMEOUT 1800)
+
+    add_test(NAME goldengate-multi-fased-host-postwidth-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDHostRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-multi-host-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDHost
+        --post-width
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-host-postwidth-source-rtl)
+    set_tests_properties(goldengate-multi-fased-host-postwidth-source-rtl PROPERTIES TIMEOUT 1800)
+
+    foreach(kind IN ITEMS bank programming timing)
+      add_test(NAME goldengate-dram-organization-${kind}-source-rtl
+        COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/DRAMOrganizationRTLTest.py
+          --kind ${kind}
+          --bank-test $<TARGET_FILE:goldengate-fased-bank-state-tracker-test>
+          --mmio-test $<TARGET_FILE:goldengate-fased-frfcfs-mmio-test>
+          --timing-test $<TARGET_FILE:goldengate-fased-frfcfs-timing-model-test>
+          --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+          --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+          --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/DRAMOrganization
+          --output-dir ${CMAKE_CURRENT_BINARY_DIR}/dram-organization-${kind}-source-rtl)
+      set_tests_properties(goldengate-dram-organization-${kind}-source-rtl PROPERTIES TIMEOUT 1200)
+    endforeach()
+    add_test(NAME goldengate-fased-latency-pipe-limits-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/FASEDLatencyPipeLimitsRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-request-limits-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/FASEDLatencyPipeLimits
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/fased-latency-pipe-limits-source-rtl)
+    set_tests_properties(goldengate-fased-latency-pipe-limits-source-rtl PROPERTIES TIMEOUT 600)
+    add_test(NAME goldengate-fased-read-translation-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/FASEDReadTranslationRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-read-translation-test>
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/FASEDReadTranslation
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/fased-read-translation-rtl)
+    set_tests_properties(goldengate-fased-read-translation-rtl PROPERTIES TIMEOUT 1200)
+    add_test(NAME goldengate-tracerv-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/TracerVRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-tracerv-token-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/TracerV
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/tracerv-source-rtl)
+    add_test(NAME goldengate-loadmem-address-source-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/LoadMemAddressSourceRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-loadmem-read-requests-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/LoadMemAddress
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/loadmem-address-source-rtl)
+    add_test(NAME goldengate-loadmem-address-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/LoadMemAddressRTLTest.py
+        --read-test $<TARGET_FILE:goldengate-loadmem-read-requests-test>
+        --write-test $<TARGET_FILE:goldengate-loadmem-write-mmio-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/loadmem-address-rtl)
     add_test(NAME goldengate-fased-host-width-adapter-rtl
       COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/FASEDHostWidthAdapterRTLTest.py
@@ -3039,3 +3686,279 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
         --runtime-include ${CMAKE_CURRENT_SOURCE_DIR}/../midas/src/main/cc)
   endif()
 endif()
+
+if(BUILD_TESTING)
+  add_executable(goldengate-groundtest-bridge-test
+    test/Transforms/GroundTestBridgeTest.cpp lib/Transforms/GroundTestBridge.cpp
+    lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-groundtest-bridge-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-groundtest-bridge-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-groundtest-bridge-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-groundtest-bridge-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-groundtest-bridge COMMAND goldengate-groundtest-bridge-test)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(goldengate-host-memory-crossbar-test
+    test/Transforms/HostMemoryCrossbarTest.cpp lib/Transforms/HostMemoryCrossbar.cpp)
+  target_compile_features(goldengate-host-memory-crossbar-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-host-memory-crossbar-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-host-memory-crossbar-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-host-memory-crossbar-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-host-memory-crossbar COMMAND goldengate-host-memory-crossbar-test)
+  add_executable(goldengate-host-memory-platform-geometry-test
+    test/Transforms/HostMemoryPlatformGeometryTest.cpp)
+  target_compile_features(goldengate-host-memory-platform-geometry-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-host-memory-platform-geometry-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-host-memory-platform-geometry-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-host-memory-platform-geometry-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-host-memory-platform-geometry COMMAND goldengate-host-memory-platform-geometry-test)
+  add_executable(goldengate-host-memory-crossbar-attachment-test
+    test/Transforms/HostMemoryCrossbarAttachmentTest.cpp
+    lib/Transforms/HostMemoryCrossbar.cpp lib/Transforms/HostMemoryCrossbarAttachment.cpp)
+  target_compile_features(goldengate-host-memory-crossbar-attachment-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-host-memory-crossbar-attachment-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-host-memory-crossbar-attachment-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-host-memory-crossbar-attachment-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-host-memory-crossbar-attachment COMMAND goldengate-host-memory-crossbar-attachment-test)
+  if(Python3_Interpreter_FOUND AND GOLDENGATE_ASSERT_FIRTOOL AND GOLDENGATE_ASSERT_VERILATOR)
+    foreach(reuse_case IN ITEMS
+        quad-2ch-index4-cap8 quad-1ch-index0-cap3 hetero-3ch-index4-cap8
+        noecho-1ch-index4-cap3 quad-2ch-index1-cap1 quad-4ch-index0-cap2
+        quad-2ch-index2-cap7)
+      add_test(NAME goldengate-host-id-reuse-${reuse_case}-rtl
+        COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/HostIDReuseRTLTest.py
+          --native-test $<TARGET_FILE:goldengate-host-memory-crossbar-test>
+          --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+          --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+          --case ${reuse_case}
+          --output-dir ${CMAKE_CURRENT_BINARY_DIR}/host-id-reuse-${reuse_case}-rtl)
+      set_tests_properties(goldengate-host-id-reuse-${reuse_case}-rtl PROPERTIES TIMEOUT 900)
+    endforeach()
+    add_test(NAME goldengate-host-memory-crossbar-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/HostMemoryCrossbarRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-host-memory-crossbar-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/host-memory-crossbar-rtl)
+    set_tests_properties(goldengate-host-memory-crossbar-rtl PROPERTIES TIMEOUT 600)
+    add_test(NAME goldengate-host-memory-crossbar-flight64-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/HostMemoryCrossbarRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-host-memory-crossbar-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --channel-set 2 --flight-set 64
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/host-memory-crossbar-flight64-rtl)
+    set_tests_properties(goldengate-host-memory-crossbar-flight64-rtl PROPERTIES TIMEOUT 600)
+    add_test(NAME goldengate-host-memory-crossbar-f1-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/HostMemoryCrossbarRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-host-memory-crossbar-test>
+        --firtool ${GOLDENGATE_ASSERT_FIRTOOL}
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --f1-geometry --channel-set 1 2 3 4
+        --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/HostMemoryCrossbarF1
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/host-memory-crossbar-f1-rtl)
+    set_tests_properties(goldengate-host-memory-crossbar-f1-rtl PROPERTIES TIMEOUT 900)
+  endif()
+endif()
+
+if(BUILD_TESTING AND Python3_Interpreter_FOUND AND GOLDENGATE_ASSERT_VERILATOR)
+  foreach(size IN ITEMS 34 36)
+    add_test(NAME goldengate-banked-fased-ddr-${size}-rtl
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/BankedFASEDDDRRTLTest.py
+        --native-test $<TARGET_FILE:goldengate-fased-frfcfs-multi-test>
+        --rtl-emitter $<TARGET_FILE:goldengate-simulator-rtl-test>
+        --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+        --reference ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/BankedFASEDDDR/timing-${size}.v.gz
+        --size-bits ${size}
+        --output-dir ${CMAKE_CURRENT_BINARY_DIR}/banked-fased-ddr-${size}-rtl)
+    set_tests_properties(goldengate-banked-fased-ddr-${size}-rtl PROPERTIES TIMEOUT 900)
+  endforeach()
+  add_test(NAME goldengate-multi-fased-ddr-source-rtl
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDDDRRTLTest.py
+      --native-test $<TARGET_FILE:goldengate-fased-frfcfs-multi-test>
+      --rtl-emitter $<TARGET_FILE:goldengate-simulator-rtl-test>
+      --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+      --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDDDR
+      --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-ddr-source-rtl)
+  set_tests_properties(goldengate-multi-fased-ddr-source-rtl PROPERTIES TIMEOUT 1800)
+  add_test(NAME goldengate-multi-fased-ddr-mmio-source-rtl
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/MultiFASEDDDRMMIORTLTest.py
+      --native-test $<TARGET_FILE:goldengate-fased-frfcfs-multi-mmio-test>
+      --rtl-emitter $<TARGET_FILE:goldengate-simulator-rtl-test>
+      --verilator ${GOLDENGATE_ASSERT_VERILATOR}
+      --reference-dir ${CMAKE_CURRENT_SOURCE_DIR}/test/Transforms/Inputs/MultiFASEDDDRMMIO
+      --output-dir ${CMAKE_CURRENT_BINARY_DIR}/multi-fased-ddr-mmio-source-rtl)
+  set_tests_properties(goldengate-multi-fased-ddr-mmio-source-rtl PROPERTIES TIMEOUT 2400)
+  add_executable(goldengate-fpga-managed-stream-test
+    test/Transforms/FPGAManagedStreamTest.cpp
+    lib/Transforms/FPGAManagedStream.cpp)
+  target_compile_features(goldengate-fpga-managed-stream-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fpga-managed-stream-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fpga-managed-stream-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fpga-managed-stream-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fpga-managed-stream COMMAND goldengate-fpga-managed-stream-test)
+  add_executable(goldengate-fpga-managed-stream-engine-test
+    test/Transforms/FPGAManagedStreamEngineTest.cpp
+    lib/Transforms/FPGAManagedStreamEngine.cpp lib/Transforms/FPGAManagedStream.cpp
+    lib/Transforms/ClockBridgeControl.cpp lib/Transforms/ControlAddressDecode.cpp
+    lib/Transforms/CPUStreamRead.cpp lib/Transforms/AutoCounterBridgeBinding.cpp
+    lib/Transforms/AssertionBridgeBinding.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-fpga-managed-stream-engine-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fpga-managed-stream-engine-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fpga-managed-stream-engine-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fpga-managed-stream-engine-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fpga-managed-stream-engine COMMAND goldengate-fpga-managed-stream-engine-test)
+  add_executable(goldengate-fpga-managed-stream-fabric-test
+    test/Transforms/FPGAManagedStreamFabricTest.cpp lib/Transforms/FPGAManagedStreamFabric.cpp
+    lib/Transforms/FPGAManagedStreamEngine.cpp lib/Transforms/FPGAManagedStream.cpp
+    lib/Transforms/ClockBridgeControl.cpp lib/Transforms/ControlAddressDecode.cpp
+    lib/Transforms/CPUStreamRead.cpp lib/Transforms/AutoCounterBridgeBinding.cpp
+    lib/Transforms/AssertionBridgeBinding.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-fpga-managed-stream-fabric-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fpga-managed-stream-fabric-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fpga-managed-stream-fabric-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fpga-managed-stream-fabric-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fpga-managed-stream-fabric COMMAND goldengate-fpga-managed-stream-fabric-test)
+  add_executable(goldengate-fpga-managed-control-router-test
+    test/Transforms/FPGAManagedControlRouterTest.cpp
+    lib/Transforms/FPGAManagedControlRouter.cpp lib/Transforms/ControlErrorSlave.cpp)
+  target_compile_features(goldengate-fpga-managed-control-router-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fpga-managed-control-router-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fpga-managed-control-router-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fpga-managed-control-router-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fpga-managed-control-router COMMAND goldengate-fpga-managed-control-router-test)
+  add_executable(goldengate-fpga-managed-control-routing-test
+    test/Transforms/FPGAManagedControlRoutingTest.cpp
+    lib/Transforms/FPGAManagedControlRouting.cpp lib/Transforms/FPGAManagedControlRouter.cpp
+    lib/Transforms/ControlErrorSlave.cpp lib/Transforms/FPGAManagedStreamFabric.cpp
+    lib/Transforms/FPGAManagedStreamEngine.cpp lib/Transforms/FPGAManagedStream.cpp
+    lib/Transforms/ClockBridgeControl.cpp lib/Transforms/ControlAddressDecode.cpp
+    lib/Transforms/CPUStreamRead.cpp lib/Transforms/AutoCounterBridgeBinding.cpp
+    lib/Transforms/AssertionBridgeBinding.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-fpga-managed-control-routing-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fpga-managed-control-routing-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fpga-managed-control-routing-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fpga-managed-control-routing-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fpga-managed-control-routing COMMAND goldengate-fpga-managed-control-routing-test)
+  add_executable(goldengate-control-catalog-test
+    test/Transforms/ControlCatalogTest.cpp lib/Transforms/ControlCatalog.cpp
+    lib/Transforms/ControlAddressDecode.cpp lib/Transforms/ClockBridgeControl.cpp
+    lib/Transforms/CPUStreamRead.cpp lib/Transforms/AutoCounterBridgeBinding.cpp
+    lib/Transforms/AssertionBridgeBinding.cpp lib/Support/TargetUtils.cpp)
+  target_compile_features(goldengate-control-catalog-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-control-catalog-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-control-catalog-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-control-catalog-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRParser MLIRIR MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-control-catalog COMMAND goldengate-control-catalog-test)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(goldengate-fased-banked-llc-test
+    test/Transforms/FASEDBankedLLCModelTest.cpp
+    lib/Transforms/FASEDBankedLLCModel.cpp lib/Transforms/FASEDLLCModel.cpp
+    lib/Transforms/FASEDLLCMetadata.cpp lib/Transforms/FASEDLLCMSHRTable.cpp)
+  target_compile_features(goldengate-fased-banked-llc-test PRIVATE cxx_std_17)
+  target_compile_options(goldengate-fased-banked-llc-test PRIVATE -fno-rtti)
+  target_include_directories(goldengate-fased-banked-llc-test PRIVATE
+    include ${CIRCT_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+  target_link_libraries(goldengate-fased-banked-llc-test PRIVATE
+    CIRCTFIRRTL CIRCTHW MLIRIR MLIRParser MLIRSupport LLVMSupport)
+  add_test(NAME goldengate-fased-banked-llc COMMAND goldengate-fased-banked-llc-test)
+endif()
+
+# Driver and ordinary-platform fixtures compile the same production emitters.
+# Keep their DMI dependencies complete without duplicating each fixture list.
+get_property(GOLDENGATE_DMI_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(GOLDENGATE_DMI_TARGET IN LISTS GOLDENGATE_DMI_TARGETS)
+  get_target_property(GOLDENGATE_DMI_SOURCES ${GOLDENGATE_DMI_TARGET} SOURCES)
+  set(GOLDENGATE_DMI_EXTRA_SOURCES)
+  if(GOLDENGATE_DMI_SOURCES MATCHES "(RocketDriverHeader|FPGAManagedWidgetHeaders)\\.cpp")
+    list(APPEND GOLDENGATE_DMI_EXTRA_SOURCES lib/Support/DMIHeader.cpp lib/Transforms/DMIBridge.cpp)
+  endif()
+  if(GOLDENGATE_DMI_SOURCES MATCHES "VitisSimulator\\.cpp")
+    list(APPEND GOLDENGATE_DMI_EXTRA_SOURCES lib/Transforms/DMIBridge.cpp lib/Transforms/DMIBridgeBinding.cpp)
+  endif()
+  foreach(GOLDENGATE_DMI_SOURCE IN LISTS GOLDENGATE_DMI_EXTRA_SOURCES)
+    if(NOT GOLDENGATE_DMI_SOURCE IN_LIST GOLDENGATE_DMI_SOURCES)
+      target_sources(${GOLDENGATE_DMI_TARGET} PRIVATE ${GOLDENGATE_DMI_SOURCE})
+      list(APPEND GOLDENGATE_DMI_SOURCES ${GOLDENGATE_DMI_SOURCE})
+    endif()
+  endforeach()
+endforeach()
+
+# Complete Cospike definitions are shared by CPU-buffered and raw FPGA stream
+# validation. Standalone fixtures compile those consumers directly as well.
+get_property(GOLDENGATE_COSPIKE_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(GOLDENGATE_COSPIKE_TARGET IN LISTS GOLDENGATE_COSPIKE_TARGETS)
+  get_target_property(GOLDENGATE_COSPIKE_SOURCES ${GOLDENGATE_COSPIKE_TARGET} SOURCES)
+  set(GOLDENGATE_COSPIKE_EXTRA_SOURCES)
+  if(GOLDENGATE_COSPIKE_SOURCES MATCHES "(CospikeDriverHeader|FPGAManagedBridgeCatalog|FPGAManagedControl)\\.cpp")
+    list(APPEND GOLDENGATE_COSPIKE_EXTRA_SOURCES
+      lib/Support/CospikeValidation.cpp lib/Transforms/CospikeTokenEngine.cpp
+      lib/Support/TargetUtils.cpp)
+  endif()
+  if(GOLDENGATE_COSPIKE_SOURCES MATCHES "FPGAManagedDriverHeader\\.cpp")
+    list(APPEND GOLDENGATE_COSPIKE_EXTRA_SOURCES
+      lib/Support/FPGAManagedCospikeHeader.cpp lib/Support/CospikeHeader.cpp)
+  endif()
+  if(GOLDENGATE_COSPIKE_SOURCES MATCHES "VitisSimulator\\.cpp")
+    list(APPEND GOLDENGATE_COSPIKE_EXTRA_SOURCES
+      lib/Transforms/CospikeBoundary.cpp lib/Transforms/CospikeTokenEngine.cpp)
+  endif()
+  foreach(GOLDENGATE_COSPIKE_SOURCE IN LISTS GOLDENGATE_COSPIKE_EXTRA_SOURCES)
+    if(NOT GOLDENGATE_COSPIKE_SOURCE IN_LIST GOLDENGATE_COSPIKE_SOURCES)
+      target_sources(${GOLDENGATE_COSPIKE_TARGET} PRIVATE ${GOLDENGATE_COSPIKE_SOURCE})
+      list(APPEND GOLDENGATE_COSPIKE_SOURCES ${GOLDENGATE_COSPIKE_SOURCE})
+    endif()
+  endforeach()
+endforeach()
+
+# Exact empty Cospike endpoints participate in both control fabrics. Keep
+# discovery independent of packet validation for register-only fixtures.
+get_property(GOLDENGATE_EMPTY_CONTROL_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(GOLDENGATE_EMPTY_CONTROL_TARGET IN LISTS GOLDENGATE_EMPTY_CONTROL_TARGETS)
+  get_target_property(GOLDENGATE_EMPTY_CONTROL_SOURCES ${GOLDENGATE_EMPTY_CONTROL_TARGET} SOURCES)
+  set(GOLDENGATE_EMPTY_CONTROL_EXTRA)
+  if(GOLDENGATE_EMPTY_CONTROL_SOURCES MATCHES "(ControlAddressDecode|ControlWidgetWrites|CospikeDriverHeader|FPGAManagedCospikeHeader)\\.cpp")
+    list(APPEND GOLDENGATE_EMPTY_CONTROL_EXTRA lib/Transforms/CospikeEmptyControl.cpp lib/Transforms/CospikeControlBinding.cpp)
+  endif()
+  if(GOLDENGATE_EMPTY_CONTROL_SOURCES MATCHES "VitisSimulator\\.cpp")
+    list(APPEND GOLDENGATE_EMPTY_CONTROL_EXTRA lib/Transforms/CospikeControlAttachment.cpp lib/Transforms/CospikeEmptyControl.cpp lib/Transforms/CospikeControlBinding.cpp)
+  endif()
+  if(GOLDENGATE_EMPTY_CONTROL_TARGET STREQUAL "goldengate-cospike-driver-header-test")
+    list(APPEND GOLDENGATE_EMPTY_CONTROL_EXTRA lib/Transforms/CospikeControlAttachment.cpp)
+  endif()
+  foreach(GOLDENGATE_EMPTY_CONTROL_SOURCE IN LISTS GOLDENGATE_EMPTY_CONTROL_EXTRA)
+    if(NOT GOLDENGATE_EMPTY_CONTROL_SOURCE IN_LIST GOLDENGATE_EMPTY_CONTROL_SOURCES)
+      target_sources(${GOLDENGATE_EMPTY_CONTROL_TARGET} PRIVATE ${GOLDENGATE_EMPTY_CONTROL_SOURCE})
+    endif()
+  endforeach()
+endforeach()

@@ -3,6 +3,7 @@
 // capturing target modules or duplicating the already allocated CPU transport.
 #include "goldengate/ControlCatalog.h"
 #include "goldengate/ControlAddressDecode.h"
+#include "goldengate/FIRRTLModuleEquivalence.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/SymbolTable.h"
@@ -38,6 +39,9 @@ LogicalResult importCatalog(CircuitOp destination, CircuitOp source,
     return llvm::is_contained(preservedRoots, name) ? name.str() : "CatalogRocket_" + name.str();
   };
   auto equal = [&](Operation *a, Operation *b) {
+    auto actual = dyn_cast<FModuleOp>(a), expected = dyn_cast<FModuleOp>(b);
+    if (actual && expected)
+      return goldengate::haveEquivalentFIRRTLModuleDefinitions(actual, expected);
     OwningOpRef<Operation *> normalized(a->clone());
     // FIRRTL stores declaration locations as port attributes in addition to
     // operation locations. File/line differences do not change the bank ABI.

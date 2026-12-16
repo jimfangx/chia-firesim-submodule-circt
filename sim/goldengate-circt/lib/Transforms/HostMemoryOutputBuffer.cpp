@@ -7,6 +7,7 @@
 // Reset clears occupancy; RAM writes remain enabled on an accepted reset edge.
 #include "goldengate/HostMemoryOutputBuffer.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/FASEDGeometry.h"
 #include <array>
 #include <optional>
@@ -14,6 +15,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::addHostMemoryOutputBuffer(CircuitOp circuit,
                                                     std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr StringLiteral topName="GGHostMemoryReadResponseWrapper";
   constexpr StringLiteral helperName="GGHostMemoryOutputBuffer";
   const StringRef queueNames[]{"GGHostMemoryAddressQueue2", "GGHostMemoryWriteQueue2",
@@ -26,13 +29,13 @@ LogicalResult goldengate::addHostMemoryOutputBuffer(CircuitOp circuit,
     auto f=dyn_cast<FModuleOp>(m.getOperation());if(!f)continue;
     if(n==topName)top=f;
     if(auto k=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(k.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+      if(goldengate::getFASEDEffectiveEdge(circuit, k)){engine=f;++engines;}
   }
   if(circuit.getName()!=topName || !top || !engine || engines!=1 ||
      engine.getName()!="GGFASEDTokenEngine" || !circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
     return reject("host memory output buffer requires the R-response boundary and annotations");
   auto key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   // These host stages retain the same hardware for selected idReuse 1/2.
   // The deinterleaver uses eight beats per ID, independent of per-ID flight;
   // buffers and source arbitration retain their fixed depths. Validate every
@@ -45,7 +48,7 @@ LogicalResult goldengate::addHostMemoryOutputBuffer(CircuitOp circuit,
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
     return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  if (!has(widths, "addrBits", 35) ||
+  if (!has(widths, "addrBits", goldengate::getFASEDGeometry(circuit).addrBits) ||
       !validFASEDGeometry(getFASEDGeometry(circuit)) ||
       !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
@@ -60,7 +63,7 @@ LogicalResult goldengate::addHostMemoryOutputBuffer(CircuitOp circuit,
       {b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
   auto address=token({{"id",5},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
-      {"burst",2},{"size",3},{"len",8},{"addr",34}});
+      {"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});
   auto master=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},
     {b.getStringAttr("w"),false,token({{"strb",8},{"last",1},{"data",64}})},
     {b.getStringAttr("b"),true,token({{"id",5},{"resp",2}})},

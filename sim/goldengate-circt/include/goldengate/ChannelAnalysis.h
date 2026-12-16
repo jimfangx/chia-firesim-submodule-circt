@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace goldengate {
+class AnnotationTargetIndex;
 enum class ChannelKind { Pipe, DecoupledForward, DecoupledReverse, TargetClock };
 
 struct RationalClockInfo {
@@ -36,7 +37,8 @@ struct GGChannelConnection {
 std::optional<GGChannelConnection>
 analyzeChannelConnection(circt::firrtl::CircuitOp circuit,
                          circt::firrtl::Annotation annotation,
-                         std::string &error);
+                         std::string &error,
+                         AnnotationTargetIndex *targets = nullptr);
 
 // A forward channel's ready reference must resolve to the matching reverse
 // channel endpoint. Check this after all connection annotations are resolved.

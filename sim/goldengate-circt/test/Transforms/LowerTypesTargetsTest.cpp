@@ -3,6 +3,7 @@
 #include "goldengate/AutoCounterAnalysis.h"
 #include "goldengate/LowerTypes.h"
 #include "goldengate/TargetUtils.h"
+#include "goldengate/HierarchicalTargets.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "circt/Dialect/HW/InnerSymbolTable.h"
@@ -1453,6 +1454,93 @@ void hierarchicalTargets(MLIRContext &context) {
   }
   llvm::outs()<<"Hierarchical ground target transfer preserves complete renamed context, native fields, duplicates and payloads; invalid edges reject before mutation\n";
 }
+void constantAggregateTargets(MLIRContext &context) {
+  OpBuilder b(&context);auto loc=b.getUnknownLoc();
+  auto uint=[&](unsigned width){return UIntType::get(&context,width);};
+  auto bundle=[&](std::initializer_list<BundleType::BundleElement> fields){return BundleType::get(&context,fields);};
+  auto row=bundle({{b.getStringAttr("wide"),false,uint(65)},
+                   {b.getStringAttr("signed"),false,SIntType::get(&context,5)}});
+  SmallVector<FIRRTLBaseType> families{
+    bundle({{b.getStringAttr("tag"),false,uint(8)}}),
+    FVectorType::get(row,2),
+    bundle({{b.getStringAttr("head"),false,uint(7)},
+            {b.getStringAttr("tail"),false,FVectorType::get(row,3)}})};
+  for(auto [family,payload]:llvm::enumerate(families)) {
+    OwningOpRef<ModuleOp> root=ModuleOp::create(loc);b.setInsertionPointToStart(root->getBody());
+    auto circuit=b.create<CircuitOp>(loc,b.getStringAttr("ConstTop"));
+    auto constantType=payload.getConstType(true);
+    auto fill=[&](auto &&self,Value dest,unsigned seed)->void {
+      auto type=cast<FIRRTLBaseType>(dest.getType());
+      if(auto xs=dyn_cast<BundleType>(type)) {
+        for(auto [i,field]:llvm::enumerate(xs.getElements()))self(self,b.create<SubfieldOp>(loc,dest,field.name),seed+i);
+      }else if(auto xs=dyn_cast<FVectorType>(type)) {
+        for(unsigned i=0;i<xs.getNumElements();++i)self(self,b.create<SubindexOp>(loc,dest,i),seed+i);
+      }else {
+        unsigned width=*cast<IntType>(type).getWidth();llvm::APInt value(width,seed);
+        // Exercise the high UInt65 bit and negative signed constants.
+        if(isa<SIntType>(type))value=llvm::APInt::getAllOnes(width)-value;
+        else value.setBit(width-1);
+        auto literal=b.create<ConstantOp>(loc,cast<IntType>(type),value);
+        b.create<StrictConnectOp>(loc,dest,literal);
+      }
+    };
+    SmallVector<FModuleOp> leaves;
+    for(unsigned i=0;i<2;++i) {
+      b.setInsertionPointToEnd(circuit.getBodyBlock());
+      auto leaf=b.create<FModuleOp>(loc,b.getStringAttr("ConstLeaf"+std::to_string(i)),ConventionAttr::get(&context,Convention::Internal),
+          ArrayRef<PortInfo>{{b.getStringAttr("packet"),constantType,Direction::Out}});
+      b.setInsertionPointToStart(leaf.getBodyBlock());fill(fill,leaf.getArgument(0),3+i*5);leaves.push_back(leaf);
+    }
+    b.setInsertionPointToEnd(circuit.getBodyBlock());
+    auto top=b.create<FModuleOp>(loc,b.getStringAttr("ConstTop"),ConventionAttr::get(&context,Convention::Internal),
+      ArrayRef<PortInfo>{{b.getStringAttr("select"),uint(1),Direction::In},{b.getStringAttr("result"),payload,Direction::Out}});
+    b.setInsertionPointToStart(top.getBodyBlock());SmallVector<Value> values;
+    for(unsigned i=0;i<2;++i) {
+      auto instance=b.create<InstanceOp>(loc,leaves[i],"source"+std::to_string(i));
+      auto wire=b.create<WireOp>(loc,constantType,i?"right":"left");
+      b.create<StrictConnectOp>(loc,wire.getResult(),instance.getResult(0));values.push_back(wire.getResult());
+    }
+    auto mux=b.create<MuxPrimOp>(loc,top.getArgument(0),values[0],values[1]);
+    auto chosen=b.create<NodeOp>(loc,mux.getResult(),"chosen");
+    b.create<ConnectOp>(loc,top.getArgument(1),chosen.getResult());
+    SmallVector<Attribute> raw;
+    for(StringRef target:{"~ConstTop|ConstTop>left","~ConstTop|ConstTop>right","~ConstTop|ConstTop>chosen", "~ConstTop|ConstTop/source0:ConstLeaf0>packet"})
+      raw.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::DontTouch)),
+        b.getNamedAttr("target",b.getStringAttr(target)),b.getNamedAttr("literal",b.getStringAttr("~ConstTop|ConstTop>left"))}));
+    circuit->setAttr("rawAnnotations",b.getArrayAttr(raw));
+    require(succeeded(verify(*root)),"const aggregate input fixture is invalid");
+    std::string error;
+    require(succeeded(goldengate::lowerTypesWithRetainedTargets(*root,circuit,error)),error);
+    require(succeeded(verify(*root)),"const aggregate lowering produced invalid IR");
+    unsigned ground=family==0?1:family==1?4:7;
+    auto annotations=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+    require(annotations.size()==4*ground,"const aggregate target fanout changed");
+    for(auto attr:annotations) {
+      auto row=cast<DictionaryAttr>(attr);
+      require(row.getAs<StringAttr>("literal")=="~ConstTop|ConstTop>left","const lowering retargeted opaque text");
+      auto hierarchy=goldengate::resolveHierarchicalReference(circuit,row.getAs<StringAttr>("target").getValue(),error);
+      require(bool(hierarchy),"const aggregate retained leaf lost its hierarchy identity");
+      auto port=goldengate::resolveAnnotationTarget(circuit,hierarchy->localTarget,error);
+      auto internal=goldengate::resolveInternalFieldTarget(circuit,hierarchy->localTarget,error);
+      require((port&&port->port)||internal,"const aggregate retained leaf lost its port/declaration identity");
+    }
+    for(auto module:circuit.getOps<FModuleOp>()) {
+      for(auto port:module.getPorts()) {
+        auto type=dyn_cast<IntType>(port.type);
+        require(type&&!type.isConst(),"const port or aggregate survived normalization");
+      }
+      module.walk([&](Operation *op){
+        require(!isa<ConstCastOp>(op),"constcast survived normalization");
+        for(auto result:op->getResults())if(auto type=dyn_cast<FIRRTLBaseType>(result.getType()))
+          require(!type.isConst(),"const operation result survived normalization");
+      });
+    }
+    auto before=dump(*root);
+    require(succeeded(goldengate::lowerTypesWithRetainedTargets(*root,circuit,error))&&dump(*root)==before,
+            "constant aggregate normalization is not idempotent");
+  }
+  llvm::outs()<<"Constant bundle/vector/nested hierarchy, UInt65/SInt constants and retained leaf identities lower successfully\n";
+}
 } // namespace
 int main(int argc, char **argv) {
   MLIRContext context;
@@ -1465,6 +1553,7 @@ int main(int argc, char **argv) {
     hierarchicalTargets(context);
     memoryPortTargets(context);
     zeroWidthTargets(context);
+    constantAggregateTargets(context);
     for (bool internal : {false, true})
       for (bool legacy : {false, true}) {
         std::string name = internal ? "internal" : "public";

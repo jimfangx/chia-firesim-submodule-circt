@@ -27,7 +27,7 @@ FModuleOp named(CircuitOp circuit, StringRef name) {
 }
 // Generate all six actual LoadMem transformations, then attach an independent
 // allocation graph. This exercises the emitter against actual FIRRTL state.
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0, unsigned hostBits = 34) {
   auto root = parseSourceString<ModuleOp>(R"(module {
     firrtl.circuit "GGCPUStreamWriteResponseBufferWrapper" {
       firrtl.module @GGCPUStreamWriteResponseBufferWrapper(
@@ -35,6 +35,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0) {
         out %cpu_stream_b_valid: !firrtl.uint<1>, in %other: !firrtl.uint<8>) {}
     } })", &ctx);
   require(bool(root),"LoadMem fixture parse"); auto c=*root->getOps<CircuitOp>().begin(); OpBuilder b(&ctx);
+  c->setAttr("goldengate.hostMemoryAddressBits",b.getI32IntegerAttr(hostBits));
   c->setAttr("rawAnnotations",b.getArrayAttr({})); std::string error;
   for (auto transform : {goldengate::addLoadMemWriter,goldengate::addLoadMemRequests,
       goldengate::addLoadMemWriteMMIO,goldengate::addLoadMemWriteData,
@@ -60,8 +61,8 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0) {
       BundleType::get(&ctx,{{b.getStringAttr(name),false,UIntType::get(&ctx,width,false)}})}});
   };
   auto memory=BundleType::get(&ctx,{{b.getStringAttr("w"),false,leaf("data",bad==25?128:64)},
-    {b.getStringAttr("r"),true,leaf("data",64)}, {b.getStringAttr("aw"),false,leaf("addr",34)},
-    {b.getStringAttr("ar"),false,leaf("addr",34)}});
+    {b.getStringAttr("r"),true,leaf("data",64)}, {b.getStringAttr("aw"),false,leaf("addr",hostBits)},
+    {b.getStringAttr("ar"),false,leaf("addr",hostBits)}});
   auto platform=b.create<FModuleOp>(loc,b.getStringAttr("FPGATop"),ConventionAttr::get(&ctx,Convention::Internal),
     ArrayRef<PortInfo>{{b.getStringAttr("mem_0"),memory,Direction::Out}});
   SmallVector<FModuleOp> helpers{decoder};
@@ -144,6 +145,10 @@ int main(int argc, char **argv) {
     for (unsigned i=0;i<9;++i) require(StringRef(body).contains("."+std::string(fields[i])+" = "+std::to_string(1024+i*4)),"wrong address order");
     require(StringRef(body).contains("},\n  2,\n  args,\n  conf_target.mem,\n  2U") &&
       StringRef(body).contains("#ifdef GET_CORE_CONSTRUCTOR\nregistry.add_widget(new loadmem_t("),"wrong core constructor/index/chunk count");
+    for(unsigned bits:{30u,31u,32u,33u,35u}) {
+      auto resized=fixture(ctx,0,bits);auto rc=*resized->getOps<CircuitOp>().begin();
+      require(run(rc)==body,"host capacity changed the LoadMem driver ABI");
+    }
     auto before=dump(*root); std::string error;
     require(failed(goldengate::prepareLoadMemHeader(c,error)) && dump(*root)==before,"duplicate emission changed IR");
     for (unsigned bad=1;bad<=26;++bad) {

@@ -38,6 +38,7 @@ file(WRITE "${work}/input.json" [=[
 ]=])
 
 foreach(config IN ITEMS BaseF2Config
+    DefaultF2Config FCFS16GBQuadRank_DefaultF2Config
     WithAutoILA_FRFCFS16GBQuadRankLLC4MB_BaseF2Config
     BaseXilinxAlveoU250Config)
   set(out "${work}/${config}")
@@ -90,8 +91,10 @@ endforeach()
 # Exercise the production configuration gate as well as the standalone passes.
 # This probe intentionally lacks a complete bridge/platform graph, so inspect
 # its extraction handoff and allow the later assembly boundary to reject it.
-foreach(config IN ITEMS DefaultF2Config FCFS16GBQuadRank_DefaultF2Config
-    WithMultiCycleRamModels_BaseF2Config MCRams_BaseF2Config
+# DefaultF2Config adds BaseBridgesConfig (default memory modeling), not
+# WithMultiCycleRamModels. GenerateMultiCycleRamModels defaults to false.
+# Only explicit RAM fragments or the native enable flag select extraction.
+foreach(config IN ITEMS WithMultiCycleRamModels_BaseF2Config MCRams_BaseF2Config
     WithMultiCycleRamModels_BaseXilinxAlveoU250Config explicit-native-enable)
   set(extra)
   set(profile "${config}")
@@ -120,4 +123,4 @@ foreach(config IN ITEMS DefaultF2Config FCFS16GBQuadRank_DefaultF2Config
     message(FATAL_ERROR "${config}: enabled extraction lost source geometry or typed memory-port selections")
   endif()
 endforeach()
-message(STATUS "Base profiles retain inline SRAMs; configured F2/U250 and explicit native enables extract selected SRAMs")
+message(STATUS "Base/default profiles retain inline SRAMs; explicit F2/U250 RAM fragments and native enables extract selected SRAMs")

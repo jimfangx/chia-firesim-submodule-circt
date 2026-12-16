@@ -10,17 +10,18 @@
 // Deadline matching is host-clocked; enqueue wins pending clear, including
 // latency one. Ready uses old full (no flow/pipe); reset does not gate enqueue.
 // Oracle: midas/models/dram/Util.scala DynamicLatencyPipe, entries=1/countBits=24.
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "goldengate/BlockDevWriteLatency.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addBlockDevWriteLatency(CircuitOp circuit, std::string &error) {
+LogicalResult goldengate::attachBlockDevWriteLatency(CircuitOp circuit, llvm::StringRef inputBoundary, std::string &error) {
   constexpr llvm::StringLiteral pipeName = "GGBlockDevWriteLatencyPipe";
   constexpr llvm::StringLiteral wrapperName = "GGBlockDevWriteLatencyWrapper";
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGBlockDevBridgeBoundWrapper")
+  if (inputBoundary.empty() || circuit.getName() != inputBoundary)
     return reject("BlockDev write latency requires the active BlockDev control binding wrapper");
   FModuleOp inner;
   for (auto m : circuit.getOps<FModuleLike>()) {
@@ -142,11 +143,15 @@ LogicalResult goldengate::addBlockDevWriteLatency(CircuitOp circuit, std::string
       SmallVector<Attribute> values; for (auto v : a) values.push_back(retarget(v)); return b.getArrayAttr(values);
     }
     if (auto d = dyn_cast<DictionaryAttr>(attr)) {
-      NamedAttrList values; for (auto v : d) values.set(v.getName(), retarget(v.getValue())); return values.getDictionary(ctx);
+      NamedAttrList values; for (auto v : d) values.set(v.getName(), goldengate::isRetainedAnnotationLiteral(v.getName().getValue()) ? v.getValue() : retarget(v.getValue())); return values.getDictionary(ctx);
     }
     return attr;
   };
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::addBlockDevWriteLatency(CircuitOp circuit, std::string &error) {
+  return attachBlockDevWriteLatency(circuit, "GGBlockDevBridgeBoundWrapper", error);
 }

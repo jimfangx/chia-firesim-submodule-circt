@@ -10,12 +10,14 @@
 // stages. AR is held until the last R handshake, as in the Scala oracle.
 #include "goldengate/TracerVTokenEngine.h"
 #include "goldengate/CPUStreamRead.h"
+#include "goldengate/CospikeConfig.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -501,16 +503,18 @@ LogicalResult goldengate::enableF2CPUStreamWordReads(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::deriveRocketCPUStreamPorts(CircuitOp circuit,
-    SmallVectorImpl<CPUStreamSourcePort> &sources,
-    SmallVectorImpl<CPUStreamCountPort> &counts, std::string &error) {
+static LogicalResult deriveBufferedCPUStreamPorts(CircuitOp circuit,
+    SmallVectorImpl<goldengate::CPUStreamSourcePort> &sources,
+    SmallVectorImpl<goldengate::CPUStreamCountPort> &counts, std::string &error,
+    StringRef portBase, StringRef queueBase, StringRef widgetBase) {
+  std::string countBase = portBase.str() + "_count";
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto find = [&](StringRef name) -> FModuleOp {
     for (auto m : circuit.getOps<FModuleOp>()) if (m.getName() == name) return m;
     return {};
   };
   auto top = find(circuit.getName());
-  if (!top) return reject("Rocket CPU stream catalog requires an active top");
+  if (!top) return reject("Buffered CPU stream catalog requires an active top");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx);
   auto bit = UIntType::get(ctx, 1), word = UIntType::get(ctx, 512);
   auto token = BundleType::get(ctx, {{b.getStringAttr("ready"), true, bit},
@@ -521,26 +525,26 @@ LogicalResult goldengate::deriveRocketCPUStreamPorts(CircuitOp circuit,
   unsigned banks = 0, countBanks = 0;
   for (auto [i, p] : llvm::enumerate(top.getPorts())) {
     StringRef portName = p.name.getValue();
-    bool isCount = portName.starts_with("tracerv_stream_count");
-    StringRef base = isCount ? "tracerv_stream_count" : "tracerv_stream";
+    bool isCount = portName.starts_with(countBase);
+    StringRef base = isCount ? StringRef(countBase) : portBase;
     if (!portName.starts_with(base)) continue;
     StringRef suffix = portName.drop_front(base.size());
     unsigned index = 0;
     if (!suffix.empty() && (!suffix.consume_front("_") || suffix.empty() ||
         suffix.getAsInteger(10, index) || index == 0 || suffix != std::to_string(index)))
-      return reject("Rocket CPU catalog has a noncanonical TracerV port");
-    if (index >= data.size()) return reject("Rocket CPU catalog has a sparse TracerV index");
+      return reject("Buffered CPU catalog has a noncanonical stream port");
+    if (index >= data.size()) return reject("Buffered CPU catalog has a sparse TracerV index");
     auto &ports = isCount ? count : data;
     if (ports[index] || p.direction != Direction::Out ||
         p.type != (isCount ? Type(UIntType::get(ctx, 13)) : Type(token)))
-      return reject("Rocket CPU catalog has duplicate or mistyped TracerV ports");
+      return reject("Buffered CPU catalog has duplicate or mistyped stream ports");
     ports[index] = top.getArgument(i);
     (isCount ? countBanks : banks)++;
   }
   if (!banks || banks != countBanks)
-    return reject("Rocket CPU stream catalog needs paired buffered TracerV payload/count ports");
+    return reject("Buffered CPU stream catalog needs paired buffered stream payload/count ports");
   for (unsigned i = 0; i < banks; ++i)
-    if (!data[i] || !count[i]) return reject("Rocket CPU catalog has a missing TracerV payload/count pair");
+    if (!data[i] || !count[i]) return reject("Buffered CPU catalog has a missing stream payload/count pair");
   using Path = SmallVector<InstanceOp>;
   struct Endpoint { FModuleOp queue; Path path; unsigned port = 0; };
   auto trace = [&](Value value) -> Endpoint {
@@ -560,48 +564,55 @@ LogicalResult goldengate::deriveRocketCPUStreamPorts(CircuitOp circuit,
       unsigned port = cast<OpResult>(value).getResultNumber();
       if (module.getPortDirection(port) != Direction::Out) return {};
       path.push_back(inst);
-      if (module.getName() == "GGTracerVStreamQueue6144" ||
-          module.getName().starts_with("GGTracerVStreamQueue6144_")) return {module, path, port};
+      if (module.getName() == queueBase ||
+          module.getName().starts_with(queueBase.str() + "_")) return {module, path, port};
       value = module.getArgument(port);
     }
     return {};
   };
-  SmallVector<CPUStreamSourcePort> outgoing;
-  SmallVector<CPUStreamCountPort> registers;
+  SmallVector<goldengate::CPUStreamSourcePort> outgoing;
+  SmallVector<goldengate::CPUStreamCountPort> registers;
   SmallVector<Path> queuePaths;
   for (unsigned i = 0; i < banks; ++i) {
     auto payload = trace(data[i]), occupancy = trace(count[i]);
     if (!payload.queue || !occupancy.queue || payload.path != occupancy.path ||
         payload.port != 3 || occupancy.port != 4)
-      return reject("Rocket CPU payload/count must forward the same live TracerV queue instance");
+      return reject("Buffered CPU payload/count must forward the same live stream queue instance");
     if (llvm::is_contained(queuePaths, payload.path))
-      return reject("Rocket CPU catalog producers alias one queue instance");
+      return reject("Buffered CPU catalog producers alias one queue instance");
     queuePaths.push_back(payload.path);
     auto queue = payload.queue;
     std::string suffix = i ? "_" + std::to_string(i) : "";
-    std::string streamName = "TRACERVBRIDGEMODULE_" + std::to_string(i) + "_to_cpu_stream";
+    std::string streamName = widgetBase.str() + "_" + std::to_string(i) + "_to_cpu_stream";
     auto info = queue->getAttrOfType<DictionaryAttr>("goldengate.streamParameters");
     auto name = info ? info.getAs<StringAttr>("name") : StringAttr{};
     auto depth = info ? info.getAs<IntegerAttr>("depth") : IntegerAttr{};
     auto width = info ? info.getAs<IntegerAttr>("widthBytes") : IntegerAttr{};
     auto index = info ? info.getAs<IntegerAttr>("index") : IntegerAttr{};
-    if (!name || name.getValue() != streamName || queue.getName() != "GGTracerVStreamQueue6144" + suffix ||
+    if (!name || name.getValue() != streamName || queue.getName() != queueBase.str() + suffix ||
         !depth || depth.getInt() != 6144 || !width || width.getInt() != 64 || !index || index.getInt() != i ||
         queue.getNumPorts() != 5 || queue.getPortType(3) != token || queue.getPortType(4) != UIntType::get(ctx, 13))
-      return reject("Rocket CPU catalog queue identity or geometry differs");
+      return reject("Buffered CPU catalog queue identity or geometry differs");
     unsigned memories = 0;
     for (auto mem : queue.getOps<MemOp>()) {
       ++memories;
       if (mem.getDepth() != 6144 || mem.getDataType() != word)
-        return reject("Rocket CPU catalog queue storage differs from allocation");
+        return reject("Buffered CPU catalog queue storage differs from allocation");
     }
-    if (memories != 1) return reject("Rocket CPU catalog requires one native queue memory");
-    outgoing.push_back({streamName, "tracerv_stream" + suffix, 6144});
-    registers.push_back({streamName, "tracerv_stream_count" + suffix, 13});
+    if (memories != 1) return reject("Buffered CPU catalog requires one native queue memory");
+    outgoing.push_back({streamName, portBase.str() + suffix, 6144});
+    registers.push_back({streamName, countBase + suffix, 13});
   }
   sources.assign(outgoing.begin(), outgoing.end());
   counts.assign(registers.begin(), registers.end());
   return success();
+}
+
+LogicalResult goldengate::deriveRocketCPUStreamPorts(CircuitOp circuit,
+    SmallVectorImpl<CPUStreamSourcePort> &sources,
+    SmallVectorImpl<CPUStreamCountPort> &counts, std::string &error) {
+  return deriveBufferedCPUStreamPorts(circuit, sources, counts, error,
+      "tracerv_stream", "GGTracerVStreamQueue6144", "TRACERVBRIDGEMODULE");
 }
 
 LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
@@ -613,8 +624,10 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
   SmallVector<CPUStreamCountPort> registers;
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("CPU stream catalog needs retained bridge annotations");
-  unsigned nics = 0, tracers = 0;
-  SmallVector<std::pair<bool, unsigned>> producerOrder;
+  unsigned nics = 0, tracers = 0, cospikes = 0, ctcs = 0;
+  // Family-local queue identities become direction-local DMA indices in the
+  // original BridgeIO order. NIC incoming counts follow all outgoing counts.
+  SmallVector<std::pair<unsigned, unsigned>> producerOrder;
   for (auto a : raw) {
     auto d = dyn_cast<DictionaryAttr>(a);
     auto cls = d ? d.getAs<StringAttr>("class") : StringAttr{};
@@ -622,10 +635,21 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
     if (cls == "firesim.lib.bridgeutils.BridgeIOAnnotation" &&
         widget == "firechip.goldengateimplementations.SimpleNICBridgeModule") {
       if (d.get("widgetConstructorKey")) return reject("CPU catalog needs constructor-free NIC");
-      producerOrder.emplace_back(true, nics++);
+      producerOrder.emplace_back(0, nics++);
     } else if (cls == "firesim.lib.bridgeutils.BridgeIOAnnotation" &&
         widget == "firechip.goldengateimplementations.TracerVBridgeModule") {
-      producerOrder.emplace_back(false, tracers++);
+      producerOrder.emplace_back(1, tracers++);
+    } else if (cls == "firesim.lib.bridgeutils.BridgeIOAnnotation" &&
+        widget == "firechip.goldengateimplementations.CospikeBridgeModule") {
+      CospikeConfig config;
+      if (!config.parse(d.getAs<DictionaryAttr>("widgetConstructorKey")))
+        return reject("CPU catalog needs a source-compatible Cospike constructor");
+      producerOrder.emplace_back(2, cospikes++);
+    } else if (cls == "firesim.lib.bridgeutils.BridgeIOAnnotation" &&
+               widget == "firechip.goldengateimplementations.CTCBridgeModule") {
+      if (d.get("widgetConstructorKey") || ctcs)
+        return reject("CPU catalog requires one constructor-free CTC bridge");
+      producerOrder.emplace_back(3, ctcs++);
     }
   }
   if (tracers) {
@@ -641,7 +665,25 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
   }
   if (tracers != outgoing.size())
     return reject("CPU catalog TracerV constructor count differs from live queues");
-  if (nics) {
+  if (cospikes) {
+    SmallVector<CPUStreamSourcePort> extraSources;
+    SmallVector<CPUStreamCountPort> extraCounts;
+    if (failed(deriveBufferedCPUStreamPorts(circuit, extraSources, extraCounts,
+        error, "cospike_stream", "GGCospikeStreamQueue6144", "COSPIKEBRIDGEMODULE"))) return failure();
+    if (extraSources.size() != cospikes)
+      return reject("CPU catalog Cospike constructor count differs from live queues");
+    outgoing.append(extraSources.begin(), extraSources.end());
+    registers.append(extraCounts.begin(), extraCounts.end());
+  } else {
+    FModuleOp active;
+    for (auto module : circuit.getOps<FModuleOp>())
+      if (module.getName() == circuit.getName()) active = module;
+    if (!active) return reject("CPU stream catalog requires an active top");
+    for (auto port : active.getPorts())
+      if (port.name.getValue().starts_with("cospike_stream"))
+        return reject("CPU stream catalog has Cospike ports without a constructor");
+  }
+  if (nics || ctcs) {
     auto find = [&](StringRef name) -> FModuleOp {
       for (auto m : circuit.getOps<FModuleOp>()) if (m.getName() == name) return m;
       return {};
@@ -680,7 +722,8 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
         unsigned i = cast<OpResult>(value).getResultNumber();
         if (!module || module.getPortDirection(i) != (input ? Direction::In : Direction::Out)) return {};
         path.push_back(inst);
-        if (module.getName() == "GGNICCPUStreamQueue3072") return {module, path, i};
+        if (module.getName() == "GGNICCPUStreamQueue3072" ||
+            module.getName() == "GGCTCCPUStreamQueue3072") return {module, path, i};
         value = module.getArgument(i);
       }
       return {};
@@ -688,12 +731,13 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
     SmallVector<Path> queuePaths;
     SmallVector<CPUStreamSourcePort> nicOutgoing;
     SmallVector<CPUStreamCountPort> nicOutgoingCounts;
-    for (unsigned widget = 0; widget < nics; ++widget) {
+    for (unsigned widget = 0; widget < nics + ctcs; ++widget) {
+    bool ctc = widget >= nics;
     for (bool input : {false, true}) {
-      std::string prefix = nics == 1 ? "nic_" : "nic" + std::to_string(widget) + "_";
+      std::string prefix = ctc ? "ctc_" : nics == 1 ? "nic_" : "nic" + std::to_string(widget) + "_";
       std::string payloadName = prefix + (input ? "from_host_stream" : "to_host_stream");
       std::string countName = payloadName + "_count";
-      std::string streamName = "SIMPLENICBRIDGEMODULE_" + std::to_string(widget) +
+      std::string streamName = (ctc ? "CTCBRIDGEMODULE_0" : "SIMPLENICBRIDGEMODULE_" + std::to_string(widget)) +
           (input ? "_from_cpu_stream" : "_to_cpu_stream");
       auto payload = trace(port(payloadName, token, input ? Direction::In : Direction::Out), input);
       auto occupancy = trace(port(countName, countType, Direction::Out), false);
@@ -707,7 +751,8 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
       auto info = payload.path.back()->getAttrOfType<DictionaryAttr>("goldengate.streamParameters");
       auto depth = info ? info.getAs<IntegerAttr>("depth") : IntegerAttr{};
       auto width = info ? info.getAs<IntegerAttr>("widthBytes") : IntegerAttr{};
-      if (!info || info.getAs<StringAttr>("name") != streamName ||
+      if (queue.getName() != (ctc ? "GGCTCCPUStreamQueue3072" : "GGNICCPUStreamQueue3072") ||
+          !info || info.getAs<StringAttr>("name") != streamName ||
           info.getAs<StringAttr>("direction") != (input ? "fromHostCPU" : "toHostCPU") ||
           !depth || depth.getInt() != 3072 || !width || width.getInt() != 64 ||
           queue.getNumPorts() != 5 || queue.getPortType(2) != token ||
@@ -730,19 +775,26 @@ LogicalResult goldengate::deriveCPUStreamPorts(CircuitOp circuit,
     registers.insert(registers.begin(), nicOutgoingCounts.begin(), nicOutgoingCounts.end());
   }
   // FPGATop constructs its ListMap in BridgeIO annotation order and filters
-  // that same order separately for each stream direction. Keep NIC and TracerV
+  // that same order separately for each stream direction. Keep NIC, TracerV and Cospike
   // interleaving for read windows and source count words; sink count words then
   // follow in the independently filtered from-host order.
   SmallVector<CPUStreamSourcePort> orderedSources;
   SmallVector<CPUStreamCountPort> orderedCounts;
-  for (auto [nic, index] : producerOrder) {
-    unsigned position = nic ? index : nics + index;
+  SmallVector<CPUStreamSourcePort> orderedSinks;
+  SmallVector<CPUStreamCountPort> sinkCounts;
+  for (auto [family, index] : producerOrder) {
+    unsigned position = family == 0 ? index : family == 3 ? nics + index :
+        nics + ctcs + (family == 1 ? 0 : tracers) + index;
+    if (family == 0 || family == 3) {
+      orderedSinks.push_back(incoming[position]);
+      sinkCounts.push_back(registers[outgoing.size() + position]);
+    }
     orderedSources.push_back(outgoing[position]);
     orderedCounts.push_back(registers[position]);
   }
-  orderedCounts.append(registers.begin() + outgoing.size(), registers.end());
+  orderedCounts.append(sinkCounts.begin(), sinkCounts.end());
   sources.assign(orderedSources.begin(), orderedSources.end());
-  sinks.assign(incoming.begin(), incoming.end());
+  sinks.assign(orderedSinks.begin(), orderedSinks.end());
   counts.assign(orderedCounts.begin(), orderedCounts.end());
   return success();
 }
@@ -771,6 +823,9 @@ LogicalResult goldengate::addCPUStreamRead(CircuitOp circuit, std::string &error
 
 LogicalResult goldengate::addCPUStreamRead(
     CircuitOp circuit, ArrayRef<CPUStreamSourcePort> sources, std::string &error) {
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   constexpr llvm::StringLiteral helperName = "GGCPUStreamRead";
   constexpr llvm::StringLiteral wrapperName = "GGCPUStreamReadWrapper";
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
@@ -835,10 +890,10 @@ LogicalResult goldengate::addCPUStreamRead(
     helperPorts.push_back({b.getStringAttr(n), uint(w), d});
   };
   append("ar_ready", 1, Direction::Out); append("ar_valid", 1, Direction::In);
-  append("ar_bits_id", 16, Direction::In); append("ar_bits_addr", 64, Direction::In);
+  append("ar_bits_id", cpuIDBits, Direction::In); append("ar_bits_addr", 64, Direction::In);
   append("ar_bits_len", 8, Direction::In); append("ar_bits_size", 3, Direction::In);
   append("r_ready", 1, Direction::In); append("r_valid", 1, Direction::Out);
-  append("r_bits_id", 16, Direction::Out); append("r_bits_data", 512, Direction::Out);
+  append("r_bits_id", cpuIDBits, Direction::Out); append("r_bits_data", cpuDataBits, Direction::Out);
   append("r_bits_last", 1, Direction::Out); append("r_bits_resp", 2, Direction::Out);
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto helper = b.create<FModuleOp>(loc, b.getStringAttr(helperName), ConventionAttr::get(context, Convention::Internal), helperPorts);
@@ -849,9 +904,9 @@ LogicalResult goldengate::addCPUStreamRead(
   auto both = [&](Value a, Value c) -> Value { return b.create<AndPrimOp>(loc, a, c); };
   auto connect = [&](Value d, Value s) { b.create<StrictConnectOp>(loc, d, s); };
   auto mux = [&](Value c, Value y, Value n) -> Value { return b.create<MuxPrimOp>(loc, c, y, n); };
-  // AXI ports follow the ordered source ports. Equal-width StreamWidthAdapter
-  // forwards each buffered payload directly. Every counter observes the shared
-  // R.fire, including counters for unselected streams (Scala's exact behavior).
+  // Burst counters observe shared R.fire, including unselected streams.
+  // Narrow-beat adapter state is separate: only the selected stream advances
+  // its slice, and only its last slice consumes a buffered 512-bit word.
   auto axi = [&](unsigned i) { return arg(firstHelperAXI + i); };
   SmallVector<Value> counters, grants, lasts, valids;
   for (unsigned i = 0; i < sources.size(); ++i) {
@@ -865,7 +920,7 @@ LogicalResult goldengate::addCPUStreamRead(
   for (Value v : ArrayRef<Value>(valids).drop_front()) valid = b.create<OrPrimOp>(loc, valid, v);
   Value fire = both(valid, axi(6));
   Value arReady;
-  Value data = sources.size() == 1 ? field(arg(2), "bits") : constant(512, 0);
+  Value data = sources.size() == 1 ? field(arg(2), "bits") : constant(cpuDataBits, 0);
   Value last = sources.size() == 1 ? lasts.front() : constant(1, 0);
   for (unsigned i = 0; i < sources.size(); ++i) {
     Value beats = counters[i];
@@ -875,17 +930,43 @@ LogicalResult goldengate::addCPUStreamRead(
     // gated by AR valid, nor queue ready by queue valid.
     Value ready = both(grants[i], both(axi(6), both(field(arg(2 + i), "valid"), lasts[i])));
     arReady = arReady ? Value(b.create<OrPrimOp>(loc, arReady, ready)) : ready;
-    connect(field(arg(2 + i), "ready"), both(grants[i], both(axi(1), axi(6))));
+    Value streamReady = both(grants[i], both(axi(1), axi(6)));
+    Value streamData = field(arg(2 + i), "bits");
+    if (cpuDataBits < 512) {
+      unsigned slices = 512 / cpuDataBits;
+      unsigned sliceBits = llvm::Log2_32(slices);
+      Value slice = b.create<RegResetOp>(loc, uint(sliceBits), arg(0), arg(1),
+          constant(sliceBits, 0), sources.size() == 1 ? "wide_beats" :
+          "wide_beats_" + std::to_string(i)).getResult();
+      Value finalSlice = b.create<EQPrimOp>(loc, slice,
+          constant(sliceBits, slices - 1));
+      Value sliceFire = both(streamReady, field(arg(2 + i), "valid"));
+      Value nextSlice = mux(finalSlice, constant(sliceBits, 0),
+          b.create<BitsPrimOp>(loc,
+              b.create<AddPrimOp>(loc, slice, constant(sliceBits, 1)),
+              sliceBits - 1, 0));
+      connect(slice, mux(sliceFire, nextSlice, slice));
+      streamReady = both(finalSlice, streamReady);
+      Value selected = b.create<BitsPrimOp>(loc, streamData, cpuDataBits - 1, 0);
+      for (unsigned n = 1; n < slices; ++n)
+        selected = mux(b.create<EQPrimOp>(loc, slice, constant(sliceBits, n)),
+            b.create<BitsPrimOp>(loc, streamData, (n + 1) * cpuDataBits - 1,
+                                n * cpuDataBits), selected);
+      streamData = selected;
+      if (sources.size() == 1) data = streamData;
+    }
+    connect(field(arg(2 + i), "ready"), streamReady);
     if (sources.size() != 1) {
-      data = mux(grants[i], field(arg(2 + i), "bits"), data);
+      data = mux(grants[i], streamData, data);
       last = mux(grants[i], lasts[i], last);
     }
   }
   connect(axi(0), arReady); connect(axi(7), valid); connect(axi(8), axi(2));
   connect(axi(9), data); connect(axi(10), last); connect(axi(11), constant(2, 0));
-  Value permitted = b.create<OrPrimOp>(loc, b.create<NotPrimOp>(loc, axi(1)), b.create<EQPrimOp>(loc, axi(5), constant(3, 6)));
+  Value permitted = b.create<OrPrimOp>(loc, b.create<NotPrimOp>(loc, axi(1)), b.create<EQPrimOp>(loc, axi(5), constant(3, llvm::Log2_32(cpuDataBits / 8))));
   b.create<AssertOp>(loc, arg(0), permitted, b.create<NotPrimOp>(loc, arg(1)),
-      "CPUManagedStreamEngine requires 64-byte read beats", ValueRange{}, "");
+      cpuDataBits == 512 ? "CPUManagedStreamEngine requires 64-byte read beats" :
+      "CPUManagedStreamEngine read beat size differs from its platform", ValueRange{}, "");
   helper->setAttr("goldengate.streamAddressSpaceBits", b.getI64IntegerAttr(addressSpaceBits));
   SmallVector<Attribute> allocations;
   for (auto [i, source] : llvm::enumerate(sources))

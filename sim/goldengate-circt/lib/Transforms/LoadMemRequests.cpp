@@ -1,10 +1,10 @@
 // See LICENSE for license details.
 // Port LoadMemWidget's Queue_27 and priority Arbiter from the recorded U250
 // oracle. Required: uninstantiated LoadMem writer top, rawAnnotations, exact
-// host clock/reset and addr34/len34 request boundary, fresh helper names.
+// host clock/reset and platform-sized address/length boundary, fresh helper names.
 // Preserve RAM zero bits and reset-time writes; reset flushes only queue control.
-// The recorded single-region U250 zero-fill profile is base=0, 16 GiB (2^31
-// eight-byte beats). General host DRAM configuration is not yet supported.
+// Zero-fill starts at host base zero and covers the page-aligned allocation
+// derived from the retained MainMemory_0 constructor.
 // Consume the writer request ports; expose queued writes and zero-fill valid.
 // ZERO_FINISHED observes writer req.ready, as in Scala LoadMem.scala.
 // Retarget circuit and copied ports; consumed targets remain on the inner top.
@@ -12,10 +12,15 @@
 // MMIO, write data FIFO, read path and host interconnect remain unported.
 #include "goldengate/LoadMemWriter.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::addLoadMemRequests(CircuitOp circuit, std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
+  uint64_t zeroFillBytes;
+  if(failed(getLoadMemZeroFillBytes(circuit,hostAddrBits,zeroFillBytes,error)))return failure();
   constexpr llvm::StringLiteral wrapperName = "GGLoadMemRequestWrapper";
   constexpr llvm::StringLiteral queueName = "GGLoadMemRequestQueue2";
   constexpr llvm::StringLiteral arbiterName = "GGLoadMemRequestArbiter";
@@ -35,7 +40,7 @@ LogicalResult goldengate::addLoadMemRequests(CircuitOp circuit, std::string &err
   auto bit = uint(1);
   const llvm::StringRef names[]{"hostClock", "hostReset", "loadmem_req_ready", "loadmem_req_valid",
       "loadmem_req_bits_zero", "loadmem_req_bits_addr", "loadmem_req_bits_len"};
-  const unsigned widths[]{0, 1, 1, 1, 1, 34, 34};
+  const unsigned widths[]{0, 1, 1, 1, 1, hostAddrBits, hostAddrBits};
   unsigned indices[7];
   for (unsigned j = 0; j < 7; ++j) {
     std::optional<unsigned> found;
@@ -99,11 +104,11 @@ LogicalResult goldengate::addLoadMemRequests(CircuitOp circuit, std::string &err
   };
 
   auto payload = BundleType::get(context, {{b.getStringAttr("zero"), false, bit},
-      {b.getStringAttr("addr"), false, uint(34)}, {b.getStringAttr("len"), false, uint(34)}});
+      {b.getStringAttr("addr"), false, uint(hostAddrBits)}, {b.getStringAttr("len"), false, uint(hostAddrBits)}});
   auto queue = makeQueue(queueName, payload);
   const llvm::StringRef anames[]{"in_0_ready", "in_0_valid", "in_0_bits_zero", "in_0_bits_addr", "in_0_bits_len",
       "in_1_ready", "in_1_valid", "out_ready", "out_valid", "out_bits_zero", "out_bits_addr", "out_bits_len"};
-  const unsigned awidths[]{1, 1, 1, 34, 34, 1, 1, 1, 1, 1, 34, 34};
+  const unsigned awidths[]{1, 1, 1, hostAddrBits, hostAddrBits, 1, 1, 1, 1, 1, hostAddrBits, hostAddrBits};
   SmallVector<PortInfo> aport;
   for (unsigned i = 0; i < 12; ++i) aport.push_back({b.getStringAttr(anames[i]), uint(awidths[i]),
       i == 0 || i == 5 || i >= 8 ? Direction::Out : Direction::In});
@@ -111,15 +116,15 @@ LogicalResult goldengate::addLoadMemRequests(CircuitOp circuit, std::string &err
   auto arbiter = b.create<FModuleOp>(loc, b.getStringAttr(arbiterName),
       ConventionAttr::get(context, Convention::Internal), aport);
   arbiter->setAttr("goldengate.zeroFillBase", b.getI64IntegerAttr(0));
-  arbiter->setAttr("goldengate.zeroFillBeats", b.getI64IntegerAttr(uint64_t(1) << 31));
+  arbiter->setAttr("goldengate.zeroFillBeats", b.getI64IntegerAttr(zeroFillBytes >> 3));
   b.setInsertionPointToStart(arbiter.getBodyBlock());
   auto a = [&](unsigned i) { return arbiter.getBodyBlock()->getArgument(i); };
   connect(a(0), a(7));
   connect(a(5), b.create<AndPrimOp>(loc, b.create<NotPrimOp>(loc, a(1)), a(7)));
   connect(a(8), b.create<OrPrimOp>(loc, a(1), a(6)));
   connect(a(9), b.create<MuxPrimOp>(loc, a(1), a(2), constant(1, 1)));
-  connect(a(10), b.create<MuxPrimOp>(loc, a(1), a(3), constant(34, 0)));
-  connect(a(11), b.create<MuxPrimOp>(loc, a(1), a(4), constant(34, uint64_t(1) << 31)));
+  connect(a(10), b.create<MuxPrimOp>(loc, a(1), a(3), constant(hostAddrBits, 0)));
+  connect(a(11), b.create<MuxPrimOp>(loc, a(1), a(4), constant(hostAddrBits, zeroFillBytes >> 3)));
 
   SmallVector<PortInfo> ports; SmallVector<unsigned> copied;
   for (auto [i, p] : llvm::enumerate(inner.getPorts()))
@@ -127,7 +132,7 @@ LogicalResult goldengate::addLoadMemRequests(CircuitOp circuit, std::string &err
   unsigned writeReady = ports.size();
   const llvm::StringRef fresh[]{"loadmem_write_ready", "loadmem_write_valid", "loadmem_write_bits_addr", "loadmem_write_bits_len",
       "loadmem_zero_ready", "loadmem_zero_valid", "loadmem_zero_finished"};
-  const unsigned fwidths[]{1, 1, 34, 34, 1, 1, 1};
+  const unsigned fwidths[]{1, 1, hostAddrBits, hostAddrBits, 1, 1, 1};
   for (unsigned i = 0; i < 7; ++i) ports.push_back({b.getStringAttr(fresh[i]), uint(fwidths[i]),
       i == 0 || i == 4 || i == 6 ? Direction::Out : Direction::In});
   b.setInsertionPointToEnd(circuit.getBodyBlock());

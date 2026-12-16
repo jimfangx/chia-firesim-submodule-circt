@@ -7,7 +7,8 @@
 #include <string>
 namespace goldengate {
 // Explicit allocator order of buffered outgoing streams on the active top.
-// The supported U250 boundary has 512-bit payloads and 64-bit DMA addresses.
+// Stream payloads are 512 bits; platform AXI beats are 128, 256 or 512 bits.
+// DMA addresses remain 64 bits.
 struct CPUStreamSourcePort {
   std::string streamName;
   std::string portName;
@@ -22,10 +23,10 @@ mlir::LogicalResult deriveRocketCPUStreamPorts(
     circt::firrtl::CircuitOp circuit,
     llvm::SmallVectorImpl<CPUStreamSourcePort> &sources,
     llvm::SmallVectorImpl<CPUStreamCountPort> &counts, std::string &error);
-// Resolve the supported NIC + TracerV catalog from live queue connections.
+// Resolve the supported NIC, TracerV and Cospike catalog from live queues.
 // Sink descriptors use the same buffer geometry and a separate ordered list.
 // Sources precede sinks in the count bank. Directional DMA indices are assigned
-// independently; NIC precedes TracerV in SFC bridge constructor order. All
+// independently, preserving BridgeIO order across all source families. All
 // output lists and IR remain unchanged on rejection.
 mlir::LogicalResult deriveCPUStreamPorts(
     circt::firrtl::CircuitOp circuit,
@@ -34,7 +35,9 @@ mlir::LogicalResult deriveCPUStreamPorts(
     llvm::SmallVectorImpl<CPUStreamCountPort> &counts, std::string &error);
 // Consume Decoupled512 outputs into one AXI AR/R interface. Allocate equal
 // windows using ceilLog2(64 * max(depth)); every stream counter follows the
-// global R handshake, as in CPUManagedStreamEngine. No annotations consumed.
+// global R handshake, as in CPUManagedStreamEngine. Narrow slice state is
+// independent per stream, advances only on that stream's read, and survives
+// partial AXI transactions. No annotations consumed.
 // Validate all ports, identities and address allocations before mutation.
 mlir::LogicalResult addCPUStreamRead(
     circt::firrtl::CircuitOp circuit,

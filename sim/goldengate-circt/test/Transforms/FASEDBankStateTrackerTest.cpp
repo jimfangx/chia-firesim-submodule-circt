@@ -2,6 +2,7 @@
 #include "goldengate/FASEDBankStateTracker.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/DenseMap.h"
@@ -82,9 +83,15 @@ struct Reference {
     if(reset) { active=false; delay.fill(0); } // openRowAddr is not reset.
   }
 };
-void behavior(MLIRContext &ctx, llvm::StringRef output) {
+void behavior(MLIRContext &ctx, llvm::StringRef output, unsigned sizeBits=34) {
   auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
   auto circuit=*root->getOps<CircuitOp>().begin();
+  const unsigned rowBits=sizeBits-8;
+  const unsigned rowMask=(1u<<rowBits)-1;
+  if (sizeBits!=34) {
+    OpBuilder b(&ctx);
+    circuit->setAttr("goldengate.fasedDRAMSizeBits",b.getI32IntegerAttr(sizeBits));
+  }
   circuit->setAttr("test.keep",StringAttr::get(&ctx,"identity"));
   auto before=print((*circuit.getOps<FModuleOp>().begin()).getOperation());
   FModuleOp helper; std::string error;
@@ -98,7 +105,7 @@ void behavior(MLIRContext &ctx, llvm::StringRef output) {
   for(unsigned i=0;i<names.size();++i)sim.timings[names[i]]=defaults[i];
   require(sim.registers.size()==5,"unexpected bank state");
   auto timings=cast<BundleType>(helper.getPorts()[7].type);
-  require(timings.getElements().size()==17&&*cast<UIntType>(helper.getPorts()[6].type).getWidth()==26,"selected organization shape");
+  require(timings.getElements().size()==17&&*cast<UIntType>(helper.getPorts()[6].type).getWidth()==rowBits,"selected organization shape");
   unsigned cases=0,illegal=0,stalledReset=0,underflows=0,smallerSets=0;
   auto sample=[&](bool reset,bool fire,unsigned cmd,bool uses,bool autoPRE,unsigned row) {
     sim.memo.clear();sim.put(1,reset);sim.put(2,fire);sim.put(3,cmd);sim.put(4,uses);sim.put(5,autoPRE);sim.put(6,row);
@@ -125,18 +132,18 @@ void behavior(MLIRContext &ctx, llvm::StringRef output) {
   sample(true,true,0,false,false,0);
   // Defaults, open/closed page, commands that do not use this bank, and waits.
   for(unsigned cmd=0;cmd<8;++cmd)for(bool ap:{false,true})for(bool use:{false,true}) {
-    sample(false,true,cmd,use,ap,(1u<<26)-1);
+    sample(false,true,cmd,use,ap,rowMask);
     for(unsigned i=0;i<170;++i)sample(false,true,0,false,false,0);
   }
   // Exhaust timing boundaries and reset/fire combinations, including underflow.
   for(unsigned value:{0u,1u,2u,63u,126u,127u}) {
     for(auto n:names)sim.timings[n]=value;
     for(unsigned cmd=0;cmd<8;++cmd)for(bool ap:{false,true})for(bool fire:{false,true})for(bool reset:{false,true})
-      sample(reset,fire,cmd,true,ap,unsigned(rng())&((1u<<26)-1));
+      sample(reset,fire,cmd,true,ap,unsigned(rng())&rowMask);
   }
   for(unsigned i=0;i<40000;++i) {
     for(auto n:names)sim.timings[n]=rng()%128;
-    sample(rng()%83==0,rng()%5!=0,rng()%8,rng()%4!=0,rng()%2,rng()&((1u<<26)-1));
+    sample(rng()%83==0,rng()%5!=0,rng()%8,rng()%4!=0,rng()%2,rng()&rowMask);
   }
   require(illegal&&stalledReset&&underflows&&smallerSets,"missing edge-case coverage");
   auto unchanged=print(root->getOperation()); FModuleOp sentinel=*circuit.getOps<FModuleOp>().begin();
@@ -154,7 +161,12 @@ void behavior(MLIRContext &ctx, llvm::StringRef output) {
 }
 }
 int main(int argc,char **argv) {
-  try { require(argc<=2,"usage: goldengate-fased-bank-state-tracker-test [helper.mlir]");
-    MLIRContext ctx; ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();behavior(ctx,argc==2?argv[1]:"");return 0; }
+  try { require(argc<=3,"usage: goldengate-fased-bank-state-tracker-test [helper.mlir [size-bits]]");
+    unsigned sizeBits=argc==3?std::stoul(argv[2]):34;
+    require(sizeBits==33||sizeBits==34||sizeBits==36,"unsupported DRAM size");
+    MLIRContext ctx; ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();
+    if(argc==1)for(unsigned bits:{33u,34u,36u})behavior(ctx,"",bits);
+    else behavior(ctx,argv[1],sizeBits);
+    return 0; }
   catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}
 }

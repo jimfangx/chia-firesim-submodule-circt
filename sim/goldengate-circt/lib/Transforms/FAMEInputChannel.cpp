@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/FAMEInputChannel.h"
+#include "goldengate/RetainedAnnotationTargets.h"
 #include "goldengate/FAMEClockEnable.h"
 #include "goldengate/FAMEClockGate.h"
 #include "FAMEPortAnnotations.h"
@@ -15,6 +16,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include <algorithm>
 #include <set>
+#include <map>
 
 using namespace circt::firrtl;
 using namespace mlir;
@@ -1052,6 +1054,9 @@ LogicalResult goldengate::internalizeFAMEOutputClocks(
   SmallVector<ClockOutput> clocks;
   SmallVector<ClockConnection> connections;
   std::set<unsigned> topPorts;
+  std::map<std::string, std::string> clockRenames;
+  auto circuit = top->getParentOfType<CircuitOp>();
+  const std::string prefix = "~" + circuit.getName().str() + "|" + top.getName().str();
   for (unsigned modelPort = 0; modelPort < model.getNumPorts(); ++modelPort) {
     if (model.getPortDirection(modelPort) != Direction::Out ||
         !isa<ClockType>(model.getPortType(modelPort))) continue;
@@ -1096,6 +1101,13 @@ LogicalResult goldengate::internalizeFAMEOutputClocks(
           hasPortAnnotations(top, *topPort) || top.getPorts()[*topPort].sym ||
           !top.getArgument(*topPort).hasOneUse())
         return reject("clock is not exclusively wired to an unannotated top port: " + name.str());
+      // The top observation disappears, but the clock declaration remains in
+      // this exact model instance. Preserve its complete path, including when
+      // several independent instances share the same definition.
+      auto retained = prefix + "/" + instance.getName().str() + ":" +
+                      model.getName().str() + ">" + name.str();
+      clockRenames.emplace(prefix + ">" + top.getPortName(*topPort).str(), retained);
+      clockRenames.emplace(prefix + ">" + instance.getName().str() + "." + name.str(), retained);
       connections.push_back({*topPort, connection});
     }
     clocks.push_back({modelPort, symbol});
@@ -1145,6 +1157,16 @@ LogicalResult goldengate::internalizeFAMEOutputClocks(
   }
   model.erasePorts(eraseModel);
   top.erasePorts(eraseTop);
+  if (auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations")) {
+    SmallVector<Attribute> updated;
+    for (auto attr : raw)
+      updated.push_back(mapRetainedAnnotationTargets(attr, [&](StringAttr target) {
+        auto found = clockRenames.find(target.getValue().str());
+        return found == clockRenames.end() ? target :
+            StringAttr::get(circuit.getContext(), found->second);
+      }));
+    circuit->setAttr("rawAnnotations", ArrayAttr::get(circuit.getContext(), updated));
+  }
   return success();
 }
 

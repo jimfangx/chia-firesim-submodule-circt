@@ -1,3 +1,4 @@
+#include "SelectedBoundaryChecks.h"
 // See LICENSE for license details.
 #include "goldengate/TSITokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
@@ -178,7 +179,7 @@ void wiring(MLIRContext &ctx, bool normalized = false) {
   require(sim.output(tsi.getResult(2), "hBits.tsi_in_ready").getBoolValue() && sim.output(tsi.getResult(2), "hBits.reset").getBoolValue() && sim.output(tsi.getResult(2), "hBits.tsi_out_bits").getZExtValue() == 0xDEADBEEF && sim.output(tsi.getResult(2), "hBits.tsi_out_valid").getBoolValue(), "toHost payload mapping differs");
   require(sim.output(inner.getResult(5), "bits.bits").getZExtValue() == 0x12345678 && sim.output(inner.getResult(5), "bits.valid").getBoolValue() && sim.output(inner.getResult(6), "bits").getBoolValue(), "fromHost payload mapping differs");
 }
-std::string print(ModuleOp root) { std::string s; llvm::raw_string_ostream o(s); root.print(o); return s; }
+std::string print(Operation *root) { std::string s; llvm::raw_string_ostream o(s); root->print(o); return s; }
 void annotationsAndRejection(MLIRContext &ctx) {
   auto root = fixture(ctx); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   auto old = c->getAttrOfType<ArrayAttr>("rawAnnotations");
@@ -192,6 +193,25 @@ void annotationsAndRejection(MLIRContext &ctx) {
       require(t && t->module.getModuleName() == (((j < 3) == (llvm::StringRef(side) == "sources")) ? "GGSimulationMasterBoundWrapper" : "GGTSITokenEngine"), "endpoint identity changed");
     }
   require(cast<DictionaryAttr>(raw[6]).getAs<StringAttr>("target") == "~GGTSITokenWrapper|GGTSITokenWrapper>other", "copied target not transferred");
+  for(unsigned mode=0;mode<6;++mode) {
+    auto other=fixture(ctx);auto oc=*other->getOps<CircuitOp>().begin();OpBuilder b(&ctx);
+    auto attrs=oc->getAttrOfType<ArrayAttr>("rawAnnotations");SmallVector<Attribute> changed(attrs.begin(),attrs.end());
+    NamedAttrList bridge(cast<DictionaryAttr>(changed[0])),key(cast<DictionaryAttr>(bridge.get("widgetConstructorKey")));
+    key.erase("memoryRegionNameOpt");
+    if(mode==1)key.set("memoryRegionNameOpt",b.getUnitAttr());
+    if(mode==2)key.set("memoryRegionNameOpt",b.getStringAttr("OtherMemory"));
+    if(mode==3)key.set("memoryRegionNameOpt",b.getI64IntegerAttr(0));
+    if(mode==4)key.set("memoryRegionNameOpt",b.getBoolAttr(false));
+    if(mode==5)key.set("memoryRegionNameOpt",b.getStringAttr(""));
+    bridge.set("widgetConstructorKey",key.getDictionary(&ctx));changed[0]=bridge.getDictionary(&ctx);oc->setAttr("rawAnnotations",b.getArrayAttr(changed));
+    auto saved=print(*other);auto result=goldengate::addTSITokenEngine(oc,error);
+    if(mode<3) {
+      require(succeeded(result)&&succeeded(verify(*other)),"TSI None or named-region constructor rejected");
+      auto lhs=cast<FModuleOp>(named(oc,"GGTSITokenEngine")->clone()),rhs=cast<FModuleOp>(named(c,"GGTSITokenEngine")->clone());
+      lhs->removeAttr("goldengate.bridgeConstructor");rhs->removeAttr("goldengate.bridgeConstructor");
+      require(print(lhs)==print(rhs),"TSI memory mode changed serial token hardware");lhs.erase();rhs.erase();
+    } else require(failed(result)&&print(*other)==saved,"malformed memory option accepted or mutated IR");
+  }
   auto before = print(*root); require(failed(goldengate::addTSITokenEngine(c, error)) && before == print(*root), "repeat mutated IR");
   for (unsigned mode = 0; mode < 9; ++mode) {
     auto bad = fixture(ctx); auto bc = *bad->getOps<CircuitOp>().begin(); OpBuilder b(&ctx);
@@ -237,6 +257,6 @@ int main(int argc, char **argv) {
     } catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
   }
   if (argc != 1) { llvm::errs() << "usage: goldengate-tsi-token-test [bound.mlir helpers.mlir]\n"; return 1; }
-  try { behavior(ctx); wiring(ctx); wiring(ctx, true); annotationsAndRejection(ctx); return 0; }
+  try { goldengate::test::selectedBoundaryChecks(ctx,[&](){return fixture(ctx);},[](CircuitOp c,std::string &e){return goldengate::addTSITokenEngine(c,e);},[](CircuitOp c,llvm::StringRef n,std::string &e){return goldengate::attachTSITokenEngine(c,n,e);},"GGTSITokenEngine"); behavior(ctx); wiring(ctx); wiring(ctx, true); annotationsAndRejection(ctx); return 0; }
   catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

@@ -36,6 +36,9 @@ struct LocalChannelDependency {
   std::vector<std::string> inputChannels;
   std::vector<std::string> unresolvedPorts;
   std::vector<std::string> unresolvedCauses;
+  // True only for unresolved external outputs or async readwrite memories.
+  // Terminal observers may wait for every input token in this case.
+  bool onlyOpaqueSources = false;
 };
 
 // One result per module-local output group, even when several instances or

@@ -15,6 +15,7 @@
 //   Reset is synchronous on the host clock; R responses retain their boundary.
 #include "goldengate/HostMemoryReadArbiter.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 #include <map>
@@ -24,6 +25,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::addHostMemoryReadArbiter(CircuitOp circuit,
                                                     std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr StringLiteral oldName="GGHostMemoryWriteResponseWrapper";
   constexpr StringLiteral newName="GGHostMemoryReadWrapper";
   constexpr StringLiteral helperName="GGHostMemoryReadArbiter";
@@ -36,7 +39,7 @@ LogicalResult goldengate::addHostMemoryReadArbiter(CircuitOp circuit,
     if(n==oldName)inner=f;
     if(n=="GGHostMemoryWriteResponseRouter")arbiter=f;
     if(auto key=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(key.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+      if(goldengate::getFASEDEffectiveEdge(circuit, key)){engine=f;++engines;}
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(circuit.getName()!=oldName||!inner||!arbiter||!engine||engines!=1||!raw)
@@ -54,9 +57,9 @@ LogicalResult goldengate::addHostMemoryReadArbiter(CircuitOp circuit,
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
     return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   if (engine.getName() != "GGFASEDTokenEngine" ||
-      !has(widths, "addrBits", 35) ||
+      !has(widths, "addrBits", goldengate::getFASEDGeometry(circuit).addrBits) ||
       !validFASEDGeometry(getFASEDGeometry(circuit)) ||
       !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
@@ -69,7 +72,7 @@ LogicalResult goldengate::addHostMemoryReadArbiter(CircuitOp circuit,
       {b.getStringAttr("valid"),false,uint(1)},{b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
   auto address=[&](unsigned id){return token({{"id",id},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
-    {"burst",2},{"size",3},{"len",8},{"addr",34}});};
+    {"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});};
   auto data=token({{"strb",8},{"last",1},{"data",64}});
   auto response=[&](unsigned id){return token({{"id",id},{"resp",2}});};
   auto write=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address(5)},
@@ -87,7 +90,7 @@ LogicalResult goldengate::addHostMemoryReadArbiter(CircuitOp circuit,
   };
   auto mem=port("fased_host_mem",remaining,Direction::Out),w=port("host_mem_write",write,Direction::Out);
   auto lr=port("loadmem_mem_ar_ready",uint(1),Direction::In),lv=port("loadmem_mem_ar_valid",uint(1),Direction::Out);
-  auto la=port("loadmem_mem_ar_bits_addr",uint(34),Direction::Out);
+  auto la=port("loadmem_mem_ar_bits_addr",uint(hostAddrBits),Direction::Out);
   auto clock=port("hostClock",ClockType::get(ctx),Direction::In),reset=port("hostReset",uint(1),Direction::In);
   if(!mem||!w||!lr||!lv||!la||!clock||!reset||old.count("host_mem"))
     return reject("host memory read arbiter requires exact LoadMem AR, FASED AR/R, AW/W/B and host clock/reset ports");
@@ -136,7 +139,7 @@ LogicalResult goldengate::addHostMemoryReadArbiter(CircuitOp circuit,
   auto inv=[&](Value x)->Value{return b.create<NotPrimOp>(loc,x);};
   auto cat=[&](Value x,Value y)->Value{return b.create<CatPrimOp>(loc,x,y);};
   auto bits=[&](Value x,unsigned hi,unsigned lo)->Value{return b.create<BitsPrimOp>(loc,x,hi,lo);};
-  auto load=token({{"addr",34}});
+  auto load=token({{"addr",hostAddrBits}});
   SmallVector<PortInfo> hp{{b.getStringAttr("clock"),ClockType::get(ctx),Direction::In},
     {b.getStringAttr("reset"),uint(1),Direction::In},{b.getStringAttr("load"),load,Direction::In},
     {b.getStringAttr("fased"),address(4),Direction::In},{b.getStringAttr("out"),address(5),Direction::Out}};

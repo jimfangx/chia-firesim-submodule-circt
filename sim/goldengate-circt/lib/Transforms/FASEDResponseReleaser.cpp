@@ -14,36 +14,43 @@
 // attached identities and constructor; hierarchy/target archive are extended.
 // Output invariants: targetFire-qualified occupancy/reset, unchanged payloads;
 // timing completion metadata and AW/W/AR model ready are explicit boundaries.
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/FASEDResponseReleaser.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
-                                                  std::string &error) {
-  constexpr llvm::StringLiteral helperName = "GGFASEDResponseReleaser";
-  const bool isSelectedPrint = circuit.getName() == "GGSelectedPrintFASEDWriteEgressWrapper";
-  llvm::StringRef wrapperName = isSelectedPrint
-      ? "GGSelectedPrintFASEDResponseReleaserWrapper" : "GGFASEDResponseReleaserWrapper";
+static LogicalResult addFASEDResponseReleaserOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selected,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selected,validateOnly,"FASEDWriteEgressWrapper","FASEDResponseReleaserWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
+  const std::string helperName=modelName("GGFASEDResponseReleaser");
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!isSelectedPrint && circuit.getName() != "GGFASEDWriteEgressWrapper")
+  if (!stage.accepts(circuit))
     return reject("FASED response releaser requires the active write egress wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == helperName || m.getModuleName() == wrapperName)
       return reject("FASED response releaser helper or wrapper already exists");
     if (m.getModuleName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw) return reject("FASED response releaser needs top, engine and annotations");
   auto key = engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
   auto widths = key ? key.getAs<DictionaryAttr>("axi4Widths") : DictionaryAttr();
   auto has = [&](llvm::StringRef n, int w) {
-    auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && a.getInt() == w;
+    auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth()<=64 && a.getInt() == w;
   };
-  if (!has("addrBits", 35) || !has("dataBits", 64) || !has("idBits", 4))
+  if (!has("addrBits", geometry.addrBits) || !has("dataBits", geometry.dataBits) || !has("idBits", geometry.idBits))
     return reject("FASED response releaser requires the recorded 35/64/4-bit profile");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
@@ -57,12 +64,12 @@ LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
     return bundle({{b.getStringAttr("ready"), !flipped, bit}, {b.getStringAttr("valid"), flipped, bit},
                    {b.getStringAttr("bits"), flipped, bits}});
   };
-  auto valid = bundle({{b.getStringAttr("valid"), false, bit}, {b.getStringAttr("bits"), false, uint(4)}});
-  auto address = payload({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},{"cache",4},
-                          {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
-  auto data = payload({{"user",1},{"strb",8},{"id",4},{"last",1},{"data",64}});
-  auto write = payload({{"user",1},{"id",4},{"resp",2}});
-  auto read = payload({{"user",1},{"id",4},{"last",1},{"data",64},{"resp",2}});
+  auto valid = bundle({{b.getStringAttr("valid"), false, bit}, {b.getStringAttr("bits"), false, uint(geometry.idBits)}});
+  auto address = payload({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},{"cache",4},
+                          {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
+  auto data = payload({{"user",1},{"strb",geometry.dataBits/8},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits}});
+  auto write = payload({{"user",1},{"id",geometry.idBits},{"resp",2}});
+  auto read = payload({{"user",1},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits},{"resp",2}});
   auto response = [&](BundleType bits) {
     return bundle({{b.getStringAttr("tReady"), true, bit}, {b.getStringAttr("hValid"), false, bit},
                    {b.getStringAttr("tBits"), false, bits}});
@@ -75,8 +82,8 @@ LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
                        {b.getStringAttr("b"), false, decoupled(write, true)},
                        {b.getStringAttr("ar"), false, decoupled(address)},
                        {b.getStringAttr("r"), false, decoupled(read, true)}});
-  const llvm::StringRef names[]{"hostClock", "fased_model_reset", "fased_tfire", "fased_timing",
-      "fased_read_egress_req", "fased_read_egress_resp", "fased_write_egress_req", "fased_write_egress_resp"};
+  const std::string names[]{"hostClock", modelName("fased_model_reset"), modelName("fased_tfire"), modelName("fased_timing"),
+      modelName("fased_read_egress_req"), modelName("fased_read_egress_resp"), modelName("fased_write_egress_req"), modelName("fased_write_egress_resp")};
   const Type types[]{ClockType::get(ctx), bit, bit, timing, valid, response(read), valid, response(write)};
   const Direction dirs[]{Direction::In, Direction::Out, Direction::Out, Direction::Out,
                         Direction::In, Direction::Out, Direction::In, Direction::Out};
@@ -89,20 +96,21 @@ LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
     indices[j] = *i;
   }
   for (auto p : inner.getPorts())
-    if (p.name == "fased_timing_requests" || p.name == "fased_next_read" || p.name == "fased_next_write")
+    if (p.name == modelName("fased_timing_requests") || p.name == modelName("fased_next_read") || p.name == modelName("fased_next_write"))
       return reject("FASED response releaser boundary already exists");
   bool used = false; circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("FASED response releaser needs an uninstantiated top");
   auto egressReq = bundle({{b.getStringAttr("b"), false, valid}, {b.getStringAttr("r"), false, valid}});
   auto egressResp = bundle({{b.getStringAttr("bBits"), false, write}, {b.getStringAttr("bReady"), true, bit},
                            {b.getStringAttr("rBits"), false, read}, {b.getStringAttr("rReady"), true, bit}});
-  auto nextRead = decoupled(payload({{"id",4},{"len",8}}));
-  auto nextWrite = decoupled(payload({{"id",4}}));
+  auto nextRead = decoupled(payload({{"id",geometry.idBits},{"len",8}}));
+  auto nextWrite = decoupled(payload({{"id",geometry.idBits}}));
   SmallVector<PortInfo> hp{{b.getStringAttr("clock"), types[0], Direction::In},
       {b.getStringAttr("reset"), bit, Direction::In}, {b.getStringAttr("targetFire"), bit, Direction::In},
       {b.getStringAttr("b"), decoupled(write), Direction::Out}, {b.getStringAttr("r"), decoupled(read), Direction::Out},
       {b.getStringAttr("egressReq"), egressReq, Direction::Out}, {b.getStringAttr("egressResp"), egressResp, Direction::In},
       {b.getStringAttr("nextRead"), nextRead, Direction::In}, {b.getStringAttr("nextWrite"), nextWrite, Direction::In}};
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto helper = b.create<FModuleOp>(loc, b.getStringAttr(helperName), ConventionAttr::get(ctx, Convention::Internal), hp);
   b.setInsertionPointToStart(helper.getBodyBlock());
@@ -133,9 +141,9 @@ LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
   for (auto [i, p] : llvm::enumerate(inner.getPorts()))
     if (!llvm::is_contained(ArrayRef<unsigned>(indices + 3, 5), i)) { copied.push_back(i); ports.push_back(p); }
   unsigned added = ports.size();
-  ports.push_back({b.getStringAttr("fased_timing_requests"), requests, Direction::Out});
-  ports.push_back({b.getStringAttr("fased_next_read"), nextRead, Direction::In});
-  ports.push_back({b.getStringAttr("fased_next_write"), nextWrite, Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_timing_requests")), requests, Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_next_read")), nextRead, Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_next_write")), nextWrite, Direction::In});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -170,8 +178,8 @@ LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
         auto n = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (n == inner.getPortName(i)) { suffix = "|" + wrapperName.str() + ">" + ref.str(); break; }
         for (auto channel : {"aw", "w", "ar"}) {
-          llvm::StringRef leaf(ref); if (leaf.consume_front(std::string("fased_timing.") + channel + "."))
-            suffix = "|" + wrapperName.str() + ">fased_timing_requests." + channel + "." + leaf.str();
+          llvm::StringRef leaf(ref); if (leaf.consume_front(std::string(modelName("fased_timing.")) + channel + "."))
+            suffix = "|" + wrapperName.str() + (">"+modelName("fased_timing_requests.")) + channel + "." + leaf.str();
         }
         // Response and request identities on the now-closed egress/model
         // boundaries remain attached to the inner module where they exist.
@@ -184,4 +192,8 @@ LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,
   };
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName); return success();
+}
+
+LogicalResult goldengate::addFASEDResponseReleaser(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDResponseReleaserOne);
 }

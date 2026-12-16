@@ -1,3 +1,4 @@
+#include "SelectedBoundaryChecks.h"
 // See LICENSE for license details.
 #include "goldengate/SimulationMaster.h"
 #include "goldengate/ControlAddressDecode.h"
@@ -231,5 +232,5 @@ void test(MLIRContext &ctx) {
 }
 int main() {
   MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
-  try { phases(ctx); test(ctx); return 0; } catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
+  try { goldengate::test::selectedBoundaryChecks(ctx,[&](){auto root=fixture(ctx);auto c=*root->getOps<CircuitOp>().begin();FModuleOp bank;std::string error;require(succeeded(goldengate::materializeSimulationMasterBank(c,bank,error)),error);return root;},[](CircuitOp c,std::string &e){return goldengate::attachSimulationMasterBank(c,named(c,"GGSimulationMasterBank"),e);},[](CircuitOp c,llvm::StringRef n,std::string &e){return goldengate::attachSimulationMasterBank(c,named(c,"GGSimulationMasterBank"),n,e);},"GGSimulationMasterBank"); phases(ctx); test(ctx); return 0; } catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

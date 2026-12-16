@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "FASEDGeometryFixture.h"
 #include "goldengate/FASEDLLCMetadata.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -55,12 +56,14 @@ struct Interpreter {
  uint64_t get(const std::string &n){return eval(drivers.at(n));}
  void edge(){llvm::DenseMap<Value,uint64_t> next;for(auto r:module.getOps<RegResetOp>())next[r.getResult()]=eval(r.getResetSignal())?eval(r.getResetValue()):eval(drivers.at(r.getName().str()));for(auto r:module.getOps<RegOp>())next[r.getResult()]=eval(drivers.at(r.getName().str()));state=std::move(next);memo.clear();}
 };
-struct Entry{uint32_t tag;bool valid,dirty;};
-void behavior(MLIRContext &ctx,llvm::StringRef output){
+struct Entry{uint64_t tag;bool valid,dirty;};
+void behavior(MLIRContext &ctx,llvm::StringRef output,unsigned addrBits=35){
  auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
  auto circuit=*root->getOps<CircuitOp>().begin();auto top=*circuit.getOps<FModuleOp>().begin();auto original=print(top);
+ setFASEDTestAddressWidth(circuit,addrBits);
  FModuleOp helper;std::string error;require(succeeded(goldengate::materializeFASEDLLCMetadata(circuit,helper,error)),error);
  require(succeeded(verify(*root)),"invalid LLC metadata IR");require(original==print(top),"preexisting module changed");
+ const unsigned tagBits=addrBits-3;const uint64_t tagMask=(uint64_t(1)<<tagBits)-1;
  require(helper.getNumPorts()==18,"metadata interface differs");
  auto memory=*helper.getOps<MemOp>().begin();
  require(memory.getDepth()==4096&&memory.getReadLatency()==0&&memory.getWriteLatency()==1,"metadata geometry/latency differs");
@@ -71,21 +74,21 @@ void behavior(MLIRContext &ctx,llvm::StringRef output){
  auto type=cast<BundleType>(memory.getResult(0).getType());
  auto metadataType=cast<FVectorType>(type.getElementType("data"));require(metadataType.getNumElements()==8,"metadata way count differs");
  auto entryType=cast<BundleType>(metadataType.getElementType());
- require(cast<UIntType>(entryType.getElementType("tag")).getWidth()==32,"stored tag width differs");
+ require(cast<UIntType>(entryType.getElementType("tag")).getWidth()==tagBits,"stored tag width differs");
  // Supply arbitrary retained read-data snapshots and independent asynchronous
  // memory data. Check selection/write logic, enabled read-data captures/holds
  // and scalar registers; complete memory sequencing belongs to LLC RTL replay.
  Interpreter sim(helper);std::mt19937_64 rng(0x11c032);
  unsigned cases=0,hits=0,empty=0,evictions=0,dirtyEvictions=0,highTag=0,resetWrites=0,stalls=0;
  for(unsigned k=0;k<18000;++k){
-  std::array<Entry,8> entries,raw;for(auto &e:entries)e={uint32_t(rng()),bool(rng()%2),bool(rng()%2)};
-  for(auto &e:raw)e={uint32_t(rng()),bool(rng()%2),bool(rng()%2)};
-  unsigned ways=k%4,set=rng()%4096,lookupSet=rng()%4096;uint64_t tag=rng()&((uint64_t(1)<<35)-1),lookupTag=rng()&((uint64_t(1)<<35)-1);
+  std::array<Entry,8> entries,raw;for(auto &e:entries)e={rng()&tagMask,bool(rng()%2),bool(rng()%2)};
+  for(auto &e:raw)e={rng()&tagMask,bool(rng()%2),bool(rng()%2)};
+  unsigned ways=k%4,set=rng()%4096,lookupSet=rng()%4096;uint64_t tag=rng()&((uint64_t(1)<<addrBits)-1),lookupTag=rng()&((uint64_t(1)<<addrBits)-1);
   // Alternate forced hit, compulsory miss, full replacement, high-tag false hit.
   if(k%4==0){tag=entries[rng()%(1u<<ways)].tag;for(auto &e:entries)e.valid=true;}
   if(k%4==1){for(auto &e:entries)e.valid=false;}
   if(k%4==2){for(auto &e:entries)e.valid=true;}
-  if(k%4==3){for(auto &e:entries)e.valid=true;tag=uint64_t(entries[0].tag)|(uint64_t(1)<<34);++highTag;}
+  if(k%4==3){for(auto &e:entries)e.valid=true;tag=uint64_t(entries[0].tag)|(uint64_t(1)<<(addrBits-1));++highTag;}
   unsigned lfsr=rng()%65536;bool write=rng()%2,valid=rng()%2,fire=rng()%5!=0,reset=rng()%7==0,start=rng()%2;
   sim.state[sim.regs.at("replacementLFSR")]=lfsr;sim.state[sim.regs.at("s1_set_addr")]=set;sim.state[sim.regs.at("s1_tag_addr")]=tag;
   sim.memo.clear();sim.inputs={{"reset",reset},{"targetFire",fire},{"lookupStart",start},{"lookupSet",lookupSet},{"lookupTag",lookupTag},{"wayBits",ways},{"stage1Valid",valid},{"stage1IsWrite",write}};
@@ -102,7 +105,7 @@ void behavior(MLIRContext &ctx,llvm::StringRef output){
   require(sim.get("selectedWayOH")==unsigned(1u<<selected),"lowest-way/replacement selection differs");
   require(sim.get("read.en")==1,"asynchronous read must remain enabled");require(sim.get("read.addr")==lookupSet,"read address differs");
   require(sim.get("write.en")==unsigned(fire&&valid),"write enable reset/fire semantics differ");require(sim.get("write.addr")==set,"write address differs");
-  for(unsigned i=0;i<8;++i){auto next=entries[i];if(i==selected){if(hit==8&&free<8)next.valid=true;if(write)next.dirty=true;else if(evict)next.dirty=false;if(hit==8)next.tag=uint32_t(tag);}
+  for(unsigned i=0;i<8;++i){auto next=entries[i];if(i==selected){if(hit==8&&free<8)next.valid=true;if(write)next.dirty=true;else if(evict)next.dirty=false;if(hit==8)next.tag=tag&tagMask;}
    auto prefix="write.data."+std::to_string(i)+".";require(sim.get(prefix+"tag")==next.tag,"tag update differs");require(sim.get(prefix+"valid")==next.valid,"valid update differs");require(sim.get(prefix+"dirty")==next.dirty,"dirty update differs");
    for(auto name:{"tag","valid","dirty"})require(sim.get("write.mask."+std::to_string(i)+"."+name)==1,"whole-way write mask differs");
   }
@@ -123,4 +126,4 @@ void behavior(MLIRContext &ctx,llvm::StringRef output){
  llvm::outs()<<"FASED LLC metadata: "<<cases<<" vectors/transitions; "<<hits<<" hits; "<<empty<<" empty-way cases; "<<evictions<<" replacements; "<<dirtyEvictions<<" dirty replacements; "<<highTag<<" high-tag false-hit checks; "<<resetWrites<<" reset-time writes; "<<stalls<<" stalls\n";
 }
 }
-int main(int argc,char **argv){try{require(argc<=2,"usage: goldengate-fased-llc-metadata-test [helper.mlir]");MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();behavior(ctx,argc==2?argv[1]:"");return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}}
+int main(int argc,char **argv){try{require(argc<=2,"usage: goldengate-fased-llc-metadata-test [helper.mlir]");MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();if(argc==2)behavior(ctx,argv[1]);else for(unsigned addrBits:{32u,33u,35u,40u})behavior(ctx,"",addrBits);return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}}

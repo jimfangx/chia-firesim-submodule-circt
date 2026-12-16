@@ -37,6 +37,19 @@ for suffix in ('.sv', '.memory-origins.json', '.synthesis.xdc',
 blackbox = output / 'blackbox.v'
 blackbox.write_text('BLACKBOX\n')
 (output / 'firrtl_black_box_resource_files.f').write_text(str(blackbox) + '\n')
+if os.environ.get('MIXED_RESOURCES') == '1':
+    annotations = Path(args[args.index('--annotation-file') + 1])
+    units = [str(blackbox)]
+    with (output / (base + '.sv')).open('a') as rtl:
+        rtl.write('ResourceBlackBox resource();\n')
+    for item in json.loads(annotations.read_text()):
+        if item.get('class') != 'firrtl.transforms.BlackBoxInlineAnno':
+            continue
+        resource = output / item['name']
+        resource.write_text(item['text'])
+        if resource.suffix not in ('.h', '.hh', '.hpp', '.hxx', '.vh', '.svh'):
+            units.append(str(resource))
+    (output / 'firrtl_black_box_resource_files.f').write_text('\n'.join(units) + '\n')
 if '--enable-autoila' in args:
     (output / (base + '.ila.ipgen.tcl')).write_text('ILA\n')
 if os.environ.get('NATIVE_NINJA'):
@@ -131,8 +144,8 @@ class FireSimCompilerSelectionTest(unittest.TestCase):
         self.env.pop("GOLDENGATE_COMPILER", None)
         self.env.pop("MAKEFLAGS", None)
         self.env.pop("MFLAGS", None)
-        for name in ("input.fir", "input.json"):
-            (self.root / name).write_text("fixture\n")
+        (self.root / "input.fir").write_text("fixture\n")
+        (self.root / "input.json").write_text("[]\n")
         self.makefile = self.root / "Makefile"
         self.makefile.write_text(
             f"firesim_base_dir := {RULES.parent.parent}\n"
@@ -165,7 +178,7 @@ class FireSimCompilerSelectionTest(unittest.TestCase):
         rtl.write_text("stale SFC RTL\n")
         result = self.make("compile")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(rtl.read_text(), "CIRCT.sv\nBLACKBOX\n\n")
+        self.assertEqual(rtl.read_text(), "CIRCT.sv\n\n`ifndef FIRESIM\n`define FIRESIM\n`endif\nBLACKBOX\n\n")
         args = json.loads(self.calls.read_text())
         self.assertIn("--compile-baseline", args)
         self.assertNotIn("--enable-synth-asserts", args)
@@ -177,6 +190,60 @@ class FireSimCompilerSelectionTest(unittest.TestCase):
             expected = json.dumps({'source': 'CIRCT' + suffix}) if suffix.endswith('.json') else 'CIRCT' + suffix
             self.assertEqual((self.generated / ("FireSim-generated" + suffix)).read_text(), expected + '\n')
         self.assertEqual((self.generated / "post-bridge-extraction.json").read_text(), "[]\n")
+
+    def mixed_resources(self):
+        (self.root / 'input.fir').write_text(
+            'circuit ResourceTop :\n  extmodule ResourceBlackBox :\n'
+            '    defname = ResourceBlackBox\n')
+        resources = {
+            'header_bb.sv': 'module ResourceBlackBox; endmodule\n',
+            'helper.cpp': '#include "helper.hpp"\nint helper() { return 8; }\n',
+            'helper.hpp': '#pragma once\nint helper();\n',
+            'custom.mems.conf': 'name rf_bank depth 64 width 32 ports write,read\n',
+        }
+        (self.root / 'input.json').write_text(json.dumps([
+            dict(**{'class': 'firrtl.transforms.BlackBoxInlineAnno'},
+                 target='ResourceTop.ResourceBlackBox', name=name, text=text)
+            for name, text in resources.items()]))
+        return resources, dict(self.env, MIXED_RESOURCES='1')
+
+    def test_mixed_resource_publication_cache_and_target_cleanup(self):
+        resources, env = self.mixed_resources()
+        result = self.make('compile', env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ('helper.cpp', 'helper.hpp', 'custom.mems.conf'):
+            self.assertEqual((self.generated / name).read_text(), resources[name])
+        rtl = (self.generated / 'FireSim-generated.sv').read_text()
+        self.assertIn(resources['header_bb.sv'], rtl)
+        self.assertNotIn(resources['helper.cpp'], rtl)
+        self.assertNotIn(resources['custom.mems.conf'], rtl)
+        self.assertEqual((self.generated / 'FireSim-generated.dpi-sources.f').read_text(),
+                         'helper.cpp\n')
+        for name in ('helper.cpp', 'helper.hpp'):
+            (self.generated / name).write_text('corrupted resource\n')
+            result = self.make('compile', env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((self.generated / name).read_text(), resources[name])
+        (self.root / 'input.json').write_text('[]\n')
+        result = self.make('compile')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 4)
+        for name in ('helper.cpp', 'helper.hpp', 'custom.mems.conf'):
+            self.assertFalse((self.generated / name).exists())
+        self.assertEqual((self.generated / 'FireSim-generated.dpi-sources.f').read_text(), '')
+
+    def test_dropped_modified_resource_is_preserved_and_publication_rejected(self):
+        resources, env = self.mixed_resources()
+        result = self.make('compile', env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        changed = self.generated / 'helper.cpp'
+        changed.write_text('user modified resource\n')
+        (self.root / 'input.json').write_text('[]\n')
+        result = self.make('compile')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('changed previous resource would be removed', result.stderr)
+        self.assertEqual(changed.read_text(), 'user modified resource\n')
+        self.assertFalse((self.generated / '.goldengate-circt-complete.json').exists())
 
     def test_sfc_and_unknown_compilers_are_rejected_before_building(self):
         for compiler in ("sfc", "unknown", ""):
@@ -254,7 +321,7 @@ class FireSimCompilerSelectionTest(unittest.TestCase):
         for name in ('input.fir', 'input.json'):
             path = self.root / name
             stamp = path.stat()
-            path.write_text('changed ' + name)
+            path.write_text('[]\n\n' if name.endswith('.json') else 'changed ' + name)
             os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             result = self.make('compile')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

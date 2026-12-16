@@ -1,0 +1,1 @@
+Complete original Scala IngressModule references for 2, 4 and 8 independent models. See provenance.json for source hashes. The wrapper varies ID/data/address widths, write lengths and request capacities. Queues, credits, ordering, issue state and deadlock assertions are unmodified original source. Token engine, timing model, responses and host memory are explicit test boundaries.

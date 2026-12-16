@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lower both no-LLC pipelines and simulate FIFO command ordering and policies."""
+"""Lower DDR pipeline variants and simulate FIFO command ordering and policies."""
 import argparse
 from pathlib import Path
 import re
@@ -146,8 +146,8 @@ def main():
             subprocess.run(list(map(str, command)), check=True, stdout=log,
                            stderr=subprocess.STDOUT, timeout=240)
 
-    cases = [("fcfs", 64, 8, 2, 20), ("frfcfs", 64, 8, 2, 20)]
-    cases += [(profile, 256, 2, 15, 232) for profile in ("fcfs", "frfcfs", "frfcfs-llc")]
+    cases = [("fcfs", 64, 8, 2, 20), ("fcfs-llc", 64, 8, 2, 20), ("frfcfs", 64, 8, 2, 20)]
+    cases += [(profile, 256, 2, 15, 232) for profile in ("fcfs", "fcfs-llc", "frfcfs", "frfcfs-llc")]
     cases += [("frfcfs-llc", width, 64 // (width // 8), 15, 232) for width in (128, 512)]
     for profile, width, beats, reuse, flight in cases:
         name = profile if width == 64 else f"{profile}-{width}"

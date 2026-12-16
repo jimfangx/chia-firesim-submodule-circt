@@ -1,3 +1,4 @@
+#include "SelectedBoundaryChecks.h"
 // See LICENSE for license details.
 #include "goldengate/FASEDTokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
@@ -22,11 +23,18 @@ FModuleOp named(CircuitOp c, llvm::StringRef name) {
   for (auto m : c.getOps<FModuleOp>()) if (m.getName() == name) return m;
   throw std::runtime_error("missing module");
 }
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false, bool selected = false) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false, bool selected = false,
+                             bool withoutBlockDev = false, unsigned addrBits = 35, bool withoutTSI = false,
+                             unsigned dataBits = 64, unsigned idBits = 4) {
   auto root = parseSourceString<ModuleOp>("module { firrtl.circuit \"GGBlockDevResponseSchedulerWrapper\" { firrtl.module @GGBlockDevResponseSchedulerWrapper() {} } }", &ctx);
   require(bool(root), "fixture parse failed");
   auto c = *root->getOps<CircuitOp>().begin();
   if (selected) c.setName("GGSelectedPrintCPUStreamPlatformWrapper");
+  if (withoutBlockDev) {
+    c.setName(withoutTSI ? "GGSimulationMasterBoundWrapper" : "GGTSIBridgeBoundWrapper");
+    c->setAttr("goldengate.blockDevEnabled", BoolAttr::get(&ctx, false));
+  }
+  if(withoutTSI)c->setAttr("goldengate.tsiEnabled",BoolAttr::get(&ctx,false));
   (*c.getOps<FModuleOp>().begin()).erase();
   OpBuilder b(c.getBodyBlock(), c.getBodyBlock()->begin());
   auto uint = [&](unsigned w) { return UIntType::get(&ctx, w, false); };
@@ -48,9 +56,9 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false, bool se
     if (j == 0 || j == 1 || j == 3 || j == 8 || j == 10) {
       SmallVector<BundleType::BundleElement> elements;
       for (auto &name : fields[j]) {
-        unsigned w = name == "bits_data" ? 64 : name == "bits_addr" ? 35 :
-            name == "bits_len" || name == "bits_strb" ? 8 :
-            name == "bits_id" || name == "bits_region" || name == "bits_qos" || name == "bits_cache" ? 4 :
+        unsigned w = name == "bits_data" ? dataBits : name == "bits_addr" ? addrBits :
+            name == "bits_strb" ? dataBits / 8 : name == "bits_len" ? 8 :
+            name == "bits_id" ? idBits : name == "bits_region" || name == "bits_qos" || name == "bits_cache" ? 4 :
             name == "bits_size" || name == "bits_prot" ? 3 : name == "bits_resp" || name == "bits_burst" ? 2 : 1;
         if (!normalized || name != "valid")
           elements.push_back({b.getStringAttr(normalized ? name.substr(5) : name), false, uint(w)});
@@ -76,8 +84,8 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, bool normalized = false, bool se
   SmallVector<Attribute> raw{dict({str("class", goldengate::AnnotationClasses::BridgeIO),
       str("widgetClass", "midas.models.FASEDMemoryTimingModel"), str("target", "~FireSim|FireSim>ep_0"),
       b.getNamedAttr("widgetConstructorKey", dict({str("class", "firesim.lib.bridges.CompleteConfig"),
-          b.getNamedAttr("axi4Widths", dict({b.getNamedAttr("addrBits", b.getI64IntegerAttr(35)),
-              b.getNamedAttr("dataBits", b.getI64IntegerAttr(64)), b.getNamedAttr("idBits", b.getI64IntegerAttr(4))}))})),
+          b.getNamedAttr("axi4Widths", dict({b.getNamedAttr("addrBits", b.getI64IntegerAttr(addrBits)),
+              b.getNamedAttr("dataBits", b.getI64IntegerAttr(dataBits)), b.getNamedAttr("idBits", b.getI64IntegerAttr(idBits))}))})),
       b.getNamedAttr("channelMapping", mapping.getDictionary(&ctx))})};
   for (unsigned j = 0; j < 11; ++j) {
     bool forward = j == 0 || j == 1 || j == 3 || j == 8 || j == 10, pipe = j == 5;
@@ -173,8 +181,8 @@ struct Interpreter {
     state = std::move(next);
   }
 };
-void behavior(MLIRContext &ctx, bool selected = false) {
-  auto root = fixture(ctx, false, selected); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void behavior(MLIRContext &ctx, bool selected = false, bool withoutBlockDev = false, unsigned addrBits = 35, bool withoutTSI = false) {
+  auto root = fixture(ctx, false, selected, withoutBlockDev, addrBits, withoutTSI); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addFASEDTokenEngine(c, error)), error);
   require(succeeded(verify(*root)), "invalid FASED IR");
   Interpreter sim(named(c, "GGFASEDTokenEngine")); std::mt19937_64 rng(207);
@@ -219,8 +227,9 @@ void behavior(MLIRContext &ctx, bool selected = false) {
   require(excluded && pendingReset && hostResetFire, "missing FASED reset/capacity coverage");
   llvm::outs() << samples << " FASED token/reset/AXI payload cases passed\n";
 }
-void wiring(MLIRContext &ctx, bool normalized = false, bool selected = false) {
-  auto root = fixture(ctx, normalized, selected); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void wiring(MLIRContext &ctx, bool normalized = false, bool selected = false,
+            bool withoutBlockDev = false, unsigned addrBits = 35, bool withoutTSI = false) {
+  auto root = fixture(ctx, normalized, selected, withoutBlockDev, addrBits, withoutTSI); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addFASEDTokenEngine(c, error)), error);
   auto wrapper = named(c, selected ? "GGSelectedPrintFASEDTokenWrapper" : "GGFASEDTokenWrapper"); Interpreter sim(wrapper);
   require(wrapper.getNumPorts() == 10, "incorrect seven-port FASED boundary");
@@ -279,7 +288,47 @@ void wiring(MLIRContext &ctx, bool normalized = false, bool selected = false) {
   }
   llvm::outs() << "8192 eleven-channel wrapper gate cases, 460 payload bindings and retained target transfers passed\n";
 }
+void absentTSIRejection(MLIRContext &ctx) {
+  for(unsigned mode=0;mode<5;++mode) {
+    auto root=fixture(ctx,false,false,true,32,true);auto c=*root->getOps<CircuitOp>().begin();OpBuilder b(&ctx);
+    if(mode==0)c->removeAttr("goldengate.tsiEnabled");
+    if(mode==1)c->setAttr("goldengate.tsiEnabled",b.getBoolAttr(true));
+    if(mode==2)c->setAttr("goldengate.tsiEnabled",b.getStringAttr("false"));
+    if(mode==3)c->setAttr("goldengate.blockDevEnabled",b.getBoolAttr(true));
+    if(mode==4) {
+      auto raw=c->getAttrOfType<ArrayAttr>("rawAnnotations");SmallVector<Attribute> rows(raw.begin(),raw.end());
+      rows.push_back(b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::BridgeIO)),
+        b.getNamedAttr("widgetClass",b.getStringAttr("firechip.goldengateimplementations.TSIBridgeModule"))}));
+      c->setAttr("rawAnnotations",b.getArrayAttr(rows));
+    }
+    auto dump=[&](){std::string text;llvm::raw_string_ostream os(text);root->print(os);return os.str();};
+    auto before=dump();std::string error;
+    require(failed(goldengate::addFASEDTokenEngine(c,error))&&!error.empty()&&dump()==before,
+            "inconsistent TSI-disabled predecessor accepted or mutated IR");
+  }
+}
 void rejection(MLIRContext &ctx) {
+  // TSI is a valid predecessor only when BlockDev is explicitly disabled and
+  // there is no retained BlockDev constructor whose tokens could be hidden.
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    auto root = fixture(ctx, false, false, true);
+    auto c = *root->getOps<CircuitOp>().begin(); OpBuilder b(&ctx);
+    if (mode == 0) c->removeAttr("goldengate.blockDevEnabled");
+    if (mode == 1) c->setAttr("goldengate.blockDevEnabled", b.getBoolAttr(true));
+    if (mode == 2) c->setAttr("goldengate.blockDevEnabled", b.getStringAttr("false"));
+    if (mode == 3) {
+      auto raw = c->getAttrOfType<ArrayAttr>("rawAnnotations");
+      SmallVector<Attribute> rows(raw.begin(), raw.end());
+      rows.push_back(b.getDictionaryAttr({
+        b.getNamedAttr("class", b.getStringAttr(goldengate::AnnotationClasses::BridgeIO)),
+        b.getNamedAttr("widgetClass", b.getStringAttr("firechip.goldengateimplementations.BlockDevBridgeModule"))}));
+      c->setAttr("rawAnnotations", b.getArrayAttr(rows));
+    }
+    auto dump = [&]() { std::string text; llvm::raw_string_ostream os(text); root->print(os); return os.str(); };
+    auto before = dump(); std::string error;
+    require(failed(goldengate::addFASEDTokenEngine(c, error)), "invalid BlockDev-disabled boundary accepted");
+    require(before == dump(), "BlockDev-disabled rejection mutated circuit");
+  }
   for (unsigned n = 0; n < 16; ++n) {
     auto root = fixture(ctx); auto c = *root->getOps<CircuitOp>().begin(); OpBuilder b(&ctx);
     auto raw = c->getAttrOfType<ArrayAttr>("rawAnnotations"); SmallVector<Attribute> annotations(raw.begin(), raw.end());
@@ -336,7 +385,12 @@ int main(int argc, char **argv) {
       out.close(); isolated.erase(); return 0;
     }
     require(argc == 1, "usage: goldengate-fased-token-test [ingress-{ar,order,issue}.mlir helpers.mlir]");
-    behavior(ctx); wiring(ctx); wiring(ctx, true);
+    goldengate::test::selectedBoundaryChecks(ctx,[&](){return fixture(ctx);},[](CircuitOp c,std::string &e){return goldengate::addFASEDTokenEngine(c,e);},[](CircuitOp c,llvm::StringRef n,std::string &e){return goldengate::attachFASEDTokenEngine(c,n,e);},"GGFASEDTokenEngine"); behavior(ctx); wiring(ctx); wiring(ctx, true);
+    behavior(ctx, false, true); wiring(ctx, true, false, true);
+    for (unsigned bits : {32u,33u,40u}) {
+      behavior(ctx, false, true, bits); wiring(ctx, true, false, true, bits);
+    }
+    behavior(ctx,false,true,32,true);wiring(ctx,false,false,true,32,true);wiring(ctx,true,false,true,32,true);absentTSIRejection(ctx);
     behavior(ctx, true); wiring(ctx, true, true); rejection(ctx); return 0;
   } catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
 }

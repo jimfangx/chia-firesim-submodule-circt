@@ -5,6 +5,7 @@
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/TargetUtils.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/IR/Builders.h"
 #include <array>
 #include <functional>
@@ -62,7 +63,7 @@ LogicalResult goldengate::attachTracerVTokenEngine(CircuitOp circuit,
     auto key = plan.key;
     auto mapping = plan.mapping;
     if (!plan.config.parse(key) || !mapping || mapping.size() != plan.config.names.size())
-      return reject("TracerV token engine requires one to seven 40-bit PC retirement lanes and matching channels");
+      return reject("TracerV token engine requires a source-compatible trace constructor, PC width at most 63 and matching channels");
     auto &localNames = plan.config.names;
     auto &widths = plan.config.widths;
     unsigned inputs = plan.config.inputs(), count = localNames.size();
@@ -162,7 +163,9 @@ LogicalResult goldengate::attachTracerVTokenEngine(CircuitOp circuit,
     auto reg = [&](unsigned w, llvm::StringRef name) -> Value {
       return b.create<RegResetOp>(loc, uint(w), arg(0), arg(1), constant(w, 0), name).getResult();
     };
-    Value cycle = reg(64, "trace_cycle_counter"), counter = reg(1, "counter"), previous = reg(1, "triggerReg");
+    unsigned arms=(plan.config.retireWidth-1)/7+1;
+    unsigned counterBits=llvm::Log2_64_Ceil(uint64_t(arms)+1);
+    Value cycle = reg(64, "trace_cycle_counter"), counter = reg(counterBits, "counter"), previous = reg(1, "triggerReg");
     Value hb = field(arg(2), "hBits"), th = field(arg(2), "toHost"), fh = field(arg(2), "fromHost");
     Value trigger = field(arg(3), "trigger"), init = field(arg(3), "initDone");
     SmallVector<Value> traceValids;
@@ -171,19 +174,30 @@ LogicalResult goldengate::attachTracerVTokenEngine(CircuitOp circuit,
       auto valid=both(field(hb,TracerVConfig::lane(lane,"valid")),notv(field(hb,"tiletrace_reset")));
       traceValids.push_back(valid);traceValid=b.create<OrPrimOp>(loc,traceValid,valid);
     }
-    // Keep the one-bit arm register as in SFC, including its unreachable value.
-    // The stream payload always selects the sole arm; an invalid arm suppresses
-    // stream-valid and still permits HostPort consumption.
-    Value armZero = b.create<EQPrimOp>(loc, counter, constant(1, 0));
-    Value remain = both(armZero, traceValid);
-    Value maybeFire = b.create<OrPrimOp>(loc, notv(remain), armZero);
+    // An invalid arm selects arm zero's payload but has no remaining valid
+    // instructions. Preserve that default and the source's extra counter bit.
+    Value lastArm = b.create<EQPrimOp>(loc, counter, constant(counterBits, arms-1));
+    Value remain;
+    if(arms==1) remain=both(lastArm,traceValid);
+    else {
+      remain=constant(1,0);
+      Value suffix=constant(1,0);
+      for(unsigned arm=arms;arm--;) {
+        for(unsigned lane=arm*7;lane<std::min((arm+1)*7,plan.config.retireWidth);++lane)
+          suffix=b.create<OrPrimOp>(loc,suffix,traceValids[lane]);
+        Value selected=b.create<EQPrimOp>(loc,counter,constant(counterBits,arm));
+        remain=mux(selected,suffix,remain);
+      }
+    }
+    Value maybeFire = b.create<OrPrimOp>(loc, notv(remain), lastArm);
+    if(arms>1) maybeFire=b.create<OrPrimOp>(loc,notv(field(arg(3),"traceEnable")),maybeFire);
     Value inputValid = field(th, "hValid"), outputReady = field(fh, "hReady");
     Value streamReady = field(arg(4), "ready");
     Value common = both(both(both(inputValid, outputReady), streamReady), init);
     Value fire = both(maybeFire, common);
     Value enq = both(both(remain, field(arg(3), "traceEnable")), common);
-    Value increment = b.create<BitsPrimOp>(loc, b.create<AddPrimOp>(loc, counter, constant(1, 1)), 0, 0);
-    connect(counter, mux(fire, constant(1, 0), mux(enq, increment, counter)));
+    Value increment = b.create<BitsPrimOp>(loc, b.create<AddPrimOp>(loc, counter, constant(counterBits, 1)), counterBits-1, 0);
+    connect(counter, mux(fire, constant(counterBits, 0), mux(enq, increment, counter)));
     connect(previous, mux(fire, trigger, previous));
     // DecoupledHelper.fire excludes the predicate for the endpoint being driven.
     connect(field(th, "hReady"), both(both(both(maybeFire, outputReady), streamReady), init));
@@ -196,13 +210,20 @@ LogicalResult goldengate::attachTracerVTokenEngine(CircuitOp circuit,
     Value nextCycle = b.create<BitsPrimOp>(loc, b.create<AddPrimOp>(loc, cycle, constant(64, 1)), 63, 0);
     connect(cycle, mux(advance, nextCycle, cycle));
     connect(field(arg(3), "tCycle"), cycle);
-    Value packet = cycle;
-    for(unsigned lane=0;lane<plan.config.retireWidth;++lane) {
-      Value pc=b.create<PadPrimOp>(loc,field(hb,TracerVConfig::lane(lane,"iaddr")),63);
-      Value record=b.create<CatPrimOp>(loc,traceValids[lane],pc);
-      packet=b.create<CatPrimOp>(loc,record,packet);
+    SmallVector<Value> packets;
+    for(unsigned arm=0;arm<arms;++arm) {
+      Value packet=cycle;
+      for(unsigned lane=arm*7;lane<std::min((arm+1)*7,plan.config.retireWidth);++lane) {
+        Value pc=b.create<PadPrimOp>(loc,field(hb,TracerVConfig::lane(lane,"iaddr")),63);
+        Value record=b.create<CatPrimOp>(loc,traceValids[lane],pc);
+        packet=b.create<CatPrimOp>(loc,record,packet);
+      }
+      packets.push_back(b.create<PadPrimOp>(loc,packet,512));
     }
-    connect(field(arg(4), "bits"), b.create<PadPrimOp>(loc, packet, 512));
+    Value packet=packets.front();
+    for(unsigned arm=arms;--arm;)
+      packet=mux(b.create<EQPrimOp>(loc,counter,constant(counterBits,arm)),packets[arm],packet);
+    connect(field(arg(4), "bits"),packet);
   }
 
   auto removed = [&](unsigned i) { return llvm::is_contained(allTokenPorts, i); };

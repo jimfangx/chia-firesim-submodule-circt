@@ -14,7 +14,7 @@ import unittest
 import FireSimCompilerSelectionTest as fixtures
 
 
-HELPER = fixtures.RULES.parent.parent / 'goldengate-circt/tools/firesim_compile.py'
+HELPER = fixtures.RULES.parent.parent / 'goldengate-circt/tools/firesim_compile_resources.py'
 FIRECHIP = fixtures.RULES.parents[4] / 'generators/firechip/chip/src/main/makefrag/firesim/build.mk'
 FRONTEND = r'''
 from pathlib import Path
@@ -49,7 +49,7 @@ if os.environ.get('STAGING_OUTPUT'):
     output.mkdir(parents=True, exist_ok=True)
     assert os.environ['EXTRA_CHISEL_OPTIONS'] == ''
     for suffix in ('.fir', '.anno.json', '.d'):
-        (output / (name + suffix)).write_text('frontend fixture\n')
+        (output / (name + suffix)).write_text('[]\n' if suffix.endswith('.json') else 'frontend fixture\n')
 '''
 
 

@@ -29,6 +29,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -721,8 +722,9 @@ void terminateUnusedInstanceOutputs(ModuleOp module) {
 // Golden Gate retains source annotations across circuit wrapping. Transfer only
 // these module-local sources to the backend clone; replaying the entire archive
 // would resolve obsolete targets and repeat Golden Gate transforms.
-LogicalResult attachInlineBlackBoxes(firrtl::CircuitOp circuit,
+LogicalResult attachBlackBoxSources(firrtl::CircuitOp circuit,
                                     StringRef outputFilename,
+                                    StringRef inputFilename,
                                     std::string &error) {
   if (circuit->hasAttr("goldengate.inlineBlackBoxesPrepared"))
     return success();
@@ -730,7 +732,7 @@ LogicalResult attachInlineBlackBoxes(firrtl::CircuitOp circuit,
   if (!archive)
     return success();
   SymbolTable symbols(circuit);
-  llvm::StringMap<StringRef> sources;
+  llvm::StringMap<std::string> sources;
   SmallVector<std::pair<firrtl::FExtModuleOp, DictionaryAttr>> pending;
   auto reject = [&](const llvm::Twine &reason) {
     error = reason.str();
@@ -741,16 +743,45 @@ LogicalResult attachInlineBlackBoxes(firrtl::CircuitOp circuit,
     if (!annotation)
       continue;
     auto cls = annotation.getAs<StringAttr>("class");
-    if (!cls || cls.getValue() != firrtl::blackBoxInlineAnnoClass)
+    if (!cls || (cls.getValue() != firrtl::blackBoxInlineAnnoClass &&
+                 cls.getValue() != firrtl::blackBoxPathAnnoClass))
       continue;
     auto target = annotation.getAs<StringAttr>("target");
-    auto name = annotation.getAs<StringAttr>("name");
-    auto text = annotation.getAs<StringAttr>("text");
-    if (!target || !name || !text || name.getValue().empty() ||
-        name.getValue() == "." || name.getValue() == ".." ||
-        name.getValue().contains('/') || name.getValue().contains('\\'))
-      return reject("inline blackbox requires a module target, local filename "
-                    "and source text");
+    NamedAttrList attached(annotation);
+    std::string filename, contents;
+    if (cls.getValue() == firrtl::blackBoxPathAnnoClass) {
+      auto path = annotation.getAs<StringAttr>("path");
+      if (!path || path.getValue().empty())
+        return reject("path blackbox requires a source path");
+      llvm::SmallString<256> resolved(path.getValue());
+      if (llvm::sys::path::is_relative(resolved)) {
+        llvm::SmallString<256> base(
+            llvm::sys::path::parent_path(inputFilename));
+        llvm::sys::path::append(base, resolved);
+        resolved = base;
+      }
+      if (auto ec = llvm::sys::fs::make_absolute(resolved))
+        return reject("cannot resolve blackbox source path: " + ec.message());
+      llvm::sys::path::remove_dots(resolved, true);
+      auto source = llvm::MemoryBuffer::getFile(resolved);
+      if (!source)
+        return reject("cannot read blackbox source path: " + resolved);
+      filename = llvm::sys::path::filename(resolved).str();
+      contents = (*source)->getBuffer().str();
+      // Keep the original source kind and bytes. Only the backend attachment
+      // uses an absolute path, independent of its output directory.
+      attached.set("path", StringAttr::get(circuit.getContext(), resolved));
+    } else {
+      auto name = annotation.getAs<StringAttr>("name");
+      auto text = annotation.getAs<StringAttr>("text");
+      if (!name || !text)
+        return reject("inline blackbox requires a filename and source text");
+      filename = name.getValue().str();
+      contents = text.getValue().str();
+    }
+    if (!target || filename.empty() || filename == "." || filename == ".." ||
+        StringRef(filename).contains('/') || StringRef(filename).contains('\\'))
+      return reject("blackbox requires a module target and local filename");
     // SFC ModuleName serializes as Circuit.Module; newer annotations use
     // ~Circuit|Module. Circuit wrapping changes the prefix, not this symbol.
     StringRef moduleName;
@@ -759,24 +790,22 @@ LogicalResult attachInlineBlackBoxes(firrtl::CircuitOp circuit,
       auto split = value.drop_front().split('|');
       if (split.first.empty() || split.second.contains('|') ||
           split.second.contains('>') || split.second.contains('/'))
-        return reject("inline blackbox target must identify a module");
+        return reject("blackbox target must identify a module");
       moduleName = split.second;
     } else {
       auto split = value.split('.');
       if (split.first.empty() || split.second.contains('.'))
-        return reject("inline blackbox target must identify a module");
+        return reject("blackbox target must identify a module");
       moduleName = split.second;
     }
     auto module =
         dyn_cast_or_null<firrtl::FExtModuleOp>(symbols.lookup(moduleName));
     if (!module)
-      return reject("inline blackbox target does not resolve to an external "
+      return reject("blackbox target does not resolve to an external "
                     "module: " + value);
-    auto inserted = sources.try_emplace(name.getValue(), text.getValue());
-    if (!inserted.second && inserted.first->second != text.getValue())
-      return reject("conflicting inline blackbox source filename: " +
-                    name.getValue());
-    NamedAttrList attached(annotation);
+    auto inserted = sources.try_emplace(filename, contents);
+    if (!inserted.second && inserted.first->second != contents)
+      return reject("conflicting blackbox source filename: " + filename);
     attached.erase("target");
     pending.emplace_back(module, attached.getDictionary(circuit.getContext()));
   }
@@ -790,12 +819,18 @@ LogicalResult attachInlineBlackBoxes(firrtl::CircuitOp circuit,
     // CIRCT's BlackBoxReader emits unique filenames and the standard resource
     // list. Keep those files beside the candidate RTL for FireSim's append step.
     auto *context = circuit.getContext();
+    llvm::SmallString<256> outputDirectory(
+        llvm::sys::path::parent_path(outputFilename));
+    if (auto ec = llvm::sys::fs::make_absolute(outputDirectory))
+      return reject("cannot resolve inline blackbox output directory: " +
+                    ec.message());
+    llvm::sys::path::remove_dots(outputDirectory, true);
     firrtl::AnnotationSet annotations(circuit);
     auto directory = DictionaryAttr::get(context, {
         {StringAttr::get(context, "class"),
          StringAttr::get(context, firrtl::blackBoxTargetDirAnnoClass)},
         {StringAttr::get(context, "targetDir"),
-         StringAttr::get(context, llvm::sys::path::parent_path(outputFilename))}});
+         StringAttr::get(context, outputDirectory)}});
     annotations.addAnnotations(ArrayRef<Attribute>{directory});
     annotations.applyToOperation(circuit);
   }
@@ -803,10 +838,41 @@ LogicalResult attachInlineBlackBoxes(firrtl::CircuitOp circuit,
 }
 } // namespace
 
+// Resolve protection while both source and threaded declarations still
+// exist. The native inliner can then discard dead source definitions and
+// preserve the directives attached to the live copies. Keep other Golden
+// Gate records available for XDC and the remaining collateral writers.
+static LogicalResult lowerRetainedDontTouches(ModuleOp root,
+                                               firrtl::CircuitOp circuit,
+                                               std::string &error) {
+  auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  if (!raw) return success();
+  SmallVector<Attribute> directives, archive;
+  for (Attribute attr : raw) {
+    if (firrtl::Annotation(attr).isClass(goldengate::AnnotationClasses::DontTouch))
+      directives.push_back(attr);
+    else
+      archive.push_back(attr);
+  }
+  if (directives.empty()) return success();
+  auto *context = circuit.getContext();
+  circuit->setAttr("rawAnnotations", ArrayAttr::get(context, directives));
+  PassManager annotations(context);
+  annotations.addNestedPass<firrtl::CircuitOp>(
+      firrtl::createLowerFIRRTLAnnotationsPass());
+  if (failed(annotations.run(root))) {
+    error = "CIRCT retained DontTouch resolution failed; see pass diagnostics";
+    return failure();
+  }
+  circuit->setAttr("rawAnnotations", ArrayAttr::get(context, archive));
+  return success();
+}
+
 LogicalResult goldengate::normalizeHostHierarchy(ModuleOp source,
                                                 StringRef outputFilename,
                                                 unsigned &inlinedWrappers,
-                                                std::string &error) {
+                                                std::string &error,
+                                                StringRef inputFilename) {
   using namespace firrtl;
   inlinedWrappers = 0;
   auto reject = [&](StringRef reason) {
@@ -922,7 +988,7 @@ LogicalResult goldengate::normalizeHostHierarchy(ModuleOp source,
   // Attach retained blackbox sources before the native inliner removes dead
   // modules. RTL emission then uses those attached annotations, not obsolete
   // module targets from the historical archive.
-  if (failed(attachInlineBlackBoxes(circuit, outputFilename, error)))
+  if (failed(attachBlackBoxSources(circuit, outputFilename, inputFilename, error)))
     return failure();
   circuit->setAttr("goldengate.inlineBlackBoxesPrepared", UnitAttr::get(context));
   llvm::DenseSet<Operation *> existing;
@@ -939,6 +1005,8 @@ LogicalResult goldengate::normalizeHostHierarchy(ModuleOp source,
     annotations.addAnnotations(ArrayRef<Attribute>{inlineAnno});
     annotations.applyToOperation(wrapper);
   }
+  if (failed(lowerRetainedDontTouches(*candidate, circuit, error)))
+    return failure();
   PassManager passes(context);
   passes.nest<CircuitOp>().addPass(createInlinerPass());
   if (failed(passes.run(*candidate)))
@@ -1003,14 +1071,25 @@ static LogicalResult collectNativeMemoryOrigins(
     auto parent = op->getParentOfType<firrtl::FModuleOp>();
     auto type = memory ? dyn_cast<firrtl::UIntType>(memory.getDataType())
                        : firrtl::UIntType();
+    bool memoryShape=isa<UnitAttr>(mark) && memory &&
+        memory.getDepth()>=16 && llvm::isPowerOf2_64(memory.getDepth());
+    if(auto shape=dyn_cast<DictionaryAttr>(mark)) {
+      auto queues=shape.getAs<IntegerAttr>("physicalQueues");
+      auto entries=shape.getAs<IntegerAttr>("entries");
+      memoryShape=memory && shape.size()==2 && queues && entries &&
+          queues.getValue().getBitWidth()<=64 && entries.getValue().getBitWidth()<=64 &&
+          queues.getInt()>0 && entries.getInt()>0 && entries.getInt()<=256 &&
+          llvm::isPowerOf2_64(entries.getInt()) &&
+          memory.getDepth()%uint64_t(entries.getInt())==0 &&
+          memory.getDepth()/uint64_t(entries.getInt())==uint64_t(queues.getInt());
+    }
     bool valid =
-        isa<UnitAttr>(mark) && memory && parent && type && type.getWidth() &&
+        memoryShape && memory && parent && type && type.getWidth() &&
         *type.getWidth() >= 9 && *type.getWidth() <= 1025 &&
         llvm::isPowerOf2_64(*type.getWidth() - 1) &&
         memory.getNumResults() == 2 && memory.getReadLatency() == 1 &&
         memory.getWriteLatency() == 1 &&
         memory.getRuw() == firrtl::RUWAttr::Undefined &&
-        memory.getDepth() >= 16 && llvm::isPowerOf2_64(memory.getDepth()) &&
         memory.getPortKind(0) == firrtl::MemOp::PortKind::Read &&
         memory.getPortKind(1) == firrtl::MemOp::PortKind::Write &&
         !memory.getInnerSymAttr() && memory.getAnnotations().empty();
@@ -1180,21 +1259,27 @@ static LogicalResult describeNativeMemoryOrigins(
     llvm::json::Array paths;
     llvm::StringSet<> active;
     bool invalidHierarchy = false;
-    std::function<void(hw::HWModuleOp, std::string)> visit =
-        [&](hw::HWModuleOp mod, std::string path) {
+    std::function<void(hw::HWModuleOp, std::string, bool)> visit =
+        [&](hw::HWModuleOp mod, std::string path, bool supportedPath) {
       if (!active.insert(mod.getName()).second) { invalidHierarchy = true; return; }
-      if (mod == parent) paths.push_back(path);
+      // ExportVerilog can represent non-plain instance names elsewhere in
+      // the design (for example channels named after target cover labels).
+      // They do not affect this memory's hierarchical paths. Reject only
+      // when an unsupported name actually occurs on its ancestry.
+      if (mod == parent) {
+        if (supportedPath) paths.push_back(path);
+        else invalidHierarchy = true;
+      }
       for (auto instance : mod.getOps<hw::InstanceOp>()) {
         auto child = dyn_cast_or_null<hw::HWModuleOp>(symbols.lookup(instance.getModuleName()));
         if (!child) continue;
-        if (!plainVerilogIdentifier(instance.getInstanceName())) {
-          invalidHierarchy = true; continue;
-        }
-        visit(child, path + "." + instance.getInstanceName().str());
+        visit(child, path + "." + instance.getInstanceName().str(),
+              supportedPath && plainVerilogIdentifier(instance.getInstanceName()));
       }
       active.erase(mod.getName());
     };
-    visit(top, hw::getVerilogModuleName(top).str());
+    visit(top, hw::getVerilogModuleName(top).str(),
+          plainVerilogIdentifier(hw::getVerilogModuleName(top)));
     if (invalidHierarchy || paths.empty())
       return reject("native memory origin hierarchy is cyclic, unsupported or unreachable");
     llvm::json::Array fields;
@@ -1617,6 +1702,14 @@ LogicalResult goldengate::emitSimulatorRTL(ModuleOp source,
   };
   if (outputFilename.empty())
     return reject("simulator RTL requires an output filename");
+  // BlackBoxReader resolves its target directory against its root path. Use
+  // an absolute directory for both so a relative output path is not prefixed
+  // twice, and so the resource list points to the files actually exported.
+  llvm::SmallString<256> outputDirectory(
+      llvm::sys::path::parent_path(outputFilename));
+  if (auto ec = llvm::sys::fs::make_absolute(outputDirectory))
+    return reject("cannot resolve simulator RTL output directory: " + ec.message());
+  llvm::sys::path::remove_dots(outputDirectory, true);
   auto circuits = source.getOps<firrtl::CircuitOp>();
   if (std::distance(circuits.begin(), circuits.end()) != 1 ||
       failed(verify(source)))
@@ -1631,12 +1724,14 @@ LogicalResult goldengate::emitSimulatorRTL(ModuleOp source,
                        hw::HWDialect, comb::CombDialect, seq::SeqDialect,
                        sv::SVDialect, om::OMDialect, debug::DebugDialect>();
   OwningOpRef<ModuleOp> lowered = cast<ModuleOp>(source->clone());
-  // rawAnnotations is Golden Gate's serialized archive, including classes
-  // already interpreted by its analyses and collateral writers. Replaying it
-  // through LowerAnnotations would resolve pre-rewrite targets a second time.
-  // Never remove attached operation/port annotations or the source archive.
+  // Most of rawAnnotations is Golden Gate's serialized archive, including
+  // classes already interpreted by its analyses and collateral writers.
+  // Retained DontTouches are different: their targets have been transferred
+  // through the GG rewrites, and still protect source interfaces used by
+  // opaque external RTL. Lower only those remaining standard annotations on
+  // the backend clone; never replay the rest of the archive or change source IR.
   auto circuit = *lowered->getOps<firrtl::CircuitOp>().begin();
-  if (failed(attachInlineBlackBoxes(circuit, outputFilename, error)))
+  if (failed(attachBlackBoxSources(circuit, outputFilename, inputFilename, error)))
     return failure();
   SmallVector<ClockSnapshotIdentity> snapshots;
   llvm::StringMap<llvm::StringSet<>> marked;
@@ -1666,6 +1761,8 @@ LogicalResult goldengate::emitSimulatorRTL(ModuleOp source,
     invalidSnapshot |= entry.second.size() != 2;
   if (invalidSnapshot)
     return reject("ClockBridge snapshot marks require the exact two unreset UInt64 registers per module");
+  if (failed(lowerRetainedDontTouches(*lowered, circuit, error)))
+    return failure();
   circuit->removeAttr("rawAnnotations");
   normalizeSingleEntrySignedMemories(*lowered);
   normalizeSynchronousReadWritePorts(*lowered);
@@ -1707,7 +1804,7 @@ LogicalResult goldengate::emitSimulatorRTL(ModuleOp source,
   options.setOutputFilename(outputFilename)
       .setNoDedup(true)
       .setDisableHoistingHWPassthrough(true)
-      .setBlackBoxRootPath(llvm::sys::path::parent_path(outputFilename));
+      .setBlackBoxRootPath(outputDirectory);
   std::string rtl;
   llvm::raw_string_ostream out(rtl);
   PassManager passes(context);
@@ -1770,8 +1867,7 @@ LogicalResult goldengate::emitSimulatorRTL(ModuleOp source,
                                          memoryOriginDescription, error)))
     return failure();
   if (!collateral->getBody()->empty() &&
-      failed(exportSplitVerilog(*collateral,
-                               llvm::sys::path::parent_path(outputFilename))))
+      failed(exportSplitVerilog(*collateral, outputDirectory)))
     return reject("CIRCT blackbox collateral export failed; see diagnostics");
 
   llvm::SmallString<256> originsTemporary;

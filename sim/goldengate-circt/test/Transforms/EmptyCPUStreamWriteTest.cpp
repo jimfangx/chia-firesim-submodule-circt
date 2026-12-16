@@ -1,3 +1,4 @@
+#include "CPUStreamGeometryFixture.h"
 // See LICENSE for license details.
 #include "goldengate/TracerVTokenEngine.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -62,10 +63,11 @@ struct Interpreter {
     memo.insert_or_assign(v, n); return n;
   }
 };
-void behavior(FModuleOp helper) {
+void behavior(FModuleOp helper, unsigned idBits=16) {
   Interpreter sim(helper);
   std::mt19937_64 rng(163); unsigned cases = 0;
   auto sample = [&](unsigned flags, unsigned id, unsigned size, uint64_t strobe) {
+    id&=(1u<<idBits)-1;
     sim.memo.clear(); sim.put(1, flags&1); sim.put(3, (flags>>1)&1); sim.put(4, id);
     sim.put(5, size); sim.put(7, (flags>>2)&1); sim.put(8, strobe);
     sim.put(12, (flags>>3)&1); // B-ready cannot activate an empty sink.
@@ -85,8 +87,8 @@ void behavior(FModuleOp helper) {
     for (unsigned lane = 0; lane < 64; ++lane) sample(flags, rng()&65535, size, ~(1ULL<<lane));
   }
   // Every ID while B invalid, including ID changes during reset and invalid AW.
-  for (unsigned id = 0; id < 65536; ++id) sample(rng()&15, id, rng()&7, rng());
-  llvm::outs() << "Empty CPU write: " << cases << " operation cases; all 64 strobe lanes and 65536 live IDs checked\n";
+  for (unsigned id = 0; id < (1u<<idBits); ++id) sample(rng()&15, id, rng()&7, rng());
+  llvm::outs() << "Empty CPU write: " << cases << " operation cases; all 64 strobe lanes and " << (1u<<idBits) << " live IDs checked\n";
 }
 void mapping(MLIRContext &context) {
   auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
@@ -139,6 +141,12 @@ int main(int argc, char **argv) {
     auto root = parseSourceFile<ModuleOp>(argv[2], &context); require(bool(root) && succeeded(verify(*root)), "expanded IR invalid");
     behavior(named(*root->getOps<CircuitOp>().begin(), StringRef(argv[1]) == "--selected-boundary" ?
         "GGEmptyCPUStreamWrite" : "CatalogRocket_GGEmptyCPUStreamWrite")); return 0;
+  }
+  for(unsigned idBits:{4u,6u}) {
+    auto narrow=fixture(context);setCPUStreamTestIDBits(narrow,idBits);
+    auto nc=*narrow->getOps<CircuitOp>().begin();std::string error;
+    require(succeeded(goldengate::addEmptyCPUStreamWrite(nc,error)) && succeeded(verify(*narrow)),error);
+    behavior(named(nc,"GGEmptyCPUStreamWrite"),idBits);
   }
   auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addEmptyCPUStreamWrite(c, error)), error);

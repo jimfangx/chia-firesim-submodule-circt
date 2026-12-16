@@ -295,9 +295,10 @@ LogicalResult goldengate::materializePrintBridgeHostQueues(CircuitOp circuit,
 
 // Composition is transactional: intermediate builders may reject annotations
 // targeting a consumed bank. Never leave a partial bridge in the live circuit.
-LogicalResult goldengate::materializePrintBridgeHosts(CircuitOp circuit,
+static LogicalResult materializeHosts(CircuitOp circuit,
     ArrayRef<FModuleOp> controls, unsigned addressBits, unsigned idBits,
-    llvm::SmallVectorImpl<FModuleOp> &modules, std::string &error) {
+    llvm::SmallVectorImpl<FModuleOp> &modules, std::string &error, bool buffered) {
+  using namespace goldengate;
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   if (addressBits < 5 || !idBits)
     return reject("PrintBridge host requires five address bits and nonzero IDs");
@@ -352,11 +353,21 @@ LogicalResult goldengate::materializePrintBridgeHosts(CircuitOp circuit,
     metadata.set("mcrModule", b.getStringAttr(adapterName));
     metadata.set("addressBits", b.getI64IntegerAttr(addressBits));
     metadata.set("idBits", b.getI64IntegerAttr(idBits));
+    if (!buffered) {
+      // StreamToHostCPU's declared capacity remains part of the driver and
+      // stream-engine allocation even when no CPU-managed RAM is inserted.
+      metadata.set("sourceQueueDepth", b.getI64IntegerAttr(6144));
+      metadata.set("widthBytes", b.getI64IntegerAttr(64));
+    }
     host->setAttr("goldengate.printHost", metadata.getDictionary(circuit.getContext()));
     hosts.push_back(host);
   }
   SmallVector<FModuleOp> queued;
-  if (failed(materializePrintBridgeHostQueues(*staged, hosts, queued, error))) return failure();
+  if (buffered) {
+    if (failed(materializePrintBridgeHostQueues(*staged, hosts, queued, error))) return failure();
+  } else {
+    queued = hosts;
+  }
   if (failed(verify(*staged))) return reject("PrintBridge host composition produced invalid IR");
   // Existing operations and annotation targets keep their exact identities.
   for (auto &op : llvm::make_early_inc_range(staged->getBodyBlock()->getOperations()))
@@ -364,4 +375,16 @@ LogicalResult goldengate::materializePrintBridgeHosts(CircuitOp circuit,
       if (!originalNames.count(m.getModuleName())) op.moveBefore(circuit.getBodyBlock(), circuit.getBodyBlock()->end());
   modules.append(queued.begin(), queued.end());
   return success();
+}
+
+LogicalResult goldengate::materializePrintBridgeHosts(CircuitOp circuit,
+    ArrayRef<FModuleOp> controls, unsigned addressBits, unsigned idBits,
+    llvm::SmallVectorImpl<FModuleOp> &modules, std::string &error) {
+  return materializeHosts(circuit, controls, addressBits, idBits, modules, error, true);
+}
+
+LogicalResult goldengate::materializeUnbufferedPrintBridgeHosts(CircuitOp circuit,
+    ArrayRef<FModuleOp> controls, unsigned addressBits, unsigned idBits,
+    llvm::SmallVectorImpl<FModuleOp> &modules, std::string &error) {
+  return materializeHosts(circuit, controls, addressBits, idBits, modules, error, false);
 }

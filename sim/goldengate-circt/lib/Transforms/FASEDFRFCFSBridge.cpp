@@ -6,27 +6,87 @@
 // supplies targetFire.
 #include "goldengate/FASEDFRFCFSBridge.h"
 #include "goldengate/FASEDFRFCFSTimingModel.h"
+#include "goldengate/FASEDLatencyPipeTimingModel.h"
 #include "mlir/IR/Builders.h"
 #include "goldengate/FASEDGeometry.h"
+#include "goldengate/FASEDModelStage.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/StringMap.h"
 #include <functional>
 #include "goldengate/FASEDDRAMProfile.h"
 using namespace mlir;
 using namespace circt::firrtl;
 namespace {
-LogicalResult attach(CircuitOp circuit, std::string &error) {
-  auto geometry = goldengate::getFASEDGeometry(circuit);
+// Construct each dependency cluster in isolation. Legacy materializers use
+// their stable names and discover geometry through GGFASEDTokenEngine; give
+// them only the selected constructor, then rename every definition and child
+// reference together before publishing the cluster. No original operations
+// are changed, including for model zero or a late symbol/type failure.
+LogicalResult materializeModel(CircuitOp circuit, DictionaryAttr constructor,
+                              unsigned index, unsigned count, unsigned flight,
+                              FModuleOp &result, std::string &error) {
+  auto materialize=[&](CircuitOp c,FModuleOp &m) {
+    return goldengate::isFASEDLatencyPipeLLC(c)
+      ?goldengate::materializeFASEDLatencyPipeTimingModel(c,flight,true,m,error)
+      :goldengate::materializeFASEDFRFCFSTimingModel(c,flight,m,error);
+  };
+  if (count == 1)return materialize(circuit,result);
+  auto *ctx = circuit.getContext();
+  OpBuilder b(ctx);
+  OwningOpRef<ModuleOp> temporary = ModuleOp::create(circuit.getLoc());
+  b.setInsertionPointToStart(temporary->getBody());
+  auto isolated = b.create<CircuitOp>(circuit.getLoc(), b.getStringAttr("GGFASEDTimingConstruction"));
+  isolated->setAttrs(circuit->getAttrs());
+  b.setInsertionPointToStart(isolated.getBodyBlock());
+  auto engine = b.create<FModuleOp>(circuit.getLoc(), b.getStringAttr("GGFASEDTokenEngine"),
+      ConventionAttr::get(ctx, Convention::Internal), ArrayRef<PortInfo>{});
+  engine->setAttr("goldengate.bridgeConstructor", constructor);
+  FModuleOp model;
+  if (failed(materialize(isolated,model)))
+    return failure();
+  llvm::StringSet<> occupied;
+  for (auto m : circuit.getOps<FModuleLike>()) occupied.insert(m.getModuleName());
+  llvm::StringMap<std::string> names;
+  for (auto m : isolated.getOps<FModuleOp>()) if (m != engine) {
+    auto name = goldengate::indexedFASEDName(m.getName(), index);
+    if (!occupied.insert(name).second) {
+      error = "FASED DDR timing requires free per-model dependency symbols";
+      return failure();
+    }
+    names[m.getName()] = name;
+  }
+  for (auto m : isolated.getOps<FModuleOp>()) if (m != engine) {
+    auto name = names.lookup(m.getName());
+    m->setAttr("sym_name", b.getStringAttr(name));
+    m.walk([&](InstanceOp i) { i.setModuleName(names.lookup(i.getModuleName())); });
+  }
+  isolated.setName(model.getName());
+  if (failed(verify(*temporary))) {
+    error = "FASED DDR timing dependency cluster is invalid";
+    return failure();
+  }
+  for (auto m : llvm::make_early_inc_range(isolated.getOps<FModuleOp>()))
+    if (m != engine) m->moveBefore(circuit.getBodyBlock(), circuit.getBodyBlock()->end());
+  result = model;
+  return success();
+}
+
+LogicalResult attach(CircuitOp circuit, unsigned modelIndex, unsigned modelCount,
+                     bool selected, std::string &error) {
+  goldengate::FASEDModelStage stage(modelIndex, modelCount, selected, false,
+      "FASEDWriteEgressWrapper", "FASEDFRFCFSBridgeWrapper");
+  auto modelName = [&](StringRef name) { return stage.name(name); };
+  auto geometry = stage.geometry(circuit);
   auto reject = [&](StringRef text) {
     error = text.str();
     return failure();
   };
-  bool selected = circuit.getName() == "GGSelectedPrintFASEDWriteEgressWrapper";
-  if (!selected && circuit.getName() != "GGFASEDWriteEgressWrapper")
+  if (!stage.accepts(circuit))
     return reject("FRFCFS bridge requires the active write-egress wrapper");
-  StringRef wrapperName = selected ? "GGSelectedPrintFASEDFRFCFSBridgeWrapper"
-                                   : "GGFASEDFRFCFSBridgeWrapper";
+  StringRef wrapperName = stage.wrapper;
   FModuleOp inner, engine;
   llvm::StringSet<> symbols;
   for (auto m : circuit.getOps<FModuleLike>()) {
@@ -35,31 +95,31 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
       return reject("FRFCFS bridge requires unique free module symbols");
     if (m.getModuleName() == circuit.getName())
       inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine")
+    if (m.getModuleName() == modelName("GGFASEDTokenEngine"))
       engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   auto base =
       circuit->getAttrOfType<IntegerAttr>("goldengate.fasedBaseCapacity");
   if (!inner || !engine || !raw || !base ||
-      base.getValue().getBitWidth() > 64 ||
+      isa<BoolAttr>(base) || base.getValue().getBitWidth() > 64 ||
       base.getInt() != goldengate::getFASEDDRAMBaseCapacity(circuit))
     return reject("FRFCFS bridge requires top, mapped constructor, annotations "
                   "and the selected explicit base capacity");
   auto key =
       engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto edge = key ? key.getAs<DictionaryAttr>("axi4Edge") : DictionaryAttr();
+  auto edge = goldengate::getFASEDEffectiveEdge(circuit, key);
   auto widths =
       key ? key.getAs<DictionaryAttr>("axi4Widths") : DictionaryAttr();
   auto integer = [&](DictionaryAttr d, StringRef n) -> int64_t {
     auto a = d ? d.getAs<IntegerAttr>(n) : IntegerAttr();
-    return a && a.getValue().getBitWidth() <= 64 ? a.getInt() : -1;
+    return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth() <= 64 ? a.getInt() : -1;
   };
   int64_t flight = integer(edge, "maxFlight"), reuse = integer(edge, "idReuse");
   if (!goldengate::validFASEDGeometry(geometry) || flight <= 0 || reuse <= 0 ||
-      integer(widths, "addrBits") != 35 || integer(widths, "idBits") != 4)
-    return reject("DDR3 bridge requires valid target AXI geometry and 35-bit "
-                  "addresses/four-bit IDs");
+      integer(widths, "addrBits") != geometry.addrBits || integer(widths, "idBits") != geometry.idBits)
+    return reject("DDR3 bridge requires valid constructor-sized target AXI "
+                  "geometry and IDs");
   auto *ctx = circuit.getContext();
   OpBuilder b(ctx);
   auto loc = circuit.getLoc();
@@ -80,7 +140,7 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
                    {b.getStringAttr("bits"), flipped, bits}});
   };
   auto address = payload({{"user", 1},
-                          {"id", 4},
+                          {"id", geometry.idBits},
                           {"region", 4},
                           {"qos", 4},
                           {"prot", 3},
@@ -89,15 +149,15 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
                           {"burst", 2},
                           {"size", 3},
                           {"len", 8},
-                          {"addr", 35}});
+                          {"addr", geometry.addrBits}});
   auto data = payload({{"user", 1},
                        {"strb", geometry.dataBits / 8},
-                       {"id", 4},
+                       {"id", geometry.idBits},
                        {"last", 1},
                        {"data", geometry.dataBits}});
-  auto write = payload({{"user", 1}, {"id", 4}, {"resp", 2}});
+  auto write = payload({{"user", 1}, {"id", geometry.idBits}, {"resp", 2}});
   auto read = payload({{"user", 1},
-                       {"id", 4},
+                       {"id", geometry.idBits},
                        {"last", 1},
                        {"data", geometry.dataBits},
                        {"resp", 2}});
@@ -107,20 +167,16 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
                    {b.getStringAttr("tBits"), false, bits}});
   };
   auto valid = bundle({{b.getStringAttr("valid"), false, bit},
-                       {b.getStringAttr("bits"), false, u(4)}});
+                       {b.getStringAttr("bits"), false, u(geometry.idBits)}});
   auto timing = bundle({{b.getStringAttr("aw"), false, dec(address)},
                         {b.getStringAttr("w"), false, dec(data)},
                         {b.getStringAttr("b"), false, dec(write, true)},
                         {b.getStringAttr("ar"), false, dec(address)},
                         {b.getStringAttr("r"), false, dec(read, true)}});
-  StringRef names[]{"hostClock",
-                    "fased_model_reset",
-                    "fased_tfire",
-                    "fased_timing",
-                    "fased_read_egress_req",
-                    "fased_read_egress_resp",
-                    "fased_write_egress_req",
-                    "fased_write_egress_resp"};
+  std::string names[]{"hostClock", modelName("fased_model_reset"),
+      modelName("fased_tfire"), modelName("fased_timing"),
+      modelName("fased_read_egress_req"), modelName("fased_read_egress_resp"),
+      modelName("fased_write_egress_req"), modelName("fased_write_egress_resp")};
   Type types[]{ClockType::get(ctx),
                bit,
                bit,
@@ -141,7 +197,7 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
   llvm::StringSet<> portNames;
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) {
     if (!portNames.insert(p.name.getValue()).second ||
-        p.name.getValue().starts_with("fased_frfcfs_"))
+        (!modelIndex && p.name.getValue().starts_with("fased_frfcfs_")))
       return reject(
           "FRFCFS bridge requires unique ports and free exported boundaries");
   }
@@ -161,8 +217,8 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
   if (used)
     return reject("FRFCFS bridge requires an uninstantiated top");
   FModuleOp model;
-  if (failed(goldengate::materializeFASEDFRFCFSTimingModel(
-          circuit, std::min<int64_t>(flight, base.getInt()), model, error)))
+  if (failed(materializeModel(circuit, key, modelIndex, modelCount,
+          std::min<int64_t>(flight, base.getInt()), model, error)))
     return failure();
   llvm::StringSet<> closed;
   for (auto n : {"clock",
@@ -220,7 +276,10 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
   for (auto [i, p] : llvm::enumerate(model.getPorts()))
     if (!closed.contains(p.getName())) {
       exported.push_back(i);
-      ports.push_back({b.getStringAttr(("fased_frfcfs_" + p.getName()).str()),
+      auto name = modelName(("fased_frfcfs_" + p.getName()).str());
+      if (!portNames.insert(name).second)
+        return reject("FASED DDR timing export collides with an existing port");
+      ports.push_back({b.getStringAttr(name),
                        p.type,
                        p.direction});
     }
@@ -354,9 +413,12 @@ LogicalResult attach(CircuitOp circuit, std::string &error) {
 } // namespace
 LogicalResult goldengate::addFASEDFRFCFSBridge(CircuitOp circuit,
                                                std::string &error) {
+  unsigned count;
+  if (failed(getFASEDModelCount(circuit, count, error))) return failure();
+  bool selected = circuit.getName().starts_with("GGSelectedPrint");
   OwningOpRef<CircuitOp> detached = cast<CircuitOp>(circuit->clone());
-  if (failed(attach(*detached, error)))
-    return failure();
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(attach(*detached, i, count, selected, error))) return failure();
   if (failed(verify(*detached))) {
     error = "FRFCFS bridge produced invalid circuit";
     return failure();

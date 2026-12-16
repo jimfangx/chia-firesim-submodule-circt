@@ -2,6 +2,8 @@
 // Compose Widget.scala's size-sorted control allocation and io.ctrl binding
 // for the implemented Print hosts and their live CPU stream count bank.
 #include "goldengate/PrintBridgePayload.h"
+#include "goldengate/UARTSerialEngine.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/PrintBridgeHeader.h"
 #include "goldengate/PrintControlWidth.h"
 #include "goldengate/HostMemoryWriteArbiter.h"
@@ -369,9 +371,17 @@ LogicalResult mapControlResponses(CircuitOp circuit, bool rocket,
         {"TracerVBridgeModule_0", "tracerv_ctrl"}, {"LoadMemWidget_0", "loadmem_ctrl"},
         {"PeekPokeBridgeModule_0", "peekPokeBridge_ctrl"}, {"UARTBridgeModule_0", "uartBridge_ctrl"},
         {"ClockBridgeModule_0", "clockBridge_ctrl"}, {"ResetPulseBridgeModule_0", "resetBridge_ctrl"}};
-    for (auto [name, port] : early)
-      if (!expected.try_emplace(name, StringAttr::get(circuit.getContext(), port)).second)
+    for (auto [name, port] : early) {
+      if (StringRef(name) == "UARTBridgeModule_0") {
+        unsigned count;
+        if (failed(getUARTBridgeCount(circuit, count, error))) return failure();
+        for (unsigned i = 0; i < count; ++i)
+          if (!expected.try_emplace("UARTBridgeModule_" + std::to_string(i),
+                  StringAttr::get(circuit.getContext(), indexedUARTName("uartBridge_ctrl", i))).second)
+            return reject("Rocket Print UART response identity collides");
+      } else if (!expected.try_emplace(name, StringAttr::get(circuit.getContext(), port)).second)
         return reject("Rocket Print response bank identity collides");
+    }
   }
   SmallVector<ControlMMIORegion> allocated;
   if (rocket) {
@@ -487,7 +497,7 @@ LogicalResult goldengate::mapPrintBridgeRocketSimulationMaster(CircuitOp circuit
   auto hosts = bound ? bound->getAttrOfType<ArrayAttr>("goldengate.printHostBindings") : ArrayAttr{};
   auto regions = decoder ? decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions") : ArrayAttr{};
   auto reads = arbiter ? arbiter->getAttrOfType<ArrayAttr>("goldengate.controlReadBindings") : ArrayAttr{};
-  if (!top || !bank || !hosts || hosts.empty() || !regions || regions.size() != hosts.size() + 11 ||
+  if (!top || !bank || !hosts || hosts.empty() || !regions ||
       !reads || reads.size() != hosts.size() + 7)
     return reject("Rocket Print master requires the live expanded banks and response catalog");
   auto registers = bank->getAttrOfType<ArrayAttr>("goldengate.mmioRegisters");
@@ -1689,6 +1699,8 @@ LogicalResult goldengate::mapPrintBridgeRocketFASEDHostMemoryBuffer(
 
 LogicalResult goldengate::mapPrintBridgeRocketLoadMemEngine(
     CircuitOp circuit, std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   if (failed(validateRocketPrintFASEDAllocation(circuit, error))) return failure();
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   if (!circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
@@ -1725,7 +1737,7 @@ LogicalResult goldengate::mapPrintBridgeRocketLoadMemEngine(
   // Check the entire catalog interface before creating any indexed subfields.
   // A matching name/count alone cannot prove the recorded Rocket geometry.
   auto request = BundleType::get(ctx, {{b.getStringAttr("zero"), false, uint(1)},
-      {b.getStringAttr("addr"), false, uint(34)}, {b.getStringAttr("len"), false, uint(34)}});
+      {b.getStringAttr("addr"), false, uint(hostAddrBits)}, {b.getStringAttr("len"), false, uint(hostAddrBits)}});
   auto requestToken = BundleType::get(ctx, {{b.getStringAttr("ready"), true, uint(1)},
       {b.getStringAttr("valid"), false, uint(1)}, {b.getStringAttr("bits"), false, request}});
   SmallVector<BundleType::BundleElement> bankFields;
@@ -1745,17 +1757,17 @@ LogicalResult goldengate::mapPrintBridgeRocketLoadMemEngine(
   const StringRef wn[]{"req_ready", "req_valid", "req_bits_zero", "req_bits_addr", "req_bits_len",
       "data_ready", "data_valid", "data_bits", "mem_aw_ready", "mem_aw_valid", "mem_aw_bits_addr",
       "mem_aw_bits_len", "mem_w_ready", "mem_w_valid", "mem_w_bits_data", "mem_w_bits_last", "mem_b_ready", "mem_b_valid"};
-  const unsigned ww[]{1,1,1,34,34,1,1,64,1,1,34,8,1,1,64,1,1,1};
+  const unsigned ww[]{1,1,1,hostAddrBits,hostAddrBits,1,1,64,1,1,hostAddrBits,8,1,1,64,1,1,1};
   for (unsigned p = 0; p < 18; ++p) add(0, wn[p], uint(ww[p]),
       llvm::is_contained(ArrayRef<unsigned>({0,5,9,10,11,13,14,15,16}), p) ? Direction::Out : Direction::In);
   add(1, "enq", requestToken, Direction::In); add(1, "deq", requestToken, Direction::Out);
   const StringRef an[]{"in_0_ready", "in_0_valid", "in_0_bits_zero", "in_0_bits_addr", "in_0_bits_len",
       "in_1_ready", "in_1_valid", "out_ready", "out_valid", "out_bits_zero", "out_bits_addr", "out_bits_len"};
-  const unsigned aw[]{1,1,1,34,34,1,1,1,1,1,34,34};
+  const unsigned aw[]{1,1,1,hostAddrBits,hostAddrBits,1,1,1,1,1,hostAddrBits,hostAddrBits};
   for (unsigned p = 0; p < 12; ++p) add(2, an[p], uint(aw[p]),
       p == 0 || p == 5 || p >= 8 ? Direction::Out : Direction::In);
   const StringRef bn[]{"write_ready", "write_valid", "write_bits_addr", "write_bits_len", "zero_ready", "zero_valid", "zero_finished"};
-  const unsigned bw[]{1,1,34,34,1,1,1};
+  const unsigned bw[]{1,1,hostAddrBits,hostAddrBits,1,1,1};
   for (unsigned p = 0; p < 7; ++p) add(3, bn[p], uint(bw[p]),
       p == 0 || p == 4 || p == 6 ? Direction::In : Direction::Out);
   add(3, "mcr", bankType, Direction::Out);
@@ -1768,7 +1780,7 @@ LogicalResult goldengate::mapPrintBridgeRocketLoadMemEngine(
   const StringRef rn[]{"write_6_ready", "write_6_valid", "write_6_bits", "read_6_valid", "read_6_bits",
       "write_7_ready", "write_7_valid", "write_7_bits", "read_7_valid", "read_7_bits", "read_7_ready",
       "mem_ar_ready", "mem_ar_valid", "mem_ar_bits_addr"};
-  const unsigned rw[]{1,1,32,1,32,1,1,32,1,32,1,1,1,34};
+  const unsigned rw[]{1,1,32,1,32,1,1,32,1,32,1,1,1,hostAddrBits};
   for (unsigned p = 0; p < 14; ++p) add(5, rn[p], uint(rw[p]),
       llvm::is_contained(ArrayRef<unsigned>({0,3,4,5,8,9,12,13}), p) ? Direction::Out : Direction::In);
   for (unsigned j = 0; j < 7; ++j)
@@ -1812,7 +1824,7 @@ LogicalResult goldengate::mapPrintBridgeRocketLoadMemEngine(
   for (auto m : staged->getOps<FModuleOp>()) if (m.getName() == oldName) old = m;
   SmallVector<PortInfo> ep{{b.getStringAttr("clock"), ClockType::get(ctx), Direction::In},
       {b.getStringAttr("reset"), uint(1), Direction::In}, {b.getStringAttr("mcr"), mcrType, Direction::Out}};
-  // Native writer and reader ports already carry the recorded 34/64 geometry.
+  // Native writer and reader ports already carry the recorded hostAddrBits/64 geometry.
   for (auto p : ArrayRef<PortInfo>(h[0].getPorts()).drop_front(10)) { p.name = b.getStringAttr(("loadmem_" + p.name.getValue()).str()); ep.push_back(p); }
   for (auto p : ArrayRef<PortInfo>(h[5].getPorts()).drop_front(13)) { p.name = b.getStringAttr(("loadmem_" + p.name.getValue()).str()); ep.push_back(p); }
   ep.push_back({b.getStringAttr("loadmem_mem_r_ready"), uint(1), Direction::Out});

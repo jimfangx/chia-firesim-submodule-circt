@@ -9,6 +9,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include <stdexcept>
+#include <utility>
 using namespace mlir;
 using namespace circt::firrtl;
 namespace {
@@ -46,10 +47,10 @@ FModuleOp named(CircuitOp circuit,StringRef name) {
   for(auto m:circuit.getOps<FModuleOp>()) if(m.getName()==name)return m;
   throw std::runtime_error("missing module "+name.str());
 }
-void check(MLIRContext &ctx,unsigned addressBits) {
+void check(MLIRContext &ctx,unsigned addressBits,unsigned idBits=12) {
   Fixture f(ctx,2); auto raw=f.circuit->getAttr("rawAnnotations"); std::string error;
   SmallVector<FModuleOp> hosts;
-  require(succeeded(goldengate::materializeAutoCounterBridgeHosts(f.circuit,addressBits,12,hosts,error)),error);
+  require(succeeded(goldengate::materializeAutoCounterBridgeHosts(f.circuit,addressBits,idBits,hosts,error)),error);
   require(hosts.size()==2 && succeeded(verify(*f.root)),"invalid hosts");
   require(f.circuit->getAttr("rawAnnotations")==raw && f.circuit.getName()=="Top","input metadata changed");
   for(auto host:hosts) {
@@ -71,7 +72,7 @@ void check(MLIRContext &ctx,unsigned addressBits) {
     }
   }
   auto before=dump(*f.root); auto count=hosts.size();
-  require(failed(goldengate::materializeAutoCounterBridgeHosts(f.circuit,addressBits,12,hosts,error)) &&
+  require(failed(goldengate::materializeAutoCounterBridgeHosts(f.circuit,addressBits,idBits,hosts,error)) &&
       dump(*f.root)==before && hosts.size()==count,"collision rejected atomically");
   Fixture bad(ctx,2); OpBuilder b(&ctx);
   auto annotations=bad.circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
@@ -80,7 +81,7 @@ void check(MLIRContext &ctx,unsigned addressBits) {
   for(auto &field:fields) if(field.getName()=="widgetConstructorKey") field.setValue(b.getDictionaryAttr({}));
   changed.back()=b.getDictionaryAttr(fields); bad.circuit->setAttr("rawAnnotations",b.getArrayAttr(changed));
   before=dump(*bad.root); hosts.clear();
-  require(failed(goldengate::materializeAutoCounterBridgeHosts(bad.circuit,addressBits,12,hosts,error)) &&
+  require(failed(goldengate::materializeAutoCounterBridgeHosts(bad.circuit,addressBits,idBits,hosts,error)) &&
       dump(*bad.root)==before && hosts.empty(),"later malformed constructor changed earlier state");
   // The isolated Scala BridgeIO constructor serializer can erase nested
   // singleton types to {} without hints. Never guess Accumulate vs Identity.
@@ -97,17 +98,23 @@ void check(MLIRContext &ctx,unsigned addressBits) {
   for(auto &field:bridgeFields) if(field.getName()=="widgetConstructorKey") field.setValue(b.getDictionaryAttr(keyFields));
   ambiguousAnnos.back()=b.getDictionaryAttr(bridgeFields);
   ambiguous.circuit->setAttr("rawAnnotations",b.getArrayAttr(ambiguousAnnos)); before=dump(*ambiguous.root);
-  require(failed(goldengate::materializeAutoCounterBridgeHosts(ambiguous.circuit,addressBits,12,hosts,error)) &&
+  require(failed(goldengate::materializeAutoCounterBridgeHosts(ambiguous.circuit,addressBits,idBits,hosts,error)) &&
       dump(*ambiguous.root)==before && hosts.empty(),"ambiguous op metadata guessed instead of rejected");
-  Fixture widths(ctx); before=dump(*widths.root);
-  require(failed(goldengate::materializeAutoCounterBridgeHosts(widths.circuit,31,12,hosts,error)) &&
-      dump(*widths.root)==before,"unsupported platform accepted");
+  for (auto geometry : {std::pair<unsigned,unsigned>{2,idBits},
+                        {64,idBits}, {addressBits,2}}) {
+    Fixture widths(ctx); before=dump(*widths.root); hosts.clear();
+    require(failed(goldengate::materializeAutoCounterBridgeHosts(
+                widths.circuit,geometry.first,geometry.second,hosts,error)) &&
+        dump(*widths.root)==before && hosts.empty(),
+        "unsupported control geometry accepted or changed input");
+  }
 }
 }
 int main(int argc,char **argv) {
   try {
     MLIRContext ctx; ctx.getOrLoadDialect<FIRRTLDialect>();ctx.getOrLoadDialect<circt::hw::HWDialect>();
-    check(ctx,25);check(ctx,32);
+    check(ctx,12,1);check(ctx,13,1);check(ctx,16,1);
+    check(ctx,13);check(ctx,16);check(ctx,25);check(ctx,31);check(ctx,32);
     if(argc==2) {
       Fixture f(ctx); SmallVector<FModuleOp> hosts; std::string error;
       require(succeeded(goldengate::materializeAutoCounterBridgeHosts(f.circuit,32,12,hosts,error)),error);

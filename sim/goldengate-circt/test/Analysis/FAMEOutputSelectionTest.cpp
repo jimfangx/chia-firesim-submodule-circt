@@ -5,6 +5,7 @@
 #include "goldengate/InferModelPorts.h"
 #include "goldengate/LowerTypes.h"
 #include "goldengate/WrapTop.h"
+#include "goldengate/TargetUtils.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -266,6 +267,41 @@ void run(MLIRContext &context, unsigned rejection) {
   if (rejection && rejection != 8 && rejection != 11 && rejection != 13 && rejection < 16) {
     require(!selected && !error.empty(), "unsafe output selection accepted: " +
                                           std::to_string(rejection));
+    // Reuse the undriven and blackbox fixtures with an explicit receiver.
+    // Names alone must not grant the conservative debug-only schedule.
+    if (rejection == 6 || rejection == 7) {
+      for (StringRef widget : {"midas.widgets.PrintBridgeModule",
+                               "midas.widgets.AssertBridgeModule",
+                               "midas.widgets.UARTBridgeModule"}) {
+        auto mapped = annotations;
+        mapped.push_back(b.getDictionaryAttr({
+            b.getNamedAttr("class", b.getStringAttr(AnnotationClasses::BridgeIO)),
+            b.getNamedAttr("widgetClass", b.getStringAttr(widget)),
+            b.getNamedAttr("channelMapping", b.getDictionaryAttr({
+                b.getNamedAttr("local", b.getStringAttr("arbitrary_print_first"))}))}));
+        circuit->setAttr("rawAnnotations", b.getArrayAttr(mapped));
+        error.clear();
+        auto observed = goldengate::analyzeFAMEDataSelection(circuit, model, error);
+        if (rejection == 6 || widget == "midas.widgets.UARTBridgeModule") {
+          require(!observed && !error.empty(),
+                  "accepted an undriven signal or opaque data output");
+          continue;
+        }
+        require(observed && observed->outputs.back().dependency.inputChannels ==
+                    std::vector<std::string>{"tx_ready_local", "rx_local", "trigger_local"} &&
+                    observed->outputs.front().dependency.inputChannels ==
+                    std::vector<std::string>{"rx_local"},
+                "opaque debug output must wait for all local inputs only: " + error);
+        channel("data_consumer", AnnotationClasses::PipeChannel, {"printfA"}, {});
+        mapped.push_back(annotations.back());
+        annotations.pop_back();
+        circuit->setAttr("rawAnnotations", b.getArrayAttr(mapped));
+        error.clear();
+        require(!goldengate::analyzeFAMEDataSelection(circuit, model, error) &&
+                    error.find("unresolved combinational dependencies") != std::string::npos,
+                "opaque producer with an ordinary alias was accepted");
+      }
+    }
     return;
   }
   require(selected && selected->size() == 4, "expected four selected outputs: " + error);
@@ -466,6 +502,44 @@ void wrappedThreadingSelections(MLIRContext &context) {
             "WrapTop changed the instance path or mishandled known selector schemas");
   }
   require(succeeded(verify(*root)), "wrapped threading selections invalid");
+}
+
+// RAM extraction and threading can leave the bridge clock as a local wire
+// while the data channels remain top ports. Only the latter move to FAMETop.
+void wrappedInternalClocks(MLIRContext &context) {
+  auto root = parseSourceString<ModuleOp>(R"mlir(module {
+    firrtl.circuit "Top" {
+      firrtl.module @Top(in %clock: !firrtl.clock,
+          in %data: !firrtl.bundle<value: uint<8>>) {
+        %bridgeClock = firrtl.wire : !firrtl.clock
+        firrtl.strictconnect %bridgeClock, %clock : !firrtl.clock
+        %clockNode = firrtl.node %bridgeClock : !firrtl.clock
+      }
+    }
+  })mlir", &context);
+  require(bool(root), "internal WrapTop clock fixture parse failed");
+  auto circuit = *root->getOps<CircuitOp>().begin(); OpBuilder b(&context);
+  SmallVector<Attribute> rows;
+  const StringRef clocks[] = {"clock", "bridgeClock", "clockNode", "missingClock"};
+  for (auto clock : clocks)
+    rows.push_back(b.getDictionaryAttr({
+      b.getNamedAttr("class", b.getStringAttr(AnnotationClasses::ChannelConnection)),
+      b.getNamedAttr("clock", b.getStringAttr(("~Top|Top>" + clock).str())),
+      b.getNamedAttr("sinks", b.getArrayAttr({b.getStringAttr("~Top|Top>data.value")}))}));
+  circuit->setAttr("rawAnnotations", b.getArrayAttr(rows)); std::string error;
+  require(succeeded(goldengate::wrapTop(circuit, error)), error);
+  auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  for (unsigned i = 0; i < 4; ++i) {
+    Annotation annotation(raw[i]);
+    std::string expected = std::string("~FAMETop|") + (i ? "Top>" : "FAMETop>") + clocks[i].str();
+    auto clock = annotation.getMember<StringAttr>("clock");
+    require(clock.getValue() == expected, "WrapTop relocated an internal clock or lost an exposed clock");
+    require(annotation.getMember<ArrayAttr>("sinks")[0] == b.getStringAttr("~FAMETop|FAMETop>data_value"),
+            "WrapTop failed to expose a nested data leaf");
+    require(goldengate::isScalarClockAnnotationTarget(circuit, clock.getValue()) == (i < 3),
+            "wrapped clock target did not resolve to its original declaration");
+  }
+  require(succeeded(verify(*root)), "wrapped internal clock fixture invalid");
 }
 
 void newlySynthesizedPrintBundle(MLIRContext &context) {
@@ -771,6 +845,7 @@ int main(int argc, char **argv) {
     for (unsigned rejection = 0; rejection <= 7; ++rejection)
       multiportAliases(context, rejection);
     wrappedThreadingSelections(context);
+    wrappedInternalClocks(context);
     newlySynthesizedPrintBundle(context);
     remoteModelClock(context);
     sharedHostControls(context);

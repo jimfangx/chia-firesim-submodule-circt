@@ -1,6 +1,7 @@
 // See LICENSE for license details.
 #include "goldengate/DeduplicateModels.h"
 #include "goldengate/AnnotationClasses.h"
+#include "circt/Dialect/FIRRTL/AnnotationDetails.h"
 #include "circt/Dialect/FIRRTL/FIRRTLAnnotations.h"
 #include "circt/Dialect/FIRRTL/Passes.h"
 #include "mlir/IR/Verifier.h"
@@ -156,11 +157,15 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
       if (port.getName() == reference) return true;
     return false;
   };
-  auto mappedReference = [&](const std::string &owner, StringRef reference)
+  auto mappedReference = [&](const std::string &owner, StringRef reference,
+                             bool &hasSourceReference)
       -> std::optional<std::string> {
     auto &names = references[owner];
     auto direct = names.find(reference.str());
-    if (direct != names.end()) return direct->second;
+    if (direct != names.end()) {
+      hasSourceReference = true;
+      return direct->second;
+    }
     // Some known legacy annotations retain a pre-LowerTypes aggregate root.
     // Reconstruct its name only when ALL proved scalar descendants preserve
     // their complete leaf suffix and agree on one canonical aggregate prefix.
@@ -169,6 +174,7 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
     auto inspect = [&](const auto &entries) {
       for (const auto &[old, peer] : entries) {
         if (!StringRef(old).starts_with(reference.str() + "_")) continue;
+        hasSourceReference = true;
         auto suffix = StringRef(old).drop_front(reference.size());
         if (!StringRef(peer).ends_with(suffix)) { mismatch = true; continue; }
         auto candidate = StringRef(peer).drop_back(suffix.size()).str();
@@ -181,8 +187,8 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
   };
   // Retarget only explicit target encodings. The compiler does not reinterpret
   // arbitrary annotation strings (Verilog payloads, type names, group labels).
-  std::function<std::optional<std::string>(StringRef, bool)> renameTarget =
-      [&](StringRef spelling, bool legacy) -> std::optional<std::string> {
+  auto renameTarget = [&](StringRef spelling, bool legacy,
+                          bool *orphanedEnum) -> std::optional<std::string> {
     if (!spelling.starts_with("~")) {
       if (!legacy) return spelling.str();
       auto [circuitName, local] = spelling.split('.');
@@ -202,8 +208,16 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
         if (port != portNames[found->first].end())
           suffix = port->second + rest.drop_front(root.size()).str();
         else if (found->first != found->second) {
-          auto named = mappedReference(found->first, root);
+          bool hasSourceReference = false;
+          auto named = mappedReference(found->first, root, hasSourceReference);
           if (!named) {
+            // A legacy enum annotation can outlive a CHIRRTL memory-port
+            // alias. If both equivalent definitions have no corresponding
+            // named value, do not attach that metadata to an invented target.
+            if (orphanedEnum && !hasSourceReference) {
+              *orphanedEnum = true;
+              return spelling.str();
+            }
             error = "dedup target has no proved legacy internal reference: " + owner.str() + "." + root.str();
             return std::nullopt;
           }
@@ -266,7 +280,7 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
   const std::set<std::string> known{
       "firrtl.transforms.DedupGroupAnnotation", "firrtl.transforms.NoDedupAnnotation",
       "firrtl.transforms.DontTouchAnnotation", "firrtl.passes.InlineAnnotation",
-      "firrtl.transforms.BlackBoxInlineAnno", "chisel3.experimental.EnumAnnotations$EnumVecAnnotation",
+      "firrtl.transforms.BlackBoxInlineAnno", enumVecAnnoClass, enumComponentAnnoClass,
       "chisel3.util.experimental.decode.DecodeTableAnnotation",
       goldengate::AnnotationClasses::MemModel.str(), goldengate::AnnotationClasses::FAMEModel.str(),
       goldengate::AnnotationClasses::EnableModelMultiThreading.str(),
@@ -279,10 +293,13 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
     auto kind = annotation.getClass();
     bool supported = known.count(kind.str());
     bool channel = annotation.isClass(goldengate::AnnotationClasses::ChannelConnection);
+    bool isEnum = kind == enumVecAnnoClass || kind == enumComponentAnnoClass;
+    bool orphanedEnum = false;
     bool bad = false;
     std::function<Attribute(Attribute, bool)> rewrite = [&](Attribute value, bool targetField) -> Attribute {
       if (auto text = dyn_cast<StringAttr>(value)) {
-        auto renamed = renameTarget(text.getValue(), targetField);
+        auto renamed = renameTarget(text.getValue(), targetField,
+                                    targetField && isEnum ? &orphanedEnum : nullptr);
         if (!renamed) { bad = true; return value; }
         if (*renamed != text.getValue()) {
           if (!supported || (!targetField && !channel)) { error = "dedup cannot retarget unknown annotation schema: " + kind.str(); bad = true; return value; }
@@ -303,8 +320,10 @@ LogicalResult apply(CircuitOp original, CircuitOp staged, unsigned &removed,
       }
       return value;
     };
-    rewritten.push_back(rewrite(attr, false));
+    auto updated = rewrite(attr, false);
     if (bad) return failure();
+    if (!orphanedEnum)
+      rewritten.push_back(updated);
   }
   staged->setAttr("rawAnnotations", ArrayAttr::get(staged.getContext(), rewritten));
   removed = before.size() - after.size();

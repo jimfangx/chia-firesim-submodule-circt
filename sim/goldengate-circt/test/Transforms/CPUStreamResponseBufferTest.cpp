@@ -1,3 +1,4 @@
+#include "CPUStreamGeometryFixture.h"
 // See LICENSE for license details.
 #include "goldengate/TracerVTokenEngine.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -216,6 +217,12 @@ int main(int argc, char **argv) {
       behavior(c); return 0;
     }
     require(argc == 1, "usage: goldengate-cpu-stream-response-buffer-test [buffered-boundary.mlir]");
+    for(unsigned idBits:{4u,6u}) {
+      auto narrow=fixture(context);setCPUStreamTestIDBits(narrow,idBits);
+      auto nc=*narrow->getOps<CircuitOp>().begin();std::string error;
+      require(succeeded(goldengate::addCPUStreamResponseBuffer(nc,error)) && succeeded(verify(*narrow)),error);
+      behavior(nc);
+    }
     auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
     require(succeeded(goldengate::addCPUStreamResponseBuffer(c, error)), error);
     require(succeeded(verify(*root)), "R queue IR verification failed");

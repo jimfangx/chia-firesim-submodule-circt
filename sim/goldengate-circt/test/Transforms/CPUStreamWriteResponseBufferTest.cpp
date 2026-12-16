@@ -1,3 +1,4 @@
+#include "CPUStreamGeometryFixture.h"
 // See LICENSE for license details.
 #include "goldengate/TracerVTokenEngine.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -110,9 +111,9 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context) {
         b.getNamedAttr("target", b.getStringAttr("~GGCPUStreamResponseBufferWrapper|GGCPUStreamResponseBufferWrapper>" + std::string(n)))}));
   c->setAttr("rawAnnotations", b.getArrayAttr(annos)); return root;
 }
-void behavior(CircuitOp c) {
+void behavior(CircuitOp c, unsigned idBits=16) {
   Interpreter sim(named(c, "GGCPUStreamBQueue2"));
-  require(sim.widths == std::map<std::string, unsigned>{{"id", 16}, {"resp", 2}}, "wrong B payload geometry");
+  require(sim.widths == std::map<std::string, unsigned>{{"id", idBits}, {"resp", 2}}, "wrong B payload geometry");
   std::deque<std::map<std::string, APInt>> expected;
   std::mt19937_64 random(167);
   unsigned pushes = 0, pops = 0, blocked = 0, emptyBlocked = 0, resetWrites = 0, simultaneous = 0;
@@ -232,6 +233,12 @@ int main(int argc, char **argv) {
       behavior(c); return 0;
     }
     require(argc == 1, "expected an optional Print CPU B boundary path");
+    for(unsigned idBits:{4u,6u}) {
+      auto narrow=fixture(context);setCPUStreamTestIDBits(narrow,idBits);
+      auto nc=*narrow->getOps<CircuitOp>().begin();std::string error;
+      require(succeeded(goldengate::addCPUStreamWriteResponseBuffer(nc,error)) && succeeded(verify(*narrow)),error);
+      behavior(nc,idBits);
+    }
     auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
     require(succeeded(goldengate::addCPUStreamWriteResponseBuffer(c, error)), error);
     require(succeeded(verify(*root)), "B queue IR verification failed");

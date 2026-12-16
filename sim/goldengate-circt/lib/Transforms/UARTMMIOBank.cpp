@@ -9,12 +9,15 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addUARTMMIOBank(CircuitOp circuit, std::string &error) {
-  constexpr llvm::StringLiteral bankName = "GGUARTMMIOBank";
-  constexpr llvm::StringLiteral wrapperName = "GGUARTMMIOWrapper";
-  constexpr llvm::StringLiteral controlName = "uartBridge_mcr";
+static LogicalResult addUARTMMIOBankOne(CircuitOp circuit, unsigned index, unsigned count,
+    bool validateOnly, std::string &error) {
+  auto bankName = goldengate::indexedUARTName("GGUARTMMIOBank", index);
+  auto wrapperName = index + 1 == count ? std::string("GGUARTMMIOWrapper") :
+      "GGUARTMMIOWrapper_" + std::to_string(index);
+  auto controlName = goldengate::indexedUARTName("uartBridge_mcr", index);
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGUARTQueueWrapper")
+  if (circuit.getName() != (validateOnly || index == 0 ? std::string("GGUARTQueueWrapper") :
+      "GGUARTMMIOWrapper_" + std::to_string(index - 1)))
     return reject("UART MMIO requires the active UART queue wrapper");
   FModuleOp inner;
   for (auto m : circuit.getOps<FModuleLike>()) {
@@ -37,14 +40,16 @@ LogicalResult goldengate::addUARTMMIOBank(CircuitOp circuit, std::string &error)
     if (p.name == controlName) return reject("UART decoded MCR port already exists");
     if (p.name == "hostClock" && isa<ClockType>(p.type) && p.direction == Direction::In) clock = i;
     if (p.name == "hostReset" && p.type == bit && p.direction == Direction::In) reset = i;
-    if (p.name == "uart_tx" && p.type == byteToken && p.direction == Direction::Out) tx = i;
-    if (p.name == "uart_rx" && p.type == byteToken && p.direction == Direction::In) rx = i;
+    if (p.name == goldengate::indexedUARTName("uart_tx", index) && p.type == byteToken && p.direction == Direction::Out) tx = i;
+    if (p.name == goldengate::indexedUARTName("uart_rx", index) && p.type == byteToken && p.direction == Direction::In) rx = i;
   }
   if (!clock || !reset || !tx || !rx)
     return reject("UART MMIO needs hostClock/hostReset and TX/RX Decoupled byte ports");
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("UART MMIO needs an uninstantiated top");
+
+  if (validateOnly) return success();
 
   // Validate the complete boundary before introducing hardware.
   auto words = FVectorType::get(token(uint(32)), 6);
@@ -112,7 +117,7 @@ LogicalResult goldengate::addUARTMMIOBank(CircuitOp circuit, std::string &error)
   b.create<ConnectOp>(loc, sim.getResult(*rx), mmio.getResult(3));
   b.create<ConnectOp>(loc, wrapper.getBodyBlock()->getArguments().back(), mmio.getResult(4));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName.str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName;
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute a) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(a)) {
@@ -123,7 +128,7 @@ LogicalResult goldengate::addUARTMMIOBank(CircuitOp circuit, std::string &error)
       if (ref.consume_front(modulePrefix)) {
         auto local = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (local == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName.str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + wrapperName + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -133,5 +138,16 @@ LogicalResult goldengate::addUARTMMIOBank(CircuitOp circuit, std::string &error)
     return a;
   };
   circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::addUARTMMIOBank(CircuitOp circuit, std::string &error) {
+  unsigned count;
+  if (failed(getUARTBridgeCount(circuit, count, error))) return failure();
+  if (!count) { error = "UART mapping requires enabled constructors"; return failure(); }
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(addUARTMMIOBankOne(circuit, i, count, true, error))) return failure();
+  for (unsigned i = 0; i < count; ++i)
+    if (failed(addUARTMMIOBankOne(circuit, i, count, false, error))) return failure();
   return success();
 }

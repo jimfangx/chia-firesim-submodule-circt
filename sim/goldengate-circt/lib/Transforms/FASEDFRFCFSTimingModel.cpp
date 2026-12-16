@@ -18,13 +18,21 @@ goldengate::materializeFASEDFRFCFSTimingModel(CircuitOp circuit,
                                               unsigned maxFlight,
                                               FModuleOp &result,
                                               std::string &error) {
+  auto geometry = getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry) || (hasFASEDLLC(circuit) && geometry.idBits < 3)) {
+    error = "FASED DDR timing requires valid geometry; an eight-MSHR LLC needs at least three ID bits";
+    return failure();
+  }
+  FASEDDRAMGeometry organization;
+  if (failed(getFASEDDRAMGeometry(circuit, organization, error))) return failure();
   if (maxFlight == 0 || maxFlight > 32) {
     error = "FRFCFS timing model requires selected maxFlight one through "
             "thirty-two";
     return failure();
   }
-  auto geometry = getFASEDGeometry(circuit);
   bool useLLC = hasFASEDLLC(circuit);
+  FASEDLLCConfiguration llcConfig;
+  if(failed(getFASEDLLCConfiguration(circuit,llcConfig,error)))return failure();
   std::string suffix = std::to_string(maxFlight);
   std::string name = "GGFASEDFRFCFSTimingModel" + suffix;
   std::string controllerName =
@@ -55,7 +63,9 @@ goldengate::materializeFASEDFRFCFSTimingModel(CircuitOp circuit,
       return failure();
     }
   FModuleOp llc, controller, releaser, monitor;
-  if ((useLLC && failed(materializeFASEDLLCModel(circuit, llc, error))) ||
+  if ((useLLC && failed(llcConfig.banks>1 ?
+          materializeFASEDBankedLLCModel(circuit,llcConfig.banks,llcConfig.sets,llc,error) :
+          materializeFASEDLLCModel(circuit,llc,error))) ||
       failed(materializeFASEDFRFCFSController(
           circuit, maxFlight, controller, error)) ||
       failed(materializeFASEDAXI4Releaser(circuit, releaser, error)) ||

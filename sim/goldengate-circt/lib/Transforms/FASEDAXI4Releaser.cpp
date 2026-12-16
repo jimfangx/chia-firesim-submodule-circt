@@ -11,6 +11,9 @@ LogicalResult goldengate::materializeFASEDAXI4Releaser(CircuitOp circuit,
                                                        FModuleOp &result,
                                                        std::string &error) {
   auto geometry = getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry)) {
+    error = "invalid FASED AXI4 releaser geometry"; return failure();
+  }
   constexpr llvm::StringLiteral name = "GGFASEDAXI4Releaser";
   for (auto module : circuit.getOps<FModuleLike>()) {
     if (module.getModuleName() == name) {
@@ -31,33 +34,33 @@ LogicalResult goldengate::materializeFASEDAXI4Releaser(CircuitOp circuit,
   for (auto n : {"reset", "targetFire", "nextReadValid"})
     port(n, 1, Direction::In);
   port("nextReadReady", 1, Direction::Out);
-  port("nextReadId", 4, Direction::In);
+  port("nextReadId", geometry.idBits, Direction::In);
   port("nextReadLen", 8, Direction::In);
   port("nextWriteValid", 1, Direction::In);
   port("nextWriteReady", 1, Direction::Out);
-  port("nextWriteId", 4, Direction::In);
+  port("nextWriteId", geometry.idBits, Direction::In);
   port("rReady", 1, Direction::In);
   port("rValid", 1, Direction::Out);
-  port("rId", 4, Direction::Out);
+  port("rId", geometry.idBits, Direction::Out);
   port("rLast", 1, Direction::Out);
   port("rData", geometry.dataBits, Direction::Out);
   port("rResp", 2, Direction::Out);
   port("rUser", 1, Direction::Out);
   port("bReady", 1, Direction::In);
   port("bValid", 1, Direction::Out);
-  port("bId", 4, Direction::Out);
+  port("bId", geometry.idBits, Direction::Out);
   port("bResp", 2, Direction::Out);
   port("bUser", 1, Direction::Out);
   port("egressReadValid", 1, Direction::Out);
-  port("egressReadId", 4, Direction::Out);
+  port("egressReadId", geometry.idBits, Direction::Out);
   port("egressWriteValid", 1, Direction::Out);
-  port("egressWriteId", 4, Direction::Out);
-  port("egressRId", 4, Direction::In);
+  port("egressWriteId", geometry.idBits, Direction::Out);
+  port("egressRId", geometry.idBits, Direction::In);
   port("egressRLast", 1, Direction::In);
   port("egressRData", geometry.dataBits, Direction::In);
   port("egressRResp", 2, Direction::In);
   port("egressRUser", 1, Direction::In);
-  port("egressBId", 4, Direction::In);
+  port("egressBId", geometry.idBits, Direction::In);
   port("egressBResp", 2, Direction::In);
   port("egressBUser", 1, Direction::In);
   port("egressRReady", 1, Direction::Out);

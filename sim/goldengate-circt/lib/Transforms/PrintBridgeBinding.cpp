@@ -12,8 +12,9 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
-    ArrayRef<FModuleOp> hosts, std::string &error) {
+static LogicalResult bindHosts(CircuitOp circuit,
+    ArrayRef<FModuleOp> hosts, std::string &error, bool buffered) {
+  using namespace goldengate;
   if (hosts.empty()) return success();
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   constexpr StringLiteral wrapperName = "GGPrintBridgeHostWrapper";
@@ -56,28 +57,38 @@ LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
     auto reset = info ? info.getAs<StringAttr>("resetPortName") : StringAttr{};
     auto depth = info ? info.getAs<IntegerAttr>("queueDepth") : IntegerAttr{};
     auto queueName = info ? info.getAs<StringAttr>("queueModule") : StringAttr{};
-    if (!target || !reset || !queueName || !depth || depth.getInt() != 6144 || host.getNumPorts() != 13)
+    if (!target || !reset || (buffered && (!queueName || !depth || depth.getInt() != 6144)) ||
+        (!buffered && (queueName || depth)) || host.getNumPorts() != (buffered ? 13u : 12u))
       return reject("PrintBridge binding requires queued host identity and capacity");
-    FModuleOp queue; unsigned queueInstances = 0;
-    for (auto m : circuit.getOps<FModuleOp>()) if (m.getName() == queueName) queue = m;
-    for (auto i : host.getOps<InstanceOp>()) if (i.getModuleName() == queueName) ++queueInstances;
-    if (!queue || queueInstances != 1 || queue.getNumPorts() != 5 ||
-        queue.getPortType(0) != clock || queue.getPortDirection(0) != Direction::In ||
-        queue.getPortType(1) != bit || queue.getPortDirection(1) != Direction::In ||
-        queue.getPortType(2) != stream || queue.getPortDirection(2) != Direction::In ||
-        queue.getPortType(3) != stream || queue.getPortDirection(3) != Direction::Out ||
-        queue.getPortType(4) != count || queue.getPortDirection(4) != Direction::Out)
-      return reject("PrintBridge binding requires the local queued stream and count");
-    unsigned memories = 0;
-    for (auto memory : queue.getOps<MemOp>()) {
-      ++memories;
-      if (memory.getDepth() != 6144 || memory.getDataType() != UIntType::get(ctx, 512) ||
-          memory.getReadLatency() != 0 || memory.getWriteLatency() != 1)
-        return reject("PrintBridge binding requires the 6144x512 CPU queue RAM");
+    if (buffered) {
+      FModuleOp queue; unsigned queueInstances = 0;
+      for (auto m : circuit.getOps<FModuleOp>()) if (m.getName() == queueName) queue = m;
+      for (auto i : host.getOps<InstanceOp>()) if (i.getModuleName() == queueName) ++queueInstances;
+      if (!queue || queueInstances != 1 || queue.getNumPorts() != 5 ||
+          queue.getPortType(0) != clock || queue.getPortDirection(0) != Direction::In ||
+          queue.getPortType(1) != bit || queue.getPortDirection(1) != Direction::In ||
+          queue.getPortType(2) != stream || queue.getPortDirection(2) != Direction::In ||
+          queue.getPortType(3) != stream || queue.getPortDirection(3) != Direction::Out ||
+          queue.getPortType(4) != count || queue.getPortDirection(4) != Direction::Out)
+        return reject("PrintBridge binding requires the local queued stream and count");
+      unsigned memories = 0;
+      for (auto memory : queue.getOps<MemOp>()) {
+        ++memories;
+        if (memory.getDepth() != 6144 || memory.getDataType() != UIntType::get(ctx, 512) ||
+            memory.getReadLatency() != 0 || memory.getWriteLatency() != 1)
+          return reject("PrintBridge binding requires the 6144x512 CPU queue RAM");
+      }
+      if (memories != 1) return reject("PrintBridge binding requires one outgoing queue RAM");
+    } else {
+      auto streamBits = info.getAs<IntegerAttr>("streamBits");
+      auto sourceDepth = info.getAs<IntegerAttr>("sourceQueueDepth");
+      auto widthBytes = info.getAs<IntegerAttr>("widthBytes");
+      if (!streamBits || streamBits.getInt() != 512 || !sourceDepth ||
+          sourceDepth.getInt() != 6144 || !widthBytes || widthBytes.getInt() != 64)
+        return reject("PrintBridge raw binding needs the declared 6144-beat 512-bit source");
     }
-    if (memories != 1) return reject("PrintBridge binding requires one outgoing queue RAM");
     const auto hostPorts = host.getPorts();
-    for (unsigned i = 0; i < 13; ++i) {
+    for (unsigned i = 0; i < (buffered ? 13u : 12u); ++i) {
       const auto &p = hostPorts[i];
       Type expected = i == 0 ? Type(clock) : i == 6 ? Type(UIntType::get(ctx, 64)) :
           i == 10 ? Type(UIntType::get(ctx, 512)) : i == 12 ? Type(count) : Type(bit);
@@ -180,7 +191,7 @@ LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
         return reject("PrintBridge source must be a distinct matching Decoupled payload output");
     }
     for (auto suffix : {"ctrl", "stream", "stream_count"})
-      if (!outputNames.insert("print_" + std::to_string(index) + "_" + suffix).second)
+      if ((buffered || StringRef(suffix) != "stream_count") && !outputNames.insert("print_" + std::to_string(index) + "_" + suffix).second)
         return reject("PrintBridge exposed port already exists");
     bindings.push_back(std::move(binding));
   }
@@ -196,7 +207,7 @@ LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
     std::string prefix = "print_" + std::to_string(i) + "_";
     ports.push_back({b.getStringAttr(prefix + "ctrl"), binding.host.getPortType(11), Direction::In});
     ports.push_back({b.getStringAttr(prefix + "stream"), stream, Direction::Out});
-    ports.push_back({b.getStringAttr(prefix + "stream_count"), count, Direction::Out});
+    if (buffered) ports.push_back({b.getStringAttr(prefix + "stream_count"), count, Direction::Out});
   }
   auto loc = circuit.getLoc(); b.setInsertionPointToEnd(staged->getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
@@ -225,17 +236,20 @@ LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
       for (auto [k, other] : llvm::enumerate(binding.leaves)) if (j != k) ready = both(ready, field(sim.getResult(other.port), "valid"));
       connect(field(token, "ready"), ready);
     }
-    unsigned start = copied.size() + 3 * i;
+    unsigned start = copied.size() + (buffered ? 3 : 2) * i;
     connect(instance.getResult(11), wrapper.getArgument(start));
     Value streamPort = wrapper.getArgument(start + 1);
     connect(instance.getResult(8), field(streamPort, "ready"));
     connect(field(streamPort, "valid"), instance.getResult(9));
     connect(field(streamPort, "bits"), instance.getResult(10));
-    connect(wrapper.getArgument(start + 2), instance.getResult(12));
-    summaries.push_back(b.getDictionaryAttr({b.getNamedAttr("hostModule", b.getStringAttr(host.getName())),
-        b.getNamedAttr("widgetName", b.getStringAttr("PrintBridgeModule_" + std::to_string(i))),
-        b.getNamedAttr("controlPort", ports[start].name), b.getNamedAttr("streamPort", ports[start + 1].name),
-        b.getNamedAttr("countPort", ports[start + 2].name)}));
+    if (buffered) connect(wrapper.getArgument(start + 2), instance.getResult(12));
+    NamedAttrList summary;
+    summary.set("hostModule", b.getStringAttr(host.getName()));
+    summary.set("widgetName", b.getStringAttr("PrintBridgeModule_" + std::to_string(i)));
+    summary.set("controlPort", ports[start].name);
+    summary.set("streamPort", ports[start + 1].name);
+    if (buffered) summary.set("countPort", ports[start + 2].name);
+    summaries.push_back(summary.getDictionary(ctx));
   }
   wrapper->setAttr("goldengate.printHostBindings", b.getArrayAttr(summaries));
   std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName.str();
@@ -273,4 +287,14 @@ LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
   wrapper->moveBefore(circuit.getBodyBlock(), circuit.getBodyBlock()->end());
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::bindPrintBridgeHosts(CircuitOp circuit,
+    ArrayRef<FModuleOp> hosts, std::string &error) {
+  return bindHosts(circuit, hosts, error, true);
+}
+
+LogicalResult goldengate::bindUnbufferedPrintBridgeHosts(CircuitOp circuit,
+    ArrayRef<FModuleOp> hosts, std::string &error) {
+  return bindHosts(circuit, hosts, error, false);
 }

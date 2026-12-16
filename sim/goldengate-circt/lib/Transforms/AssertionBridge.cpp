@@ -107,7 +107,7 @@ FModuleOp bank(CircuitOp circuit,const Constructor& c,StringRef name) {
 }
 }
 LogicalResult goldengate::materializeAssertionBridgeHosts(CircuitOp circuit,unsigned addressBits,unsigned idBits,SmallVectorImpl<FModuleOp>& hosts,std::string& error) {
-  if((addressBits!=25&&addressBits!=32)||idBits!=12){error="Assertion bridge requires 25/32-bit ID12 platform control";return failure();}
+  if(addressBits<3||addressBits>63||(idBits!=12&&idBits!=1)){error="Assertion bridge requires3..63 address bits and ID1 or ID12 control";return failure();}
   SmallVector<Constructor> cs;if(failed(constructors(circuit,cs,error)))return failure();
   if(cs.empty())return success();
   SmallVector<std::string> bases;

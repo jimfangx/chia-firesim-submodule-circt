@@ -41,7 +41,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned mode=0) {
   auto top=b.create<FModuleOp>(loc,b.getStringAttr(c.getName()),ConventionAttr::get(&ctx,Convention::Internal),ps);
   if(mode!=6){auto engine=b.create<FModuleOp>(loc,b.getStringAttr("GGFASEDTokenEngine"),top.getConventionAttr(),ArrayRef<PortInfo>{});
     if(mode!=13)engine->setAttr("goldengate.bridgeConstructor",b.getDictionaryAttr({b.getNamedAttr("axi4Widths",b.getDictionaryAttr({
-      b.getNamedAttr("addrBits",b.getI64IntegerAttr(35)),b.getNamedAttr("dataBits",b.getI64IntegerAttr(mode==12?32:64)),b.getNamedAttr("idBits",b.getI64IntegerAttr(4))}))}));}
+      b.getNamedAttr("addrBits",b.getI64IntegerAttr(35)),b.getNamedAttr("dataBits",b.getI64IntegerAttr(mode==12?24:64)),b.getNamedAttr("idBits",b.getI64IntegerAttr(4))}))}));}
   if(mode==8||mode==9)b.create<FModuleOp>(loc,b.getStringAttr(mode==8?llvm::StringRef("GGFASEDTimingCycle"):newRoot()),top.getConventionAttr(),ArrayRef<PortInfo>{});
   if(mode==10){b.setInsertionPointToStart(top.getBodyBlock());b.create<InstanceOp>(loc,top,"used");}
   if(mode==11)c.setName("wrong");

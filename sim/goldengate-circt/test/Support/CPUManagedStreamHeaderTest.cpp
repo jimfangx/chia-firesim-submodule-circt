@@ -31,12 +31,13 @@ FModuleOp named(CircuitOp c, StringRef name) {
 }
 // Use native queue, read, count and empty-write transforms. Only the control
 // allocator/binding modules are synthetic; count and stream forwarding are real.
-OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0, unsigned cpuBits = 512) {
   auto root = parseSourceString<ModuleOp>(R"(module { firrtl.circuit "GGTracerVBridgeControlWrapper" {
     firrtl.module @GGTracerVBridgeControlWrapper(in %hostClock: !firrtl.clock, in %hostReset: !firrtl.uint<1>,
       out %tracerv_stream: !firrtl.bundle<ready flip: uint<1>, valid: uint<1>, bits: uint<512>>) {}
   } })", &ctx);
   require(bool(root),"fixture parse"); auto c = *root->getOps<CircuitOp>().begin(); OpBuilder b(&ctx); std::string error;
+  if (cpuBits != 512) c->setAttr("goldengate.cpuManagedDataBits",b.getI32IntegerAttr(cpuBits));
   auto output = b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr(goldengate::AnnotationClasses::OutputFile)),
       b.getNamedAttr("fileSuffix",b.getStringAttr(".const.h")),b.getNamedAttr("body",b.getStringAttr("previous body\n"))});
   auto other = b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr("test.Annotation")),b.getNamedAttr("value",b.getI32IntegerAttr(9))});
@@ -51,6 +52,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0) {
       out %cpu_stream_r_bits_id: !firrtl.uint<16>) {}
   } })",&ctx);
   auto ec = *eroot->getOps<CircuitOp>().begin(); ec->setAttr("rawAnnotations",b.getArrayAttr({}));
+  if (cpuBits != 512) ec->setAttr("goldengate.cpuManagedDataBits",b.getI32IntegerAttr(cpuBits));
   require(succeeded(goldengate::addEmptyCPUStreamWrite(ec,error)),error);
   b.setInsertionPointToEnd(c.getBodyBlock()); auto empty = cast<FModuleOp>(b.clone(*named(ec,"GGEmptyCPUStreamWrite")));
   auto uint = [&](unsigned w) { return UIntType::get(&ctx,w,false); };
@@ -310,6 +312,31 @@ int main(int argc, char **argv) {
     MLIRContext ctx; ctx.disableMultithreading();
     ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();
     auto root = fixture(ctx); auto c = *root->getOps<CircuitOp>().begin(); auto body = run(c);
+    for (unsigned width : {128U,256U}) {
+      auto narrow = fixture(ctx,0,width); auto nc = *narrow->getOps<CircuitOp>().begin();
+      require(StringRef(run(nc)).contains("6144U, 64U)"),"narrow CPU bus changed stream-word geometry");
+      for (unsigned bad = 0; bad < 3; ++bad) {
+        auto changed = fixture(ctx,0,width); auto cc = *changed->getOps<CircuitOp>().begin();
+        auto reader = named(cc,"GGCPUStreamRead"); OpBuilder b(reader.getBodyBlock(),reader.getBodyBlock()->begin());
+        if (bad == 0) {
+          for (auto reg : reader.getOps<RegResetOp>()) if (reg.getName() == "wide_beats") {
+            auto type = cast<UIntType>(reg.getResult().getType());
+            reg->setOperand(2,b.create<ConstantOp>(reader.getLoc(),type,APInt(*type.getWidth(),1)).getResult());
+          }
+        } else for (auto connect : reader.getOps<StrictConnectOp>()) {
+          auto field = connect.getDest().getDefiningOp<SubfieldOp>();
+          if (bad == 1 && field && field.getInput() == reader.getArgument(2) && field.getFieldName() == "ready")
+            connect->setOperand(1,connect.getSrc().getDefiningOp<AndPrimOp>().getRhs());
+          if (bad == 2 && connect.getDest() == reader.getArgument(12)) {
+            Value word = b.create<SubfieldOp>(reader.getLoc(),reader.getArgument(2),"bits");
+            connect->setOperand(1,b.create<BitsPrimOp>(reader.getLoc(),word,width-1,0).getResult());
+          }
+        }
+        std::string error; auto before = dump(*changed);
+        require(failed(goldengate::prepareCPUManagedStreamHeader(cc,error)) && !error.empty() && dump(*changed) == before,
+            "narrow CPU header accepted changed reset, dequeue or slice routing");
+      }
+    }
     require(StringRef(body).contains("  2,\n  args,\n  std::vector<CPUManagedStreams::StreamParameters>{},"),"sink order/widget identity");
     require(StringRef(body).contains("std::string(\"trace\\\"stream\\\\domain\"), 0ULL, 2048ULL, 6144U, 64U)"),"descriptor/escaping differs");
     require(StringRef(body).contains("GET_MANAGED_STREAM_CONSTRUCTOR") && !StringRef(body).contains("_struct"),"constructor guard/substruct differs");

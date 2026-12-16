@@ -11,6 +11,7 @@
 // Output: valid FIRRTL; beat count is unreset and updates only on target fire,
 // allocation resets on host or qualified target reset. Completion has priority
 // over a same-cycle request and is not reset- or latency-pipe-ready-gated.
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "goldengate/BlockDevTokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/TargetUtils.h"
@@ -22,12 +23,17 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addBlockDevTokenEngine(CircuitOp circuit, std::string &error) {
+LogicalResult goldengate::attachBlockDevTokenEngine(CircuitOp circuit, llvm::StringRef inputBoundary, std::string &error, std::optional<unsigned> device) {
   constexpr llvm::StringLiteral engineName = "GGBlockDevTokenEngine";
   constexpr llvm::StringLiteral wrapperName = "GGBlockDevTokenWrapper";
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (circuit.getName() != "GGTSIBridgeBoundWrapper")
-    return reject("BlockDev token mapping requires the active TSI binding wrapper");
+  auto tsiRaw = circuit->getAttr("goldengate.tsiEnabled");
+  auto tsiEnabled = dyn_cast_or_null<BoolAttr>(tsiRaw);
+  if (tsiRaw && !tsiEnabled)
+    return reject("BlockDev TSI selection must be Boolean");
+  bool withoutTSI = tsiEnabled && !tsiEnabled.getValue();
+  if (inputBoundary.empty() || circuit.getName() != inputBoundary)
+    return reject("BlockDev token mapping requires TSI binding or explicitly TSI-disabled SimulationMaster binding");
   FModuleOp inner;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == engineName || m.getModuleName() == wrapperName)
@@ -36,12 +42,21 @@ LogicalResult goldengate::addBlockDevTokenEngine(CircuitOp circuit, std::string 
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("BlockDev needs a top and retained annotations");
-  DictionaryAttr bridge; unsigned bridgeIndex = 0;
+  if (withoutTSI)
+    for (auto attr : raw) {
+      Annotation a(attr);
+      if (a.isClass(AnnotationClasses::BridgeIO) &&
+          a.getMember<StringAttr>("widgetClass") ==
+              "firechip.goldengateimplementations.TSIBridgeModule")
+        return reject("TSI-disabled boundary retains a TSI constructor");
+    }
+  DictionaryAttr bridge; unsigned bridgeIndex = 0, deviceIndex = 0;
   for (auto [i, attr] : llvm::enumerate(raw)) {
     Annotation a(attr); auto widget = a.getMember<StringAttr>("widgetClass");
     if (a.isClass(AnnotationClasses::BridgeIO) && widget &&
         widget.getValue() == "firechip.goldengateimplementations.BlockDevBridgeModule") {
-      if (bridge) return reject("multiple BlockDev constructors are unsupported");
+      if (device && deviceIndex++ != *device) continue;
+      if (bridge) return reject("Multiple BlockDev constructors require an explicit device index");
       bridge = cast<DictionaryAttr>(attr); bridgeIndex = i;
     }
   }
@@ -290,7 +305,7 @@ LogicalResult goldengate::addBlockDevTokenEngine(CircuitOp circuit, std::string 
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
-  auto sim = b.create<InstanceOp>(loc, inner, "sim"), widget = b.create<InstanceOp>(loc, engine, "BlockDevBridgeModule_0");
+  auto sim = b.create<InstanceOp>(loc, inner, "sim"), widget = b.create<InstanceOp>(loc, engine, "BlockDevBridgeModule_" + std::to_string(device.value_or(0)));
   for (auto [j, i] : llvm::enumerate(copied)) {
     auto p = inner.getPortDirection(i); Value external = wrapper.getBodyBlock()->getArgument(j);
     b.create<ConnectOp>(loc, p == Direction::In ? sim.getResult(i) : external, p == Direction::In ? external : sim.getResult(i));
@@ -336,7 +351,7 @@ LogicalResult goldengate::addBlockDevTokenEngine(CircuitOp circuit, std::string 
       SmallVector<Attribute> values; for (auto v : a) values.push_back(retarget(v)); return b.getArrayAttr(values);
     }
     if (auto d = dyn_cast<DictionaryAttr>(attr)) {
-      NamedAttrList values; for (auto v : d) values.set(v.getName(), retarget(v.getValue())); return values.getDictionary(ctx);
+      NamedAttrList values; for (auto v : d) values.set(v.getName(), goldengate::isRetainedAnnotationLiteral(v.getName().getValue()) ? v.getValue() : retarget(v.getValue())); return values.getDictionary(ctx);
     }
     return attr;
   };
@@ -353,4 +368,12 @@ LogicalResult goldengate::addBlockDevTokenEngine(CircuitOp circuit, std::string 
   }
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::addBlockDevTokenEngine(CircuitOp circuit, std::string &error) {
+  auto raw = circuit->getAttr("goldengate.tsiEnabled");
+  auto enabled = dyn_cast_or_null<BoolAttr>(raw);
+  if (raw && !enabled) { error = "BlockDev TSI selection must be Boolean"; return failure(); }
+  return attachBlockDevTokenEngine(circuit, enabled && !enabled.getValue()
+      ? "GGSimulationMasterBoundWrapper" : "GGTSIBridgeBoundWrapper", error);
 }

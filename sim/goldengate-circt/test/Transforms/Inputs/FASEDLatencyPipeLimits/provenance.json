@@ -1,0 +1,72 @@
+{
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/FASEDMemoryTimingModel.scala": "1591471d74974876ee1502ed20b1fa72ec92c4a6bd68e5b2f73dac0108cfe0ce",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/TimingModel.scala": "f29649d4d98c238a54aa31f4b7de64ebc365361763a5b106d78be6cc7036bf2a",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/LatencyBandwidthPipe.scala": "cfd38e9299b05ff3f2b74b8dbb00b86a89b5770eb26e9ae4dcd02d94243d9779",
+    "sims/firesim/sim/midas/src/main/scala/configs/FASEDTargetConfigs.scala": "f4e0a20395103eac3a39d30fac2c18f1ef38bcfd98f7c8efe1232488fc3334f9",
+    "automation/config_matrix/reference/FASEDLatencyPipeLimitsReference.scala": "12202fd6842f4ec0b13d8dc9cef95bc914d478bac3ef6b287673250cf5a23531"
+  },
+  "source_compile_receipt_sha256": "e90e208e6d3ea928df8497c9a476bf06adc7653eab1c540516f96788a75e2659",
+  "toolchain": {
+    "scala": "2.13.10",
+    "chisel": "3.6.1"
+  },
+  "rows": [
+    {
+      "capacity": 32,
+      "max_flight": 1,
+      "verilog_sha256": "2835f742b74dd888364b5f2066c96b467032fa00756f2660e0c76601bb1da61e",
+      "gzip_sha256": "2ffdb8a2f78b7dac0d5fd6d6b2872ec3b9774fab5a013d0151707b9d14ebb46b"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 10,
+      "verilog_sha256": "8478c48ab9016d5b6228af4e00f53ff64d8a6f858155573371e523b53380755f",
+      "gzip_sha256": "1407808da6f566b247b929ff26cd10636b5a93b8214f653f3dfa3c541cd589ab"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 16,
+      "verilog_sha256": "f1150c6683fe057281caebdeca69b529bab87754d770c299de8734e93cfc98d5",
+      "gzip_sha256": "602f0e64185413639dd653e93b76a9430c088f3f5dcab40ff14a00ac826f3a9f"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 20,
+      "verilog_sha256": "c90bc1876e877d90ed67d00e77cefe334344120a6a327ce5dc9b66031237c234",
+      "gzip_sha256": "a439f6df6112297e6ee4c9e83bd893c2136d1f96f645347dfb356968d34a5515"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 31,
+      "verilog_sha256": "9dd3a555730c17e77dbcfa133dc737c8988d5e17ffc435869bf96bb4a661c4e8",
+      "gzip_sha256": "462008cb9694a674a127cc47a17c5d44f91523f9840806f59e2ccd01e3c0612a"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 32,
+      "verilog_sha256": "bb886167f9bc49119c68bbc346a7f21795c7c6ba15eef33ef2f43a04814c0aab",
+      "gzip_sha256": "0100ab8b93fa9f280c66fddb46fd95c8d33dc7a9cadcb0598c79db54d726816c"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 64,
+      "verilog_sha256": "bb886167f9bc49119c68bbc346a7f21795c7c6ba15eef33ef2f43a04814c0aab",
+      "gzip_sha256": "0100ab8b93fa9f280c66fddb46fd95c8d33dc7a9cadcb0598c79db54d726816c"
+    },
+    {
+      "capacity": 32,
+      "max_flight": 1024,
+      "verilog_sha256": "bb886167f9bc49119c68bbc346a7f21795c7c6ba15eef33ef2f43a04814c0aab",
+      "gzip_sha256": "0100ab8b93fa9f280c66fddb46fd95c8d33dc7a9cadcb0598c79db54d726816c"
+    }
+  ],
+  "source_refresh": {
+    "reason": "Added upstream 8/64GiB configuration declarations without changing these source models.",
+    "previous_provenance_sha256": "b12b90a2006d067fefa607ef540fff8b3d72202d39b057e0cd5d2d85e9fe1966",
+    "actual_oracle_byte_identity": true,
+    "verification_sha256": "8599ebe7fc2610dfbfee297899e475b30d7514a6a861caf5ab5d1241d0ad59c9"
+  }
+}

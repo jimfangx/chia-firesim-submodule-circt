@@ -1,7 +1,7 @@
 // See LICENSE for license details.
 // Oracle: TimingModel.scala 104-106, 226, 229 and widgets/Lib.scala 71-86.
-// Requires: uninstantiated write-admission top; unique eight-module sim chain;
-// exact recorded 35/64/4-bit no-LLC requests, model clock/reset/fire and R response.
+// Requires: uninstantiated write-admission top; unique sim chain to the selected releaser;
+// exact per-model no-LLC requests, model clock/reset/fire and R response.
 // Consumes/produces annotations: none; copied top references transfer to wrapper.
 // Mutations: append internal accepted-final-R observations; create a constructor-sized
 // pending-read counter and close AR ready with !full. Existing AW/W pass through.
@@ -11,58 +11,42 @@
 // State/reset only advance on targetFire; simultaneous inc/dec hold. Runtime
 // limit reductions do not clamp state. Ready has no reset/fire/host-ready mask.
 // Runtime readMaxReqs remains an explicit boundary until FASED MMIO is ported.
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/FASEDReadAdmission.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::bindFASEDReadAdmission(CircuitOp circuit,
-                                                 std::string &error) {
-  const bool selectedPrint = circuit.getName() == "GGSelectedPrintFASEDWriteAdmissionWrapper";
-  const llvm::StringRef wrapperName = selectedPrint ? "GGSelectedPrintFASEDReadAdmissionWrapper"
-                                                   : "GGFASEDReadAdmissionWrapper";
-  constexpr llvm::StringLiteral observationName = "fased_accepted_r_last_fire";
+static LogicalResult bindFASEDReadAdmissionOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selectedModel,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selectedModel,validateOnly,"FASEDWriteAdmissionWrapper","FASEDReadAdmissionWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
+  const std::string observationName = modelName("fased_accepted_r_last_fire");
+  DictionaryAttr key;
+  for(auto m:circuit.getOps<FModuleOp>())if(m.getName()==modelName("GGFASEDTokenEngine"))
+    key=m->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
+  if(!key){error="FASED timing requires the selected model constructor";return failure();}
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
-  if ((circuit.getName() != "GGFASEDWriteAdmissionWrapper" && !selectedPrint) || !raw)
+  if (!stage.accepts(circuit) || !raw)
     return reject("FASED read admission requires the active write-admission wrapper and annotations");
-  const llvm::StringRef names[]{
-      selectedPrint ? "GGSelectedPrintFASEDWriteAdmissionWrapper" : "GGFASEDWriteAdmissionWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDWriteRetirementWrapper" : "GGFASEDWriteRetirementWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDWritePairingWrapper" : "GGFASEDWritePairingWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDTimingAWQueueWrapper" : "GGFASEDTimingAWQueueWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDWriteLatencyWrapper" : "GGFASEDWriteLatencyWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDReadLatencyWrapper" : "GGFASEDReadLatencyWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDTimingCycleWrapper" : "GGFASEDTimingCycleWrapper",
-      selectedPrint ? "GGSelectedPrintFASEDResponseReleaserWrapper" : "GGFASEDResponseReleaserWrapper"};
   SmallVector<FModuleOp> modules;
-  for (auto name : names) {
-    FModuleOp found;
-    for (auto m : circuit.getOps<FModuleLike>()) {
-      if (m.getModuleName() == wrapperName)
-        return reject("FASED read admission wrapper already exists");
-      if (m.getModuleName() == name) found = dyn_cast<FModuleOp>(m.getOperation());
-    }
-    if (!found) return reject("FASED read admission needs the recorded response hierarchy");
-    for (auto p : found.getPorts()) if (p.name == observationName)
-      return reject("FASED read admission observation already exists");
-    modules.push_back(found);
-  }
   SmallVector<InstanceOp> chain;
-  for (unsigned j = 0; j < modules.size(); ++j) {
-    SmallVector<InstanceOp> uses;
-    circuit.walk([&](InstanceOp i) { if (i.getModuleName() == names[j]) uses.push_back(i); });
-    if (j == 0 ? !uses.empty() : uses.size() != 1)
-      return reject("FASED read admission needs unique response instances and an uninstantiated top");
-    if (j && (uses[0]->getParentOfType<FModuleOp>() != modules[j-1] ||
-              uses[0].getInstanceName() != "sim"))
-      return reject("FASED read admission needs the recorded sim chain");
-    if (j) chain.push_back(uses[0]);
-  }
+  for(auto m:circuit.getOps<FModuleLike>())if(m.getModuleName()==wrapperName)
+    return reject("FASED timing wrapper already exists");
+  if(failed(getFASEDResponsePath(circuit,stage.modelWrapper("FASEDResponseReleaserWrapper"),
+      observationName,modules,chain,error)))return failure();
   unsigned limit, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, limit, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, key, limit, countWidth, error)))
     return failure();
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
@@ -80,27 +64,27 @@ LogicalResult goldengate::bindFASEDReadAdmission(CircuitOp circuit,
     return BundleType::get(ctx,{{b.getStringAttr("ready"),flip,bit},
       {b.getStringAttr("valid"),false,bit},{b.getStringAttr("bits"),false,bits}});
   };
-  auto address=payload({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},{"cache",4},
-    {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
-  auto data=payload({{"user",1},{"strb",8},{"id",4},{"last",1},{"data",64}});
+  auto address=payload({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},{"cache",4},
+    {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
+  auto data=payload({{"user",1},{"strb",geometry.dataBits/8},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits}});
   auto requests = [&](bool reverseReadReady) {
     return BundleType::get(ctx,{{b.getStringAttr("aw"),false,channel(address,false)},
       {b.getStringAttr("w"),false,channel(data,false)},
       {b.getStringAttr("ar"),false,channel(address,reverseReadReady)}});
   };
   auto clock=port(modules[0],"hostClock",ClockType::get(ctx),Direction::In);
-  auto reset=port(modules[0],"fased_model_reset",bit,Direction::Out);
-  auto fire=port(modules[0],"fased_tfire",bit,Direction::Out);
-  auto req=port(modules[0],"fased_timing_requests",requests(true),Direction::Out);
+  auto reset=port(modules[0],modelName("fased_model_reset"),bit,Direction::Out);
+  auto fire=port(modules[0],modelName("fased_tfire"),bit,Direction::Out);
+  auto req=port(modules[0],modelName("fased_timing_requests"),requests(true),Direction::Out);
   for (auto m:circuit.getOps<FModuleLike>())
-    if(m.getModuleName()=="GGFASEDReadAdmission") return reject("FASED read admission helper already exists");
+    if(m.getModuleName()==modelName("GGFASEDReadAdmission")) return reject("FASED read admission helper already exists");
   for (auto p:modules[0].getPorts())
-    if(p.name=="fased_read_max_reqs"||p.name=="fased_pending_reads")
+    if(p.name==modelName("fased_read_max_reqs")||p.name==modelName("fased_pending_reads"))
       return reject("FASED read admission boundary already exists");
   InstanceOp releaser;
   for (auto i:modules.back().getOps<InstanceOp>())
-    if(i.getInstanceName()=="releaser"&&i.getModuleName()=="GGFASEDResponseReleaser") releaser=i;
-  auto response=channel(payload({{"user",1},{"id",4},{"last",1},{"data",64},{"resp",2}}),true);
+    if(i.getInstanceName()=="releaser"&&i.getModuleName()==modelName("GGFASEDResponseReleaser")) releaser=i;
+  auto response=channel(payload({{"user",1},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits},{"resp",2}}),true);
   std::optional<unsigned> responseIndex;
   if(releaser) for(unsigned i=0;i<releaser.getNumResults();++i)
     if(releaser.getPortNameStr(i)=="r"&&releaser.getResult(i).getType()==response&&
@@ -110,9 +94,10 @@ LogicalResult goldengate::bindFASEDReadAdmission(CircuitOp circuit,
   auto ports=modules[0].getPorts(); unsigned added=ports.size();
   ports[*req].type=requests(false);
   auto pending=payload({{"value",countWidth},{"full",1}});
-  ports.push_back({b.getStringAttr("fased_read_max_reqs"),uint(countWidth),Direction::In});
-  ports.push_back({b.getStringAttr("fased_pending_reads"),pending,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_read_max_reqs")),uint(countWidth),Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_pending_reads")),pending,Direction::Out});
 
+  if(validateOnly)return success();
   // Append bottom-up, preserving existing result indices, uses and metadata.
   for (unsigned j=modules.size(); j-- > 0;) {
     SmallVector<std::pair<unsigned,PortInfo>> added{{modules[j].getNumPorts(),
@@ -150,7 +135,7 @@ LogicalResult goldengate::bindFASEDReadAdmission(CircuitOp circuit,
     {b.getStringAttr("readMaxReqs"),uint(countWidth),Direction::In},{b.getStringAttr("arReady"),bit,Direction::Out},
     {b.getStringAttr("pending"),pending,Direction::Out}};
   b.setInsertionPointToEnd(circuit.getBodyBlock());
-  auto helper=b.create<FModuleOp>(loc,b.getStringAttr("GGFASEDReadAdmission"),
+  auto helper=b.create<FModuleOp>(loc,b.getStringAttr(modelName("GGFASEDReadAdmission")),
       ConventionAttr::get(ctx,Convention::Internal),hp);
   b.setInsertionPointToStart(helper.getBodyBlock());
   auto arg=[&](unsigned i){return helper.getBodyBlock()->getArgument(i);};
@@ -208,4 +193,8 @@ LogicalResult goldengate::bindFASEDReadAdmission(CircuitOp circuit,
   SmallVector<Attribute> annotations;for(auto a:raw)annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::bindFASEDReadAdmission(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,bindFASEDReadAdmissionOne);
 }

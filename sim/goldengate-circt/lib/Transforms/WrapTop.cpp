@@ -17,7 +17,8 @@ constexpr llvm::StringLiteral wrapperName = "FAMETop";
 // MemModel's component keeps the same module and reference, but its circuit
 // changes with the wrapper. BridgeIO retains its serialized target here.
 Attribute retarget(Attribute value, llvm::StringRef oldName,
-                   bool channelEndpoint, MLIRContext *context) {
+                   bool channelEndpoint, const std::set<std::string> &topPorts,
+                   MLIRContext *context) {
   if (auto text = dyn_cast<StringAttr>(value)) {
     llvm::StringRef spelling = text.getValue();
     std::string oldCircuit = ("~" + oldName).str();
@@ -27,9 +28,9 @@ Attribute retarget(Attribute value, llvm::StringRef oldName,
     std::string suffix = spelling.str();
     if (channelEndpoint) {
       std::string oldModule = ("|" + oldName + ">").str();
-      if (llvm::StringRef(suffix).consume_front(oldModule)) {
-        llvm::StringRef component(suffix);
-        component = component.drop_front(oldModule.size());
+      auto component = llvm::StringRef(suffix);
+      if (component.consume_front(oldModule) &&
+          topPorts.count(component.take_front(component.find_first_of(".[")).str())) {
         std::string flattened;
         for (char character : component) {
           if (character == '.' || character == '[')
@@ -45,7 +46,7 @@ Attribute retarget(Attribute value, llvm::StringRef oldName,
   if (auto array = dyn_cast<ArrayAttr>(value)) {
     SmallVector<Attribute> members;
     for (Attribute member : array)
-      members.push_back(retarget(member, oldName, channelEndpoint, context));
+      members.push_back(retarget(member, oldName, channelEndpoint, topPorts, context));
     return ArrayAttr::get(context, members);
   }
   if (auto dict = dyn_cast<DictionaryAttr>(value)) {
@@ -53,7 +54,7 @@ Attribute retarget(Attribute value, llvm::StringRef oldName,
     for (NamedAttribute member : dict)
       members.push_back(NamedAttribute(
           member.getName(),
-          retarget(member.getValue(), oldName, channelEndpoint, context)));
+          retarget(member.getValue(), oldName, channelEndpoint, topPorts, context)));
     return DictionaryAttr::get(context, members);
   }
   return value;
@@ -199,16 +200,21 @@ LogicalResult goldengate::wrapTop(CircuitOp circuit, std::string &error) {
       builder.create<ConnectOp>(wrapper.getLoc(), wrapperPort, childPort);
   }
 
+  // Internal clock declarations stay in the retained target definition. Only
+  // original top ports have corresponding flattened wrapper ports; moving a
+  // wire/node reference to FAMETop creates a dangling channel clock target.
+  std::set<std::string> topPorts;
+  for (const auto &port : oldPorts) topPorts.insert(port.getName().str());
   SmallVector<Attribute> rewritten;
   for (Attribute attr : raw) {
     Annotation annotation(attr);
     if (annotation.isClass(goldengate::AnnotationClasses::ChannelConnection))
-      rewritten.push_back(retarget(attr, oldName, true, context));
+      rewritten.push_back(retarget(attr, oldName, true, topPorts, context));
     else if (annotation.isClass(goldengate::AnnotationClasses::MemModel) ||
              annotation.isClass(goldengate::AnnotationClasses::DontTouch) ||
              annotation.isClass(goldengate::AnnotationClasses::FAMEModel) ||
              annotation.isClass(goldengate::AnnotationClasses::EnableModelMultiThreading))
-      rewritten.push_back(retarget(attr, oldName, false, context));
+      rewritten.push_back(retarget(attr, oldName, false, topPorts, context));
     else
       rewritten.push_back(attr);
   }

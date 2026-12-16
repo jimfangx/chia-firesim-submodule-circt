@@ -1,14 +1,15 @@
 // See LICENSE for license details.
 // Oracle: FPGATop.scala mem IO <> memAXI4Nodes, recorded FPGATop mem_0 cone.
 // Requires: recorded Rocket constructor, uninstantiated buffered host master,
-// exact 34/64/5 internal AXI interface and unique output/clock/reset bindings.
-// Mutation: wrap the retained top and expose a 34/64/16 mem_0 interface.
+// exact platform-address/64/5 internal AXI interface and unique output/clock/reset bindings.
+// Mutation: wrap the retained top and expose a platform-address/64/16 mem_0 interface.
 // Requests zero extend IDs; responses truncate IDs without validity gating.
 // Other payload and handshake leaves pass through. No state is introduced.
 // Annotations: none consumed/produced; copied targets transfer to the wrapper,
 // consumed host_mem targets retain their existing module/port identity.
 #include "goldengate/HostMemoryPort.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 #include <map>
@@ -17,6 +18,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::specializeHostMemoryPort(CircuitOp circuit,
                                                   std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr StringLiteral oldName="GGHostMemoryReadResponseWrapper";
   constexpr StringLiteral newName="GGHostMemoryPlatformWrapper";
   constexpr StringLiteral helperName="GGHostMemoryPortAdapter";
@@ -29,7 +32,7 @@ LogicalResult goldengate::specializeHostMemoryPort(CircuitOp circuit,
     if(n==oldName)inner=f;
     if(n=="GGHostMemoryOutputBuffer")bufferModule=f;
     if(auto key=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(key.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+      if(goldengate::getFASEDEffectiveEdge(circuit, key)){engine=f;++engines;}
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(circuit.getName()!=oldName||!inner||!bufferModule||!engine||engines!=1||!raw)
@@ -47,9 +50,9 @@ LogicalResult goldengate::specializeHostMemoryPort(CircuitOp circuit,
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
     return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   if (engine.getName() != "GGFASEDTokenEngine" ||
-      !has(widths, "addrBits", 35) ||
+      !has(widths, "addrBits", goldengate::getFASEDGeometry(circuit).addrBits) ||
       !validFASEDGeometry(getFASEDGeometry(circuit)) ||
       !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
@@ -62,7 +65,7 @@ LogicalResult goldengate::specializeHostMemoryPort(CircuitOp circuit,
       {b.getStringAttr("valid"),false,uint(1)},{b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
   auto master=[&](unsigned id){
-    auto address=token({{"id",id},{"qos",4},{"prot",3},{"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",34}});
+    auto address=token({{"id",id},{"qos",4},{"prot",3},{"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});
     return BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},
       {b.getStringAttr("w"),false,token({{"strb",8},{"last",1},{"data",64}})},
       {b.getStringAttr("b"),true,token({{"id",id},{"resp",2}})},

@@ -10,6 +10,7 @@
 // Output invariants: one checked constructor per live engine; all rejection
 // precedes the single annotation mutation, including failures in later records.
 #include "goldengate/TracerVHeader.h"
+#include "goldengate/PlatformGeometry.h"
 #include "goldengate/TracerVConfig.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/BridgeClockInfo.h"
@@ -28,6 +29,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::prepareTracerVHeader(
     CircuitOp circuit, std::string &error) {
+  unsigned cpuDataBits;
+  if (failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("TracerVBridge header needs retained annotations");
@@ -196,7 +199,7 @@ LogicalResult goldengate::prepareTracerVHeader(
         key.getAs<StringAttr>("class") != "firechip.bridgeinterfaces.TraceBundleWidths" ||
         !config.parse(key) || engine.getNumPorts() != 5 ||
         engine.getPortName(2) != "hPort" || engine.getPortName(4) != "stream" ||
-        fieldType(fieldType(engine.getPortType(2),"hBits"),"tiletrace_trace_retiredinsns_0_iaddr") != uint(40) ||
+        fieldType(fieldType(engine.getPortType(2),"hBits"),"tiletrace_trace_retiredinsns_0_iaddr") != uint(config.iaddrWidth) ||
         fieldType(engine.getPortType(4),"bits") != uint(512))
       return reject("TracerV header needs the live trace constructor and 512-bit stream");
     auto payload=dyn_cast_or_null<BundleType>(fieldType(engine.getPortType(2),"hBits"));
@@ -217,7 +220,7 @@ LogicalResult goldengate::prepareTracerVHeader(
       return reject("TracerV driver channel identities differ from constructor");
     if(bank.getNumPorts()!=5)return reject("TracerV driver requires the trigger bank interface");
     for(unsigned lane=0;lane<config.retireWidth;++lane)
-      for(auto f:{std::pair<StringRef,unsigned>{"valid",1},{"iaddr",40},{"insn",32}})
+      for(auto f:{std::pair<StringRef,unsigned>{"valid",1},{"iaddr",config.iaddrWidth},{"insn",config.insnWidth}})
         if(fieldType(bank.getPortType(2),TracerVConfig::observation(lane,f.first))!=uint(f.second))
           return reject("TracerV driver observation lane differs from constructor");
     auto resolved = resolveBridgeClockInfo(circuit, bridge, error);
@@ -274,7 +277,7 @@ LogicalResult goldengate::prepareTracerVHeader(
         fieldType(transport.getPortType(streamPort),"bits") != uint(512))
       return reject("TracerV stream index, name, capacity or CPU transport differs from its driver");
     if (transport.getPortName(addressPort) != "ar_bits_addr" || transport.getPortType(addressPort) != uint(64) ||
-        transport.getPortDirection(addressPort) != Direction::In || transport.getPortType(sourceCount + 11) != uint(512))
+        transport.getPortDirection(addressPort) != Direction::In || transport.getPortType(sourceCount + 11) != uint(cpuDataBits))
       return reject("TracerV CPU stream address/data boundary differs");
     bool f2Words = transport->hasAttr("goldengate.f2CPUWordReads");
     if (f2Words && failed(validateF2CPUStreamWordReads(transport, error))) return failure();
@@ -305,8 +308,8 @@ LogicalResult goldengate::prepareTracerVHeader(
     if (!registers || registers.size() != 15 || bank.getNumPorts() != 5 || bank.getPortName(4) != "mcr" ||
         bank.getPortType(0) != ClockType::get(circuit.getContext()) || bank.getPortType(1) != uint(1) ||
         bank.getPortType(3) != engine.getPortType(3) ||
-        fieldType(bank.getPortType(2),"valid") != uint(1) || fieldType(bank.getPortType(2),"iaddr") != uint(40) ||
-        fieldType(bank.getPortType(2),"insn") != uint(32))
+        fieldType(bank.getPortType(2),"valid") != uint(1) || fieldType(bank.getPortType(2),"iaddr") != uint(config.iaddrWidth) ||
+        fieldType(bank.getPortType(2),"insn") != uint(config.insnWidth))
       return reject("TracerV driver requires the fifteen-word trigger MCR bank");
     for (unsigned i = 0; i < 5; ++i)
       if (bank.getPortDirection(i) != (i == 4 ? Direction::Out : Direction::In))
@@ -320,7 +323,9 @@ LogicalResult goldengate::prepareTracerVHeader(
         "hostTriggerPCEndHigh", "hostTriggerPCEndLow", "hostTriggerCycleCountStartHigh", "hostTriggerCycleCountStartLow",
         "hostTriggerCycleCountEndHigh", "hostTriggerCycleCountEndLow", "hostTriggerStartInst", "hostTriggerStartInstMask",
         "hostTriggerEndInst", "hostTriggerEndInstMask", "triggerSelector"};
-    const unsigned widths[]{1,1,8,32,8,32,32,32,32,32,32,32,32,32,32};
+    unsigned pcHighBits=config.iaddrWidth>32?config.iaddrWidth-32:0,pcLowBits=std::min(config.iaddrWidth,32u);
+    const unsigned widths[]{1,1,pcHighBits,pcLowBits,pcHighBits,pcLowBits,32,32,32,32,
+                            config.insnWidth,config.insnWidth,config.insnWidth,config.insnWidth,32};
     auto arg = [&](unsigned i) { return bank.getBodyBlock()->getArgument(i); };
     auto isSlot = [&](Value v, StringRef groupName, unsigned index, StringRef member) {
       auto f = v ? v.getDefiningOp<SubfieldOp>() : SubfieldOp();
@@ -360,9 +365,23 @@ LogicalResult goldengate::prepareTracerVHeader(
       }
       if (connect.getDest() == states[i]) {
         auto mux = src.getDefiningOp<MuxPrimOp>();
-        auto bits = mux ? mux.getHigh().getDefiningOp<BitsPrimOp>() : BitsPrimOp();
-        if (!mux || !isSlot(mux.getSel(),"write",i,"valid") || mux.getLow() != states[i] ||
-            !bits || bits.getLo() != 0 || bits.getHi() != widths[i]-1 || !isSlot(bits.getInput(),"write",i,"bits"))
+        if (!mux || !isSlot(mux.getSel(),"write",i,"valid") || mux.getLow() != states[i])
+          return reject("TracerV register update differs from its allocated write slot");
+        Value data=mux.getHigh();
+        if(!widths[i]) {
+          auto tail=data.getDefiningOp<TailPrimOp>();
+          if(!tail||tail.getAmount()!=32)return reject("TracerV zero-width register write differs");
+          data=tail.getInput();
+        } else if(widths[i]>32) {
+          auto pad=data.getDefiningOp<PadPrimOp>();
+          if(!pad||pad.getAmount()!=widths[i])return reject("TracerV wide register write differs");
+          data=pad.getInput();
+        } else {
+          auto bits=data.getDefiningOp<BitsPrimOp>();
+          if(!bits||bits.getLo()!=0||bits.getHi()!=widths[i]-1)return reject("TracerV register write truncation differs");
+          data=bits.getInput();
+        }
+        if(!isSlot(data,"write",i,"bits"))
           return reject("TracerV register update differs from its allocated write slot");
         ++updates[i];
       }

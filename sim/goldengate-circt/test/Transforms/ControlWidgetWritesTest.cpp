@@ -27,6 +27,7 @@ std::vector<std::string> allocation(unsigned layout) {
     "TracerVBridgeModule_0","TSIBridgeModule_0","LoadMemWidget_0","PeekPokeBridgeModule_0",
     "UARTBridgeModule_0","ClockBridgeModule_0","SimulationMaster_0",
     "ResetPulseBridgeModule_0","CPUManagedStreamEngine_0"};
+  if(layout==6)names.erase(std::find(names.begin(),names.end(),"UARTBridgeModule_0"));
   if(layout==1)names.insert(names.begin()+5,{"PrintBridgeModule_0","PrintBridgeModule_1"});
   if(layout==2)std::reverse(names.begin(),names.end());
   if(layout==5)names.insert(names.begin()+7,{"SimpleNICBridgeModule_0","SimpleNICBridgeModule_1"});
@@ -45,6 +46,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,unsigned bad=0,unsigned layout=0,
   std::string control="!firrtl.bundle<aw: "+token(address)+", w: "+token(data)+", b flip: "+token("bundle<resp: uint<2>, id: uint<12>, user: uint<1>>")+", ar: "+token(address)+", r flip: "+token("bundle<resp: uint<2>, data: uint<32>, last: uint<1>, id: uint<12>, user: uint<1>>")+">";
   std::string text="module { firrtl.circuit \""+std::string(oldTop)+"\" { firrtl.module @"+oldTop+"(in %other: !firrtl.uint<8>";
   for(auto [slave,port]:slaves) {
+    if(layout==6&&StringRef(port)=="uartBridge_ctrl")continue;
     text+=", "+std::string(bad==1&&slave==7?"out":"in")+" %"+port+": "+control;
   }
   if(layout==1)for(auto port:{"print0_ctrl","print1_ctrl"})text+=", in %"+std::string(port)+": "+control;
@@ -94,6 +96,7 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &ctx,unsigned bad=0,unsigned layout=0,
     b.getNamedAttr("target",b.getStringAttr("~"+std::string(oldTop)+"|"+oldTop+
       ">ctrl_write_dispatch_slave_"+std::to_string(allocatedSlave(7,layout))+"_aw_valid"))});
   annos.back()=dispatchTarget;
+  if(layout==6)annos.pop_back();
   if(bad!=9)c->setAttr("rawAnnotations",b.getArrayAttr(annos));
   if(bad==10) {
     b.setInsertionPointToEnd(c.getBodyBlock());auto top=*c.getOps<FModuleOp>().begin();
@@ -295,6 +298,42 @@ void tracerTest(MLIRContext &ctx) {
           row.getAs<IntegerAttr>("slave").getInt()==2+i,"TracerV constructor/slave identity differs");
       }
       require(std::distance(m.getOps<StrictConnectOp>().begin(),m.getOps<StrictConnectOp>().end())==20*(count+6),"TracerV scalar bindings incomplete");
+    }
+  }
+}
+// An absent UART must remove both its control port and allocated identity.
+void absentUARTTest(MLIRContext &ctx) {
+  for(unsigned mode=0;mode<5;++mode) {
+    auto root=fixture(ctx,0,mode==1?0:6);auto c=*root->getOps<CircuitOp>().begin();
+    FModuleOp top,decoder;
+    for(auto m:c.getOps<FModuleOp>()) {
+      if(m.getName()==oldTop)top=m;
+      if(m.getName()=="GGControlAddressDecode")decoder=m;
+    }
+    OpBuilder b(&ctx);c->setAttr("goldengate.uartEnabled",b.getBoolAttr(false));
+    if(mode==2) {
+      auto old=decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+      SmallVector<Attribute> rows(old.begin(),old.end());
+      rows.push_back(b.getDictionaryAttr({
+        b.getNamedAttr("name",b.getStringAttr("UARTBridgeModule_0")),
+        b.getNamedAttr("slave",b.getI32IntegerAttr(rows.size()))}));
+      decoder->setAttr("goldengate.controlRegions",b.getArrayAttr(rows));
+    }
+    if(mode==3) {
+      b.setInsertionPointToEnd(c.getBodyBlock());
+      b.create<FModuleOp>(c.getLoc(),b.getStringAttr("GGUARTMCRFile"),top.getConventionAttr(),ArrayRef<PortInfo>{});
+    }
+    if(mode==4)c->setAttr("goldengate.uartEnabled",b.getStringAttr("false"));
+    auto before=dump(*root);std::string error;
+    auto result=goldengate::bindRocketControlWidgetWrites(c,error);
+    if(mode)require(failed(result)&&!error.empty()&&dump(*root)==before,"absent UART inconsistent binding accepted or mutated IR");
+    else {
+      require(succeeded(result),error);require(succeeded(verify(*root)),"absent UART binding IR invalid");
+      for(auto m:c.getOps<FModuleOp>())if(m.getName()==newTop) {
+        auto bindings=m->getAttrOfType<ArrayAttr>("goldengate.controlWriteBindings");
+        require(bindings.size()==6,"absent UART retained an AXI binding");
+        for(auto attr:bindings)require(cast<DictionaryAttr>(attr).getAs<StringAttr>("name")!="UARTBridgeModule_0","absent UART binding identity remains");
+      }
     }
   }
 }
@@ -532,7 +571,7 @@ int main(int argc,char **argv) {
       if(argc==4)exportNICBinding(c,argv[3]);
       llvm::outs()<<"Production widget write binding verified\n";return 0;
     }
-    for(unsigned layout=0;layout<3;++layout)test(ctx,layout); test(ctx,0,32); explicitCatalogRejections(ctx);nicTest(ctx);multiNicTest(ctx);tracerTest(ctx);
+    for(unsigned layout=0;layout<3;++layout)test(ctx,layout); test(ctx,0,32); explicitCatalogRejections(ctx);absentUARTTest(ctx);nicTest(ctx);multiNicTest(ctx);tracerTest(ctx);
     llvm::outs()<<"Widget writes: 420 exact scalar bindings plus NIC and single/quad TracerV catalogs; partial targets and atomic identity rejections passed\n";
     return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<'\n';return 1;}
 }

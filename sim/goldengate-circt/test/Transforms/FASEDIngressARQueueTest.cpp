@@ -27,9 +27,10 @@ const llvm::StringRef fields[]{"user","id","region","qos","prot","cache","lock",
 const unsigned widths[]{1,4,4,4,3,4,1,2,3,8,35};
 struct Request {
   std::array<uint64_t, 11> values;
-  APInt pack() const {
-    APInt value(69, 0);
-    for (unsigned i = 0; i < 11; ++i) value = (value << widths[i]) | APInt(69, values[i]);
+  APInt pack(unsigned addrBits = 35) const {
+    APInt value(34 + addrBits, 0);
+    for (unsigned i = 0; i < 11; ++i)
+      value = (value << (i == 10 ? addrBits : widths[i])) | APInt(34 + addrBits, values[i]);
     return value;
   }
 };
@@ -47,19 +48,19 @@ struct Interpreter {
     return std::to_string(reinterpret_cast<uintptr_t>(v.getAsOpaquePointer()));
   }
   unsigned width(Value v) { return cast<UIntType>(v.getType()).getWidthOrSentinel(); }
-  Interpreter(FModuleOp m) : module(m) {
+  Interpreter(FModuleOp m, unsigned addrBits = 35) : module(m) {
     for (auto c : m.getOps<StrictConnectOp>())
       require(drivers.emplace(key(c.getDest()), c.getSrc()).second, "multiple drivers");
     require(std::distance(m.getOps<MemOp>().begin(), m.getOps<MemOp>().end()) == 1, "queue needs one memory");
     ram = *m.getOps<MemOp>().begin();
-    require(ram.getDepth() == 4 && ram.getDataType() == UIntType::get(m.getContext(), 69, false) &&
+    require(ram.getDepth() == 4 && ram.getDataType() == UIntType::get(m.getContext(), 34 + addrBits, false) &&
         ram.getReadLatency() == 0 && ram.getWriteLatency() == 1 && ram.getRuw() == RUWAttr::Undefined &&
         ram.getNumResults() == 2 && ram.getPortKind(size_t(0)) == MemOp::PortKind::Read &&
         ram.getPortKind(size_t(1)) == MemOp::PortKind::Write, "wrong memory geometry/latency/ports");
     for (unsigned i = 0; i < memory.size(); ++i) {
       Request request{};
       for (unsigned j = 0; j < 11; ++j) request.values[j] = ((i + 1) * (j + 13)) & ((uint64_t(1) << widths[j]) - 1);
-      memory[i] = request.pack();
+      memory[i] = request.pack(addrBits);
     }
   }
   Value arg(unsigned i) { return module.getBodyBlock()->getArgument(i); }
@@ -100,7 +101,7 @@ struct Interpreter {
     state = std::move(next);
   }
 };
-OwningOpRef<ModuleOp> fixture(MLIRContext &context, unsigned variant = 0, bool selected = false) {
+OwningOpRef<ModuleOp> fixture(MLIRContext &context, unsigned variant = 0, bool selected = false, unsigned addrBits = 35) {
   std::string text = R"(module {
     firrtl.circuit "GGFASEDIngressWQueueWrapper" {
       firrtl.module @GGFASEDIngressWQueueWrapper(
@@ -124,24 +125,38 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context, unsigned variant = 0, bool s
       pos += 40;
     }
   }
+  if (addrBits != 35) {
+    size_t pos=0;
+    const std::string from="addr: uint<35>",to="addr: uint<"+std::to_string(addrBits)+">";
+    while ((pos=text.find(from,pos))!=std::string::npos) { text.replace(pos,from.size(),to);pos+=to.size(); }
+  }
   auto root = parseSourceString<ModuleOp>(text, &context);
   require(bool(root), "fixture parse failed"); auto c = *root->getOps<CircuitOp>().begin(); OpBuilder b(&context);
   SmallVector<Attribute> annos;
   for (auto name : {"fased_ingress_ar_enq.bits.user", "other", "fased_ingress_reset"})
     annos.push_back(b.getDictionaryAttr({b.getNamedAttr("class", b.getStringAttr("test.Annotation")),
         b.getNamedAttr("target", b.getStringAttr((selected ? "~GGSelectedPrintFASEDIngressWQueueWrapper|GGSelectedPrintFASEDIngressWQueueWrapper>" : "~GGFASEDIngressWQueueWrapper|GGFASEDIngressWQueueWrapper>") + std::string(name)))}));
+  if (addrBits != 35) {
+    b.setInsertionPointToEnd(c.getBodyBlock());
+    auto engine=b.create<FModuleOp>(c.getLoc(),b.getStringAttr("GGFASEDTokenEngine"),
+      ConventionAttr::get(&context,Convention::Internal),ArrayRef<PortInfo>{});
+    engine->setAttr("goldengate.bridgeConstructor",b.getDictionaryAttr({
+      b.getNamedAttr("axi4Widths",b.getDictionaryAttr({b.getNamedAttr("addrBits",b.getI64IntegerAttr(addrBits)),
+        b.getNamedAttr("dataBits",b.getI64IntegerAttr(64))}))}));
+  }
   c->setAttr("rawAnnotations", b.getArrayAttr(annos)); return root;
 }
-void behavior(MLIRContext &context, bool selected = false) {
-  auto root = fixture(context, 0, selected); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void behavior(MLIRContext &context, bool selected = false, unsigned addrBits = 35) {
+  auto activeWidths = std::array<unsigned,11>{1,4,4,4,3,4,1,2,3,8,addrBits};
+  auto root = fixture(context, 0, selected, addrBits); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addFASEDIngressARQueue(c, error)), error);
   require(succeeded(verify(*root)), "queue IR verification failed");
-  Interpreter sim(named(c, "GGFASEDIngressARQueue4")); std::deque<APInt> expected;
+  Interpreter sim(named(c, "GGFASEDIngressARQueue4"), addrBits); std::deque<APInt> expected;
   std::mt19937_64 random(211);
   unsigned pushes = 0, pops = 0, fullBlocked = 0, emptyBlocked = 0, resetWrites = 0, simultaneous = 0, wraps = 0, cycles = 0;
   auto request = [&]() {
     Request r{};
-    for (unsigned i = 0; i < 11; ++i) r.values[i] = random() & ((uint64_t(1) << widths[i]) - 1);
+    for (unsigned i = 0; i < 11; ++i) r.values[i] = random() & ((uint64_t(1) << activeWidths[i]) - 1);
     return r;
   };
   auto cycle = [&](bool reset, bool valid, bool ready, Request data) {
@@ -149,14 +164,14 @@ void behavior(MLIRContext &context, bool selected = false) {
     auto input = [&](Value root, llvm::StringRef field, unsigned width, uint64_t value) { sim.memo.insert_or_assign(sim.key(root) + "." + field.str(), APInt(width, value)); };
     sim.memo.insert_or_assign(sim.key(sim.arg(1)), APInt(1, reset));
     input(sim.arg(2), "valid", 1, valid);
-    for (unsigned i = 0; i < 11; ++i) input(sim.arg(2), "bits." + fields[i].str(), widths[i], data.values[i]);
+    for (unsigned i = 0; i < 11; ++i) input(sim.arg(2), "bits." + fields[i].str(), activeWidths[i], data.values[i]);
     input(sim.arg(3), "ready", 1, ready);
     bool enqReady = !sim.drive(sim.arg(2), "ready").isZero(), deqValid = !sim.drive(sim.arg(3), "valid").isZero();
     require(enqReady == (expected.size() < 4) && deqValid == !expected.empty(), "queue occupancy differs");
     auto output = [&]() {
       Request r{};
       for (unsigned i = 0; i < 11; ++i) r.values[i] = sim.drive(sim.arg(3), "bits." + fields[i].str()).getZExtValue();
-      return r.pack();
+      return r.pack(addrBits);
     };
     if (deqValid) require(output() == expected.front(), "data field order differs");
     unsigned readAddress = sim.drive(sim.ram.getResult(0), "addr").getZExtValue();
@@ -168,8 +183,8 @@ void behavior(MLIRContext &context, bool selected = false) {
     auto oldMemory = sim.memory;
     unsigned address = sim.drive(sim.ram.getResult(1), "addr").getZExtValue();
     require(address < 4, "enqueue pointer escaped queue depth");
-    if (pop) expected.pop_front(); if (push) expected.push_back(data.pack()); if (reset) expected.clear();
-    if (push) oldMemory.at(address) = data.pack();
+    if (pop) expected.pop_front(); if (push) expected.push_back(data.pack(addrBits)); if (reset) expected.clear();
+    if (push) oldMemory.at(address) = data.pack(addrBits);
     sim.edge(); require(sim.memory == oldMemory, "reset clears RAM or suppresses accepted write"); sim.memo.clear();
     unsigned nextAddress = sim.drive(sim.ram.getResult(1), "addr").getZExtValue();
     if (!reset && push && address == 3) { require(nextAddress == 0, "modulo-4 pointer wrap differs"); ++wraps; }
@@ -253,6 +268,7 @@ void rejection(MLIRContext &context) {
 int main() {
   try {
     MLIRContext context; context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
+    for (unsigned bits : {32u,33u,40u}) behavior(context,false,bits);
     behavior(context); behavior(context, true); mapping(context); rejection(context);
     llvm::outs() << "Read address payload, full/empty stalls, reset/write, async RAM, wiring, annotation identity and 19 atomic rejections passed\n";
     return 0;

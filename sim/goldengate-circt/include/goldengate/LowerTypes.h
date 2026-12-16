@@ -7,6 +7,14 @@
 
 namespace goldengate {
 enum class RetainedTargetScope { All, FpgaDebugOnly };
+// Resolve legacy Chisel BoringUtils SourceAnnotation/SinkAnnotation nets using
+// CIRCT's annotation lowering, with ordinary ports rather than reference ports.
+// Only these two raw classes are replayed; every other raw/attached annotation
+// is preserved. Run before aggregate lowering and initialization checks.
+// Failure preserves the original circuit. Success can add hierarchy ports and
+// connections, invalidating structural analyses. An absent wiring net is a no-op.
+mlir::LogicalResult lowerSourceSinkWiring(
+    mlir::ModuleOp module, circt::firrtl::CircuitOp circuit, std::string &error);
 // Requires: imported FIRRTL with rawAnnotations and resolvable local selectors.
 // Consumes: DontTouch/host/global reset signal/FPGA debug references to empty
 // aggregates and zero-width leaves; temporary leaf identities and identical
@@ -46,8 +54,9 @@ enum class RetainedTargetScope { All, FpgaDebugOnly };
 mlir::LogicalResult lowerTypesWithRetainedTargets(
     mlir::ModuleOp module, circt::firrtl::CircuitOp circuit,
     std::string &error, RetainedTargetScope scope = RetainedTargetScope::All);
-// Requires: fully initialized imported target FIRRTL and retained annotations.
-// Runs ground-target transfer, CIRCT DropConst and ExpandWhens, matching
+// Requires: imported target FIRRTL and retained annotations. Legacy wiring may
+// supply drivers for initially unconnected BoringUtils sinks.
+// Runs source/sink wiring, ground-target transfer, DropConst and ExpandWhens, matching
 // the Scala LowForm input to FAME. Conditional/last-connect drivers become
 // explicit muxes before FAME hierarchy and data dependencies are analyzed.
 // Consumes/produces annotations as above; ExpandWhens adds no GG annotations.

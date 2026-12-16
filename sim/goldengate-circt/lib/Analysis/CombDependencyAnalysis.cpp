@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/CombDependencyAnalysis.h"
+#include "goldengate/ExternalModuleDependencies.h"
 #include "circt/Dialect/FIRRTL/FIRRTLOps.h"
 #include "circt/Dialect/FIRRTL/FIRRTLUtils.h"
 #include "llvm/ADT/APSInt.h"
@@ -18,10 +19,20 @@ namespace {
 using PortField = std::pair<unsigned, unsigned>;
 using ModulePortField = std::tuple<Operation *, unsigned, unsigned>;
 
+struct Blocker {
+  std::string message;
+  bool opaque;
+  Blocker(std::string message, bool opaque = false)
+      : message(std::move(message)), opaque(opaque) {}
+  bool operator<(const Blocker &other) const {
+    return std::tie(message, opaque) < std::tie(other.message, other.opaque);
+  }
+};
+
 struct Trace {
   // Input order follows CheckCombLoops' simplified named-signal graph.
   std::vector<PortField> inputPorts;
-  std::set<std::string> blockers;
+  std::set<Blocker> blockers;
   // CheckCombLoops' simplified port graph also retains intermediate output
   // ports. FAME clock metadata checks that complete set, not only inputs.
   std::set<unsigned> declaredPorts;
@@ -42,6 +53,58 @@ public:
   }
 
 private:
+  struct ExternalSelection {
+    InstanceOp instance;
+    FExtModuleOp module;
+    unsigned port;
+    uint64_t lo, width;
+  };
+  // Preserve a static bit selection through local identity nodes/wires and
+  // nested extracts. Other expressions retain the existing conservative path.
+  // No contract means the existing unresolved-blackbox behavior is unchanged.
+  std::optional<ExternalSelection> externalSelection(
+      FModuleOp current, Value value, uint64_t lo, uint64_t width,
+      DenseSet<circt::FieldRef> &active) {
+    indexDrivers(current);
+    auto &map = drivers[current.getOperation()];
+    while (true) {
+      auto field = getFieldRefFromValue(value);
+      if (field.getFieldID() || !active.insert(field).second)
+        return std::nullopt;
+      if (auto driven = map.find(field); driven != map.end()) {
+        if (driven->second.size() != 1 || driven->second.front().getFieldID())
+          return std::nullopt;
+        value = driven->second.front().getValue();
+        continue;
+      }
+      auto *op = field.getValue().getDefiningOp();
+      if (auto node = dyn_cast_or_null<NodeOp>(op)) {
+        value = node.getInput();
+        continue;
+      }
+      if (auto bits = dyn_cast_or_null<BitsPrimOp>(op)) {
+        uint64_t length = uint64_t(bits.getHi()) - bits.getLo() + 1;
+        if (lo > length || width > length - lo)
+          return std::nullopt;
+        lo += bits.getLo();
+        value = bits.getInput();
+        continue;
+      }
+      auto instance = dyn_cast_or_null<InstanceOp>(op);
+      if (!instance)
+        return std::nullopt;
+      auto child = modules.find(instance.getModuleName());
+      auto external = child == modules.end()
+                          ? FExtModuleOp()
+                          : dyn_cast<FExtModuleOp>(child->second.getOperation());
+      unsigned port = cast<OpResult>(field.getValue()).getResultNumber();
+      if (!external ||
+          !external->hasAttr(goldengate::externalDependencyAttribute) ||
+          external.getPortDirection(port) != Direction::Out)
+        return std::nullopt;
+      return ExternalSelection{instance, external, port, lo, width};
+    }
+  }
   Trace tracePort(FModuleOp current, unsigned port, unsigned fieldID) {
     indexDrivers(current);
     if (foreignConnectModules.contains(current.getOperation()))
@@ -88,32 +151,38 @@ private:
       // Expand each inline expression depth first, as getExprDeps does,
       // before enqueuing its named references at the next graph depth.
       DenseSet<circt::FieldRef> expressions;
-      auto enqueue = [&](auto &&self, circt::FieldRef field) -> void {
-        if (isNamedSignal(field)) {
-          if (!visited.insert(field).second)
-            return;
-          queue.push_back(field);
-          if (auto arg = dyn_cast<BlockArgument>(field.getValue());
-              arg && arg.getOwner() == current.getBodyBlock()) {
-            PortField input{arg.getArgNumber(), field.getFieldID()};
-            if (llvm::is_contained(result.inputPorts, input))
-              ordered.push_back(input);
+      auto enqueue = [&](circt::FieldRef source) {
+        SmallVector<circt::FieldRef> pending{source};
+        while (!pending.empty()) {
+          auto field = pending.pop_back_val();
+          if (isNamedSignal(field)) {
+            if (!visited.insert(field).second)
+              continue;
+            queue.push_back(field);
+            if (auto arg = dyn_cast<BlockArgument>(field.getValue());
+                arg && arg.getOwner() == current.getBodyBlock()) {
+              PortField input{arg.getArgNumber(), field.getFieldID()};
+              if (llvm::is_contained(result.inputPorts, input))
+                ordered.push_back(input);
+            }
+            continue;
           }
-          return;
+          if (!expressions.insert(field).second)
+            continue;
+          auto sources = graph.find(field);
+          if (sources != graph.end())
+            // Reverse the push order to retain the recursive walk's ordered
+            // inline expansion before the named-signal breadth-first step.
+            for (auto next : llvm::reverse(sources->second))
+              pending.push_back(next);
         }
-        if (!expressions.insert(field).second)
-          return;
-        auto sources = graph.find(field);
-        if (sources != graph.end())
-          for (auto source : sources->second)
-            self(self, source);
       };
       // Enqueuing can grow queue; copy the current field before doing so.
       auto field = queue[next];
       auto sources = graph.find(field);
       if (sources != graph.end())
         for (auto source : sources->second)
-          enqueue(enqueue, source);
+          enqueue(source);
     }
     if (ordered.size() != result.inputPorts.size())
       result.blockers.insert(current.getName().str() +
@@ -170,38 +239,83 @@ private:
     if (auto cached = cachedValues.find(fieldRef);
         cached != cachedValues.end())
       return cached->second;
-    Trace result;
-    if (auto arg = dyn_cast<BlockArgument>(fieldRef.getValue()); retainPorts &&
-        arg && arg.getOwner() == current.getBodyBlock())
-      result.declaredPorts.insert(arg.getArgNumber());
-    if (!active.insert(fieldRef).second) {
-      result.blockers.insert(current.getName().str() + ":combinational cycle");
-      return result;
-    }
-    // FIRRTL registers have a connect on the D side. Their result is the Q
-    // side, so check this before looking up connects or a synchronous path
-    // will be incorrectly counted as combinational.
-    if (auto *def = fieldRef.getValue().getDefiningOp();
-        def && isa<RegOp, RegResetOp>(def)) {
-      active.erase(fieldRef);
-      cachedValues[fieldRef] = result;
-      return result;
-    }
-    auto merge = [&](Trace other) {
+
+    // Store the suspended DFS on the heap. Assertion aggregation produces
+    // valid FIRRTL expression chains far deeper than the native thread stack.
+    // Finish each source before its next sibling, retaining both memoization
+    // and the original ordered dependency/cycle semantics.
+    struct Frame {
+      circt::FieldRef field;
+      SmallVector<circt::FieldRef> sources;
+      size_t next = 0;
+      Trace result;
+    };
+    auto merge = [](Trace &result, const Trace &other) {
       for (PortField input : other.inputPorts)
-        if (std::find(result.inputPorts.begin(), result.inputPorts.end(), input) ==
-            result.inputPorts.end())
+        if (!llvm::is_contained(result.inputPorts, input))
           result.inputPorts.push_back(input);
       result.blockers.insert(other.blockers.begin(), other.blockers.end());
       result.declaredPorts.insert(other.declaredPorts.begin(),
                                   other.declaredPorts.end());
     };
+    auto frameFor = [&](circt::FieldRef field) {
+      Frame frame{field, {}, 0, {}};
+      active.insert(field);
+      frame.result = traceValueSources(current, field, frame.sources);
+      return frame;
+    };
+    std::vector<Frame> pending;
+    pending.push_back(frameFor(fieldRef));
+    while (true) {
+      auto &frame = pending.back();
+      if (frame.next != frame.sources.size()) {
+        auto source = frame.sources[frame.next++];
+        if (auto cached = cachedValues.find(source);
+            cached != cachedValues.end()) {
+          merge(frame.result, cached->second);
+        } else if (active.contains(source)) {
+          frame.result.blockers.insert(current.getName().str() +
+                                       ":combinational cycle");
+          if (auto arg = dyn_cast<BlockArgument>(source.getValue());
+              retainPorts && arg && arg.getOwner() == current.getBodyBlock())
+            frame.result.declaredPorts.insert(arg.getArgNumber());
+        } else {
+          pending.push_back(frameFor(source));
+        }
+        continue;
+      }
+      active.erase(frame.field);
+      cachedValues[frame.field] = frame.result;
+      Trace result = std::move(frame.result);
+      pending.pop_back();
+      if (pending.empty())
+        return result;
+      merge(pending.back().result, result);
+    }
+  }
+
+  // Resolve only the immediate electrical sources. Hierarchical ports are
+  // still summarized through tracePort; local expression depth is handled by
+  // traceValue's explicit DFS frames rather than recursive C++ calls.
+  Trace traceValueSources(FModuleOp current, circt::FieldRef fieldRef,
+                          SmallVector<circt::FieldRef> &pendingSources) {
+    Trace result;
+    if (auto arg = dyn_cast<BlockArgument>(fieldRef.getValue()); retainPorts &&
+        arg && arg.getOwner() == current.getBodyBlock())
+      result.declaredPorts.insert(arg.getArgNumber());
+    // FIRRTL registers have a connect on the D side. Their result is the Q
+    // side, so check this before looking up connects or a synchronous path
+    // will be incorrectly counted as combinational.
+    if (auto *def = fieldRef.getValue().getDefiningOp();
+        def && isa<RegOp, RegResetOp>(def)) {
+      return result;
+    }
     auto mergeSource = [&](Value source, unsigned sourceFieldID = 0) {
       auto ref = getFieldRefFromValue(source).getSubField(sourceFieldID);
       auto &sources = edges[current.getOperation()][fieldRef];
       if (!llvm::is_contained(sources, ref))
         sources.push_back(ref);
-      merge(traceValue(current, source, active, sourceFieldID));
+      pendingSources.push_back(ref);
     };
     indexDrivers(current);
     auto &moduleDrivers = drivers[current.getOperation()];
@@ -239,6 +353,13 @@ private:
           for (auto [inputPort, inputFieldID] : childTrace.inputPorts)
             mergeSource(instance.getResult(inputPort), inputFieldID);
         } else if (auto external = dyn_cast<FExtModuleOp>(child->second.getOperation());
+                   external && external->hasAttr(goldengate::externalDependencyAttribute)) {
+          SmallVector<unsigned> inputs; std::string error;
+          auto width = goldengate::externalDependencyWidth(external.getPortType(port));
+          if (!width || failed(goldengate::externalDependencyInputs(external, port, 0, *width, inputs, error)))
+            result.blockers.insert(current.getName().str() + ":external contract " + error);
+          else for (auto input : inputs) mergeSource(instance.getResult(input));
+        } else if (auto external = dyn_cast<FExtModuleOp>(child->second.getOperation());
                    external && external.getDefname() == "plusarg_reader" &&
                    external.getNumPorts() == 1 &&
                    external.getPortName(0) == "out" &&
@@ -251,8 +372,9 @@ private:
           // CheckCombLoops therefore finds no input paths through this source.
           // Keep other blackboxes unresolved, including readers with inputs.
         } else {
-          result.blockers.insert(current.getName().str() + ":external " +
-                                 instance.getModuleName().str());
+          result.blockers.emplace(current.getName().str() + ":external " +
+                                      instance.getModuleName().str(),
+                                  isa<FExtModuleOp>(child->second.getOperation()));
         }
       } else if (auto memory = dyn_cast<MemOp>(op)) {
         // Recognize a read by its canonical memory port and field identity,
@@ -275,8 +397,9 @@ private:
             // for combinational readwrite ports. Their write mode must not be
             // silently omitted from an apparently complete dependency set.
             if (element.name.getValue() == "rdata")
-              result.blockers.insert(current.getName().str() +
-                                     ":asynchronous readwrite memory");
+              result.blockers.emplace(current.getName().str() +
+                                          ":asynchronous readwrite memory",
+                                      /*opaque=*/true);
             if (memory.getRuw() == RUWAttr::New)
               result.blockers.insert(current.getName().str() +
                                      ":new read-under-write memory");
@@ -295,6 +418,18 @@ private:
           // A memory input field must have a resolved driver, found above.
           result.blockers.insert(current.getName().str() +
                                  ":undriven memory field");
+        }
+      } else if (auto bits = dyn_cast<BitsPrimOp>(op)) {
+        DenseSet<circt::FieldRef> selected;
+        auto external = externalSelection(current, bits.getInput(), bits.getLo(),
+            uint64_t(bits.getHi()) - bits.getLo() + 1, selected);
+        if (!external) mergeSource(bits.getInput());
+        else {
+          SmallVector<unsigned> inputs; std::string error;
+          if (failed(goldengate::externalDependencyInputs(external->module,
+                  external->port, external->lo, external->width, inputs, error)))
+            result.blockers.insert(current.getName().str() + ":external contract " + error);
+          else for (auto input : inputs) mergeSource(external->instance.getResult(input));
         }
       } else if (auto node = dyn_cast<NodeOp>(op)) {
         // Nodes preserve their input's aggregate layout. Forward the selected
@@ -433,8 +568,6 @@ private:
           mergeSource(operand);
       }
     }
-    active.erase(fieldRef);
-    cachedValues[fieldRef] = result;
     return result;
   }
 
@@ -467,7 +600,7 @@ std::optional<unsigned> goldengate::analyzeLocalChannelClockSource(
   LocalPortTracer tracer(module, true);
   auto traced = tracer.trace(clockPort);
   if (!traced.blockers.empty()) {
-    error = "unresolved channel clock connectivity: " + *traced.blockers.begin();
+    error = "unresolved channel clock connectivity: " + traced.blockers.begin()->message;
     return std::nullopt;
   }
   traced.declaredPorts.erase(clockPort);
@@ -497,7 +630,7 @@ goldengate::analyzeLocalChannelDependencies(
     LocalChannelDependency dependency;
     dependency.outputChannel = output.portGroup->name;
     std::set<std::string> seenInputs;
-    std::set<std::string> blockers;
+    std::set<Blocker> blockers;
     for (unsigned port : output.instancePorts) {
       auto traced = tracer.trace(port);
       if (!traced.blockers.empty())
@@ -513,7 +646,11 @@ goldengate::analyzeLocalChannelDependencies(
             dependency.inputChannels.push_back(input.portGroup->name);
         }
     }
-    dependency.unresolvedCauses.assign(blockers.begin(), blockers.end());
+    dependency.onlyOpaqueSources = !blockers.empty();
+    for (const auto &blocker : blockers) {
+      dependency.unresolvedCauses.push_back(blocker.message);
+      dependency.onlyOpaqueSources &= blocker.opaque;
+    }
     result.push_back(std::move(dependency));
   }
   return result;

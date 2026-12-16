@@ -16,6 +16,7 @@
 // unchanged. Match the SFC emitted host RTL, which prints without stopping.
 #include "goldengate/FASEDResponseErrors.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDBankStage.h"
 #include <functional>
 #include <tuple>
 using namespace mlir;
@@ -23,10 +24,6 @@ using namespace circt::firrtl;
 
 namespace {
 constexpr llvm::StringLiteral bankName = "GGFASEDResponseErrors";
-llvm::StringRef wrapperName(CircuitOp circuit) {
-  return circuit.getName() == "GGSelectedPrintFASEDFunctionalModelRegisterWrapper"
-      ? "GGSelectedPrintFASEDResponseErrorsWrapper" : "GGFASEDResponseErrorsWrapper";
-}
 constexpr llvm::StringLiteral controlName = "fased_response_errors_mcr";
 SmallVector<PortInfo> responseErrorPorts(MLIRContext *ctx) {
   OpBuilder b(ctx);
@@ -48,25 +45,27 @@ SmallVector<PortInfo> responseErrorPorts(MLIRContext *ctx) {
   ports.push_back({b.getStringAttr("mcr"), mcr, Direction::Out});
   return ports;
 }
-LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
+LogicalResult attachmentTop(CircuitOp circuit,const goldengate::FASEDModelStage &stage, FModuleOp &inner,
     unsigned (&indices)[4], std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGFASEDFunctionalModelRegisterWrapper" &&
-      circuit.getName() != "GGSelectedPrintFASEDFunctionalModelRegisterWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED response errors require the active functional-model register wrapper");
   FModuleOp engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
-    if (m.getName() == wrapperName(circuit))
+    if (m.getName() == stage.wrapper)
       return reject("FASED response errors wrapper already exists");
     if (m.getName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("FASED response errors need a top and retained annotations");
-  auto key = engine ? engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor") : DictionaryAttr();
-  auto edge = key ? key.getAs<DictionaryAttr>("axi4Edge") : DictionaryAttr();
+  auto key = goldengate::getFASEDStageConstructor(circuit,stage);
+  auto geometry=goldengate::getFASEDGeometryFromConstructor(key, goldengate::getFASEDConfiguredCapacity(circuit));
+  if(!goldengate::validFASEDGeometry(geometry))return reject("invalid FASED response-error geometry");
+  auto edge = goldengate::getFASEDEffectiveEdge(circuit, key);
   auto flight = edge ? edge.getAs<IntegerAttr>("maxFlight") : IntegerAttr();
-  if (!flight || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0)
+  if (!flight || isa<BoolAttr>(flight) || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0)
     return reject("FASED response errors require a positive retained maxFlight constructor");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx);
   auto uint = [&](unsigned width) { return UIntType::get(ctx, width, false); };
@@ -80,15 +79,15 @@ LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
     for (auto [name, width] : fields) elements.push_back({b.getStringAttr(name), false, uint(width)});
     return BundleType::get(ctx, elements);
   };
-  auto readType = token(payload({{"user",1},{"id",4},{"last",1},{"data",64},{"resp",2}}));
-  auto writeType = token(payload({{"user",1},{"id",4},{"resp",2}}));
+  auto readType = token(payload({{"user",1},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits},{"resp",2}}));
+  auto writeType = token(payload({{"user",1},{"id",geometry.idBits},{"resp",2}}));
   std::optional<unsigned> clock, reset, readResponse, writeResponse;
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) {
-    if (port.name == controlName) return reject("FASED response error MCR port already exists");
+    if (port.name == modelName(controlName)) return reject("FASED response error MCR port already exists");
     if (port.name == "hostClock" && isa<ClockType>(port.type) && port.direction == Direction::In) clock = i;
     if (port.name == "hostReset" && port.type == bit && port.direction == Direction::In) reset = i;
-    if (port.name == "fased_host_read_response" && port.type == readType && port.direction == Direction::In) readResponse = i;
-    if (port.name == "fased_host_write_response" && port.type == writeType && port.direction == Direction::In) writeResponse = i;
+    if (port.name == modelName("fased_host_read_response") && port.type == readType && port.direction == Direction::In) readResponse = i;
+    if (port.name == modelName("fased_host_write_response") && port.type == writeType && port.direction == Direction::In) writeResponse = i;
   }
   if (!clock || !reset || !readResponse || !writeResponse)
     return reject("FASED response errors need host clock/reset and exact host response bundles");
@@ -160,12 +159,13 @@ LogicalResult goldengate::materializeFASEDResponseErrors(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::attachFASEDResponseErrors(CircuitOp circuit,
-    FModuleOp bank, std::string &error) {
+static LogicalResult attachFASEDResponseErrorsOne(CircuitOp circuit,
+    FModuleOp bank,const goldengate::FASEDModelStage &stage,std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   FModuleOp inner; unsigned indices[4];
-  if (failed(attachmentTop(circuit, inner, indices, error))) return failure();
+  if (failed(attachmentTop(circuit,stage,inner,indices,error))) return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
+  if (!bank || (bank->getParentOp()!=circuit.getOperation() && !stage.validateOnly) || bank.getName() != modelName(bankName))
     return reject("FASED response-error attachment requires its materialized bank in this circuit");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto expected = responseErrorPorts(ctx); auto actual = bank.getPorts();
@@ -188,9 +188,10 @@ LogicalResult goldengate::attachFASEDResponseErrors(CircuitOp circuit,
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) {
     copied.push_back(i); ports.push_back(port);
   }
-  ports.push_back({b.getStringAttr(controlName), mcr, Direction::Out});
+  ports.push_back({b.getStringAttr(modelName(controlName)), mcr, Direction::Out});
+  if(stage.validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
-  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName(circuit)), inner.getConventionAttr(), ports);
+  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(llvm::StringRef(stage.wrapper)), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
   auto sim = b.create<InstanceOp>(loc, inner, "sim"), mmio = b.create<InstanceOp>(loc, bank, "responseErrors");
   auto outer = [&](unsigned i) { return wrapper.getBodyBlock()->getArgument(llvm::find(copied, i) - copied.begin()); };
@@ -209,7 +210,7 @@ LogicalResult goldengate::attachFASEDResponseErrors(CircuitOp circuit,
   }
   b.create<ConnectOp>(loc, wrapper.getBodyBlock()->getArguments().back(), mmio.getResult(8));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName(circuit).str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + llvm::StringRef(stage.wrapper).str();
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute a) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(a)) {
@@ -220,7 +221,7 @@ LogicalResult goldengate::attachFASEDResponseErrors(CircuitOp circuit,
       if (ref.consume_front(modulePrefix)) {
         auto local = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (local == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName(circuit).str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + llvm::StringRef(stage.wrapper).str() + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -229,15 +230,13 @@ LogicalResult goldengate::attachFASEDResponseErrors(CircuitOp circuit,
     if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), retarget(v.getValue())); return vs.getDictionary(ctx); }
     return a;
   };
-  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(wrapperName(circuit));
+  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(llvm::StringRef(stage.wrapper));
   return success();
 }
 
-LogicalResult goldengate::addFASEDResponseErrors(CircuitOp circuit, std::string &error) {
-  // Keep the combined API atomic for rejected attachment boundaries.
-  FModuleOp inner; unsigned indices[4];
-  if (failed(attachmentTop(circuit, inner, indices, error))) return failure();
-  FModuleOp bank;
-  if (failed(materializeFASEDResponseErrors(circuit, bank, error))) return failure();
-  return attachFASEDResponseErrors(circuit, bank, error);
+LogicalResult goldengate::attachFASEDResponseErrors(CircuitOp circuit,FModuleOp bank,std::string &error) {
+  return runFASEDBankStage(circuit,bank,bankName,"FASEDFunctionalModelRegisterWrapper","FASEDResponseErrorsWrapper",attachFASEDResponseErrorsOne,error);
+}
+LogicalResult goldengate::addFASEDResponseErrors(CircuitOp circuit,std::string &error) {
+  return runFASEDBankStage(circuit,FModuleOp(),bankName,"FASEDFunctionalModelRegisterWrapper","FASEDResponseErrorsWrapper",attachFASEDResponseErrorsOne,error,materializeFASEDResponseErrors);
 }

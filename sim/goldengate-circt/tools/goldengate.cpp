@@ -12,6 +12,7 @@
 #include "goldengate/CPUStreamWrite.h"
 #include "goldengate/CPUStreamRead.h"
 #include "goldengate/AnnotationClasses.h"
+#include "goldengate/AnnotationTargetIndex.h"
 #include "goldengate/LabelSRAMModels.h"
 #include "goldengate/SRAMModelChannels.h"
 #include "goldengate/RAMModelAdapter.h"
@@ -26,7 +27,12 @@
 #include "goldengate/UARTHeader.h"
 #include "goldengate/TSIHeader.h"
 #include "goldengate/BlockDevHeader.h"
+#include "goldengate/BlockDevInstances.h"
 #include "goldengate/TracerVHeader.h"
+#include "goldengate/CospikeBoundary.h"
+#include "goldengate/CospikeControl.h"
+#include "goldengate/CospikeStreams.h"
+#include "goldengate/CTCBridge.h"
 #include "goldengate/PrintBridgeHeader.h"
 #include "goldengate/RocketDriverHeader.h"
 #include "goldengate/CPUManagedStreamHeader.h"
@@ -64,6 +70,7 @@
 #include "goldengate/ChannelAnalysis.h"
 #include "goldengate/ChannelClockInfo.h"
 #include "goldengate/CombDependencyAnalysis.h"
+#include "goldengate/ExternalModuleDependencies.h"
 #include "goldengate/FAMEFiredState.h"
 #include "goldengate/FAMEDefaults.h"
 #include "goldengate/FindDefaultClocks.h"
@@ -118,10 +125,15 @@
 #include "goldengate/HostMemoryReadResponses.h"
 #include "goldengate/HostMemoryOutputBuffer.h"
 #include "goldengate/HostMemoryPort.h"
+#include "goldengate/HostMemoryCrossbar.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/CPUStreamPort.h"
 #include "goldengate/FPGATopShell.h"
 #include "goldengate/F1Shim.h"
+#include "goldengate/VitisSimulator.h"
 #include "goldengate/TSITokenEngine.h"
+#include "goldengate/DMIBridge.h"
 #include "goldengate/BlockDevTokenEngine.h"
 #include "goldengate/BlockDevWriteLatency.h"
 #include "goldengate/BlockDevReadLatency.h"
@@ -147,6 +159,7 @@
 #include "goldengate/FASEDWriteAdmission.h"
 #include "goldengate/FASEDReadAdmission.h"
 #include "goldengate/FASEDRequestLimits.h"
+#include "goldengate/FASEDControlBanks.h"
 #include "goldengate/FASEDLatencyRegisters.h"
 #include "goldengate/FASEDFunctionalModelRegister.h"
 #include "goldengate/FASEDResponseErrors.h"
@@ -170,6 +183,7 @@
 #include "goldengate/TracerVTokenEngine.h"
 #include "goldengate/LoadMemWriter.h"
 #include "goldengate/UARTSerialEngine.h"
+#include "goldengate/GroundTestBridge.h"
 #include "goldengate/HierarchyAnalysis.h"
 #include "goldengate/ModelAnalysis.h"
 #include "goldengate/TargetUtils.h"
@@ -200,11 +214,15 @@ static int fail(llvm::StringRef message) {
 
 // Intermediate MLIR is diagnostic output, never an input to a later pass.
 // Avoid both serialization and empty placeholder files in normal compilation.
+static std::vector<std::string> debugSnapshotFilters;
 static std::error_code emitDebugSnapshot(mlir::Operation *module,
                                         llvm::StringRef path, bool enabled,
                                         bool appendNewline = true) {
   if (!enabled)
     return {};
+  if (!debugSnapshotFilters.empty() && llvm::none_of(debugSnapshotFilters, [&](const auto &filter) {
+        return llvm::sys::path::filename(path).contains(filter);
+      })) return {};
   std::error_code ec;
   llvm::raw_fd_ostream out(path, ec);
   if (ec)
@@ -474,7 +492,9 @@ int main(int argc, char **argv) {
                     "--complete-autocounter-print-synthesis | "
                     "--wire-autocounter-print-reset | "
                     "--disable-autocounter | --compile-baseline "
-                    "[--platform-config config] [--output-filename-base name] [--enable-autoila] "
+                    "[--platform-config config] [--output-filename-base name] [--blackbox-contracts JSON] [--enable-autoila] "
+                    "[--host-memory-id-reuse=bits,flight] "
+                    "[--control-address-bits=3..63] "
                     "[--enable-synth-prints] [--enable-synth-asserts] [--enable-multicycle-ram-models] [--enable-autocounter-printf | --enable-autocounter-csv] [--enable-multithreading] [--nic-mode=normal|loopback] [--stop-after-print-host-binding [--print-rocket-control-catalog native.mlir] [--map-print-host-tracerv [--map-print-host-tracerv-trigger [--map-print-host-tracerv-queue]]] [--map-print-host-cpu-streams [--map-print-host-control [--map-print-host-responses [--map-print-host-master [--map-print-host-cpu-write-buffer [--map-print-host-cpu-read-buffer [--map-print-host-cpu-response-buffer [--map-print-host-cpu-write-response-buffer [--map-print-host-cpu-port [--map-print-host-fased-tokens [--map-print-host-fased-outstanding [--map-print-host-fased-ingress [--map-print-host-fased-ingress-credits [--map-print-host-fased-ingress-order [--map-print-host-fased-ingress-issue [--map-print-host-fased-ingress-deadlock [--map-print-host-fased-read-buffer [--map-print-host-fased-read-scheduler [--map-print-host-fased-write-egress [--map-print-host-fased-response-releaser [--map-print-host-fased-timing-cycle]]]]]]]]]]]]]]]]]]]]]] "
                     "[--ila-depth count] [--ila-probe-triggers count]]\n";
     return 2;
@@ -484,11 +504,25 @@ int main(int argc, char **argv) {
   llvm::StringRef outputBase = "FireSim-generated";
   llvm::StringRef platformConfig = "BaseXilinxAlveoU250Config";
   bool isF2 = false;
-  bool defaultF2 = false;
+  bool isVitis = false;
+  llvm::StringRef preLinkPath = "firesim_top", postLinkPath;
   bool tokenIrrevocabilityAssertions = false;
   bool fasedDRAM = false;
+  bool fasedLatencyPipeLLC = false;
+  bool fasedLatencyPipe32 = false;
+  unsigned fasedDRAMSizeBits = 34;
+  unsigned fasedLLCBanks = 1;
+  std::optional<goldengate::HostMemoryIDSpaceConstraint> hostIDSpace;
   llvm::StringRef fasedDRAMProfile, memoryFragment;
   unsigned ctrlAddressBits = 25;
+  std::optional<unsigned> requestedControlAddressBits;
+  unsigned hostMemoryAddressBits = 34;
+  bool isVCU118 = false;
+  bool isF1 = false;
+  unsigned connectedHostMemoryChannels = 1;
+  unsigned cpuManagedIDBits = 16;
+  unsigned cpuManagedDataBits = 512;
+  bool platformHasQSFP = true;
   bool enableAutoILA = false;
   bool enableAutoCounterPrintf = false;
   bool enableAutoCounterCSV = false;
@@ -530,12 +564,40 @@ int main(int argc, char **argv) {
   bool compileTimeNICLoopback = false;
   bool nicModeSeen = false;
   llvm::StringRef printRocketControlCatalog;
+  llvm::StringRef blackboxContracts;
   goldengate::ILAWrapperOptions ilaOptions;
   if (compileBaseline) {
     bool baseSeen = false, depthSeen = false, triggersSeen = false;
     bool platformSeen = false;
     for (int i = 7; i < argc; ++i) {
       llvm::StringRef option(argv[i]);
+      if (option.consume_front("--control-address-bits=")) {
+        if (requestedControlAddressBits)
+          return fail("duplicate --control-address-bits");
+        unsigned bits = 0;
+        if (option.empty() || option.getAsInteger(10, bits) || bits < 3 || bits > 63)
+          return fail("--control-address-bits requires an integer from3 through63");
+        requestedControlAddressBits = bits;
+        continue;
+      }
+      if (option.consume_front("--host-memory-id-reuse=")) {
+        if (hostIDSpace) return fail("duplicate --host-memory-id-reuse");
+        auto values=option.split(',');unsigned bits=0,flight=0;
+        if(values.first.empty()||values.second.empty()||values.first.getAsInteger(10,bits)||
+            values.second.getAsInteger(10,flight)||bits>16||!flight||flight>2147483647)
+          return fail("--host-memory-id-reuse requires bits,flight: bits zero through16, flight a positive signed32-bit integer");
+        hostIDSpace=goldengate::HostMemoryIDSpaceConstraint{bits,flight};continue;
+      }
+      if (option == "--blackbox-contracts") {
+        if (!blackboxContracts.empty() || i + 1 == argc)
+          return fail("--blackbox-contracts requires one contract file");
+        blackboxContracts = argv[++i];
+        continue;
+      }
+      if (option.consume_front("--debug-snapshot-filter=")) {
+        if (option.empty()) return fail("debug snapshot filter must not be empty");
+        debugSnapshotFilters.push_back(option.str());continue;
+      }
       if (option == "--emit-debug-snapshots") {
         if (emitDebugSnapshots) return fail("duplicate --emit-debug-snapshots");
         emitDebugSnapshots = true;
@@ -819,41 +881,108 @@ int main(int argc, char **argv) {
     // Golden Gate configurations are executable compiler semantics, including
     // partition extraction before FAME and QSFP platform interfaces. Do not
     // compile a partition recipe as the unpartitioned U250 default.
-    llvm::SmallVector<llvm::StringRef> fragments;
-    platformConfig.split(fragments, '_', -1, false);
+    llvm::SmallVector<llvm::StringRef> requestedFragments, fragments;
+    platformConfig.split(requestedFragments, '_', -1, false);
+    for (auto fragment : requestedFragments) {
+      if (fragment == "DefaultF2FRFCFS16GBQuadRankConfig") {
+        fragments.push_back("FRFCFS16GBQuadRank");
+        fragments.push_back("DefaultF2Config");
+      } else if (fragment == "DefaultF2FRFCFS64GBQuadRankConfig") {
+        fragments.push_back("FRFCFS64GBQuadRank");
+        fragments.push_back("DefaultF2Config");
+      } else if (fragment == "DefaultF2LLCConfig") {
+        fragments.push_back("FRFCFS64GBQuadRankLLC4MB");
+        fragments.push_back("DefaultF2Config");
+      } else {
+        fragments.push_back(fragment);
+      }
+    }
     bool hasPlatformBase = false;
     for (auto fragment : fragments) {
       if (fragment == "BaseXilinxAlveoU250Config" ||
+          fragment == "BaseXilinxAlveoU200Config" ||
+          fragment == "BaseXilinxAlveoU280Config" ||
+          fragment == "BaseCorigineMimicTurboGTConfig" ||
+          fragment == "BaseXilinxAlveoV80Config" ||
+          fragment == "BaseNitefuryConfig" ||
+          fragment == "BaseXilinxVCU118Config" ||
+          fragment == "BaseF1Config" ||
+          fragment == "BaseVitisConfig" ||
           fragment == "BaseF2Config" || fragment == "DefaultF2Config") {
         if (hasPlatformBase) return fail("duplicate or conflicting base compiler configuration");
         hasPlatformBase = true;
-        isF2 = fragment != "BaseXilinxAlveoU250Config";
-        if (fragment == "DefaultF2Config") {
-          defaultF2 = true;
-          // midasexamples.BaseMidasExamplesConfig enables the simulator debug
-          // features in addition to the F2 interface and default memory model.
-          enableSynthAsserts = enableMultiCycleRamModels = true;
-          enableMultiThreading = enableAutoILA = true;
-          enableSynthPrints = enableAutoCounterCSV = true;
-          tokenIrrevocabilityAssertions = true;
+        isF2 = fragment == "BaseF2Config" || fragment == "DefaultF2Config";
+        isVitis = fragment == "BaseVitisConfig";
+        if (isF2)
+          hostMemoryAddressBits = 36;
+        if (fragment == "BaseCorigineMimicTurboGTConfig")
+          hostMemoryAddressBits = 33;
+        platformHasQSFP = !isF2 && !isVitis;
+        if (isVitis) preLinkPath = postLinkPath = "";
+        if (fragment == "BaseNitefuryConfig") {
+          hostMemoryAddressBits = 30;
+          cpuManagedIDBits = 4;
+          cpuManagedDataBits = 128;
+          platformHasQSFP = false;
+          preLinkPath = "firesim_top";
+          postLinkPath = "Top_i/firesim_wrapper_0/inst/firesim_top";
         }
+        if (fragment == "BaseXilinxAlveoV80Config") {
+          hostMemoryAddressBits = 35;
+          cpuManagedIDBits = 6;
+          platformHasQSFP = false;
+        }
+        if (fragment == "BaseXilinxVCU118Config") {
+          isVCU118 = true;
+          cpuManagedIDBits = 4;
+          platformHasQSFP = false;
+          preLinkPath = "partition/firesim_top";
+          postLinkPath = "partition_wrapper/partition/firesim_top";
+        }
+        if (fragment == "BaseF1Config") {
+          isF1 = true;
+          platformHasQSFP = false;
+          preLinkPath = "firesim_top";
+          postLinkPath = "WRAPPER_INST/CL/firesim_top";
+        }
+        // U200/U280 inherit U250's single-channel AXI and QSFP geometry,
+        // but PlatformShim places both constraints under the block design.
+        if (fragment == "BaseXilinxAlveoU200Config" ||
+            fragment == "BaseXilinxAlveoU280Config")
+          preLinkPath = postLinkPath = "design_1_i/firesim_wrapper_0/inst/firesim_top";
         // midas.F2Config uses CtrlNastiKey(32,32,12); U250 inherits
         // F1Config's (32,25,12). Propagate the actual address width through
         // every widget, decoder and platform boundary.
-        ctrlAddressBits = isF2 ? 32 : 25;
-      } else if (fragment == "FRFCFS16GBQuadRankLLC4MB" ||
+        ctrlAddressBits = isVitis ? 12 : isF2 ? 32 : 25;
+      } else if (fragment == "LBP32R32W" || fragment == "LBP32R32WLLC4MB" ||
+                 fragment == "FCFS8GBQuadRank" ||
+                 fragment == "FCFS8GBQuadRankLLC4MB" ||
+                 fragment == "FRFCFS8GBQuadRank" ||
+                 fragment == "FRFCFS8GBQuadRankLLC4MB" ||
+                 fragment == "FRFCFS64GBQuadRank" ||
+                 fragment == "FRFCFS64GBQuadRankLLC4MB" ||
+                 fragment == "FRFCFS64GBQuadRankBankedLLC4MB" ||
+                 fragment == "FRFCFS16GBQuadRankBankedLLC4MB" ||
+                 fragment == "FCFS16GBQuadRankLLC4MB" ||
+                 fragment == "FRFCFS16GBQuadRankLLC4MB" ||
                  fragment == "FRFCFS16GBQuadRank" ||
                  fragment == "FCFS16GBQuadRank") {
-        if (fasedDRAM)
+        if (!memoryFragment.empty())
           return fail(memoryFragment == fragment
                           ? "duplicate " + fragment.str() +
                                 " compiler configuration"
                           : "conflicting memory compiler configurations");
         memoryFragment = fragment;
-        fasedDRAM = true;
-        fasedDRAMProfile = fragment == "FCFS16GBQuadRank"     ? "fcfs"
-                           : fragment == "FRFCFS16GBQuadRank" ? "frfcfs"
-                                                              : "frfcfs-llc";
+        fasedLatencyPipe32 = fragment.starts_with("LBP32R32W");
+        fasedLatencyPipeLLC = fragment == "LBP32R32WLLC4MB";
+        fasedDRAM = !fasedLatencyPipe32;
+        fasedDRAMProfile = fasedLatencyPipe32 ? ""
+            : fragment.starts_with("FCFS")
+                ? (fragment.ends_with("LLC4MB") ? "fcfs-llc" : "fcfs")
+                : (fragment.ends_with("LLC4MB") ? "frfcfs-llc" : "frfcfs");
+        fasedLLCBanks = fragment.contains("BankedLLC") ? 2 : 1;
+        fasedDRAMSizeBits = fragment.contains("8GB") ? 33
+                            : fragment.contains("64GB") ? 36 : 34;
       } else if (fragment == "WithSynthAsserts") {
         enableSynthAsserts = true;
       } else if (fragment == "WithMultiCycleRamModels" ||
@@ -882,20 +1011,21 @@ int main(int argc, char **argv) {
       }
     }
     if (!hasPlatformBase)
-      return fail("Golden Gate platform configuration requires BaseXilinxAlveoU250Config or BaseF2Config");
+      return fail("Golden Gate platform configuration requires a supported base platform configuration");
   }
-  // The selected DDR3/LLC implementation uses F2 platform geometry.
-  if (fasedDRAM && !isF2)
-    return fail(
-        memoryFragment.str() +
-        " requires BaseF2Config or DefaultF2Config in the native compiler");
+  // DDR timing operates on guest requests. Physical memory and PCIe geometry
+  // are carried independently through the host adapters; ctrlAddressBits
+  // supplies each platform's control address width.
+  // Apply this after parsing the platform base so argument ordering cannot
+  // replace an explicit CtrlNastiKey override with the platform default.
+  if (requestedControlAddressBits) ctrlAddressBits = *requestedControlAddressBits;
   if (enableAutoCounterCSV && enableAutoCounterPrintf)
     return fail("AutoCounter CSV and printf implementations are mutually exclusive");
   // WithAutoCounterPrintf also enables SynthPrints in the Scala configuration.
   // Source selection is independent of the optional diagnostic stopping point.
   enableSynthPrints |= enableAutoCounterPrintf || stopAfterPrintHostBinding;
   // Explicit diagnostic stopping points retain their historical snapshots.
-  emitDebugSnapshots |= stopAfterPrintHostBinding;
+  emitDebugSnapshots |= stopAfterPrintHostBinding || !debugSnapshotFilters.empty();
   if (!printRocketControlCatalog.empty() && !stopAfterPrintHostBinding)
     return fail("--print-rocket-control-catalog requires --stop-after-print-host-binding");
   if (mapPrintHostTracerVQueue && !mapPrintHostTracerVTrigger)
@@ -1034,8 +1164,58 @@ int main(int argc, char **argv) {
         deduplicateMirroredAnnotations(sidecar->getAsArray()->size());
   }
   const std::string originalTargetName = circuit.getName().str();
-  if (compileBaseline && defaultF2)
-    circuit->setAttr("goldengate.f2PCIM", BoolAttr::get(&context, false));
+  if (!blackboxContracts.empty()) {
+    std::string error;
+    if (failed(goldengate::installExternalDependencyContracts(circuit, blackboxContracts, error)))
+      return fail("external module dependencies: " + error);
+  } else if (compileBaseline || rewriteModelGraph) {
+    std::string error;
+    if (failed(goldengate::installKnownExternalDependencyContracts(circuit, error)))
+      return fail("known external module dependencies: " + error);
+  }
+  bool hasHostMemory = false;
+  if (auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
+    for (auto a:raw) if (auto row=dyn_cast<DictionaryAttr>(a))
+      if (auto widget=row.getAs<StringAttr>("widgetClass"))
+        hasHostMemory |= widget.getValue() == "midas.models.FASEDMemoryTimingModel";
+  if (compileBaseline)
+    circuit->setAttr("goldengate.hostMemoryEnabled",BoolAttr::get(&context,hasHostMemory));
+  if(compileBaseline&&hostIDSpace) {
+    if(hasHostMemory&&hostIDSpace->idBits>(isVCU118?6u:16u))
+      return fail("host ID reuse indexed bits exceed the physical platform ID width");
+    OpBuilder b(&context);
+    circuit->setAttr("goldengate.hostMemoryIDReuse",b.getDictionaryAttr({
+      b.getNamedAttr("idBits",b.getI32IntegerAttr(hostIDSpace->idBits)),
+      b.getNamedAttr("maxFlight",b.getI32IntegerAttr(hostIDSpace->maxFlight))}));
+  }
+  if(compileBaseline&&(isVCU118||isF1)) {
+    std::string error;
+    if (!hasHostMemory) {
+      connectedHostMemoryChannels=0;hostMemoryAddressBits=isF1?34:31;
+    } else if(failed(goldengate::selectHostMemoryChannels(circuit,isF1?4:2,isF1?34:31,
+        connectedHostMemoryChannels,hostMemoryAddressBits,error)))
+      return fail(std::string(isF1?"F1":"VCU118")+" host memory allocation: "+error);
+    auto set=[&](StringRef name,unsigned value) {
+      circuit->setAttr(name,IntegerAttr::get(IntegerType::get(&context,32),value));
+    };
+    set("goldengate.hostMemoryChannels",isF1?4:2);
+    set("goldengate.hostMemoryConnectedChannels",connectedHostMemoryChannels);
+    set("goldengate.hostMemoryChannelAddressBits",isF1?34:31);
+    set("goldengate.hostMemoryIDBits",isF1?16:6);
+    if(isF1)circuit->setAttr("goldengate.platformHasPCIM",BoolAttr::get(&context,true));
+  }
+  if (compileBaseline)
+    circuit->setAttr("goldengate.hostMemoryAddressBits",
+                     IntegerAttr::get(IntegerType::get(&context, 32), hostMemoryAddressBits));
+  if (compileBaseline) {
+    circuit->setAttr("goldengate.cpuManagedIDBits",
+                     IntegerAttr::get(IntegerType::get(&context, 32), cpuManagedIDBits));
+    if (cpuManagedDataBits != 512)
+      circuit->setAttr("goldengate.cpuManagedDataBits",
+                       IntegerAttr::get(IntegerType::get(&context, 32), cpuManagedDataBits));
+    circuit->setAttr("goldengate.platformHasQSFP",
+                     BoolAttr::get(&context, platformHasQSFP));
+  }
   if (compileBaseline && tokenIrrevocabilityAssertions)
     circuit->setAttr("goldengate.tokenIrrevocabilityAssertions",
                      BoolAttr::get(&context, true));
@@ -1045,10 +1225,20 @@ int main(int argc, char **argv) {
     circuit->setAttr(
         "goldengate.fasedBaseCapacity",
         IntegerAttr::get(IntegerType::get(&context, 32),
-                         fasedDRAM && fasedDRAMProfile != "fcfs" ? 32 : 16));
+                         fasedLatencyPipe32 || (fasedDRAM && fasedDRAMProfile != "fcfs" &&
+                                               fasedDRAMProfile != "fcfs-llc") ? 32 : 16));
+  if (compileBaseline && fasedLatencyPipe32)
+    circuit->setAttr("goldengate.fasedMemoryModel",
+                     StringAttr::get(&context, fasedLatencyPipeLLC ? "latency-pipe-llc" : "latency-pipe"));
   if (compileBaseline && fasedDRAM)
     circuit->setAttr("goldengate.fasedDRAMProfile",
                      StringAttr::get(&context, fasedDRAMProfile));
+  if (compileBaseline && fasedDRAM && fasedLLCBanks != 1)
+    circuit->setAttr("goldengate.fasedLLCBanks",
+                     IntegerAttr::get(IntegerType::get(&context,32),fasedLLCBanks));
+  if (compileBaseline && fasedDRAM && fasedDRAMSizeBits != 34)
+    circuit->setAttr("goldengate.fasedDRAMSizeBits",
+                     IntegerAttr::get(IntegerType::get(&context, 32), fasedDRAMSizeBits));
 
   auto emitPrintPayloadBoundary = [&]() -> int {
     std::string error;
@@ -2030,6 +2220,11 @@ int main(int argc, char **argv) {
       // SFC normalizes target resets before FAME introduces gated clocks.
       goldengate::coerceAsyncToSyncReset(circuit);
       llvm::outs() << "Coerced CIRCT target resets to synchronous Bool resets\n";
+      // Aggregate external ports acquire their final scalar signature at this
+      // boundary. Match retained inline RTL as well as source-path resources.
+      if (blackboxContracts.empty() &&
+          failed(goldengate::installKnownExternalDependencyContracts(circuit, error)))
+        return fail("lowered known external module dependencies: " + error);
     }
     if (compileBaseline && enableSynthAsserts) {
       mlir::PassManager lowForm(module->getContext());
@@ -2503,10 +2698,19 @@ int main(int argc, char **argv) {
           return fail("FAME model target is not an internal module");
         if (!preparedModels.insert(model.getOperation()).second)
           continue;
+        // Match the generalized model-graph path and SFC FAMETransform:
+        // protections rooted in a transformed model are consumed before its
+        // scalar ports become token channels. Untransformed descendants keep
+        // their original protections for the simulator RTL backend.
+        if (mlir::failed(goldengate::consumeFAMEModelDontTouches(
+                circuit, {model}, targetError)))
+          return fail("FAME model DontTouch consumption: " + targetError);
         if (mlir::failed(goldengate::addFAMEHostControl(circuit, model,
                                                         targetError)))
           return fail("FAME host control: " + targetError);
       }
+      currentAnnotations =
+          circuit->getAttrOfType<mlir::ArrayAttr>("rawAnnotations");
       if (mlir::failed(mlir::verify(*module)))
         return fail("FAME host control produced invalid FIRRTL IR");
       llvm::SmallString<256> hostControlIRPath(outputDir);
@@ -2667,6 +2871,11 @@ int main(int argc, char **argv) {
       auto dataAnnotations =
           circuit->getAttrOfType<mlir::ArrayAttr>("rawAnnotations");
       std::optional<goldengate::GGChannelConnection> dataChannel;
+      llvm::SmallVector<goldengate::ModelPortGroup> dataGroups;
+      {
+      // This index covers only the read-only annotation batch. Rebuild it
+      // after every channel rewrite so port positions always reflect the IR.
+      goldengate::AnnotationTargetIndex targets(circuit);
       for (auto attr : dataAnnotations) {
         Annotation annotation(attr);
         if (!annotation.isClass(goldengate::AnnotationClasses::ChannelConnection))
@@ -2675,7 +2884,7 @@ int main(int argc, char **argv) {
         if (!name || name.getValue() != selectedInput.globalName)
           continue;
         auto candidate = goldengate::analyzeChannelConnection(
-            circuit, annotation, error);
+            circuit, annotation, error, &targets);
         if (!candidate)
           return fail("FAME data channel: " + error);
         if (dataChannel || candidate->kind != selectedInput.kind ||
@@ -2687,16 +2896,16 @@ int main(int argc, char **argv) {
       if (!dataChannel)
         return fail("selected FAME input channel is missing: " +
                     selectedInput.globalName);
-      llvm::SmallVector<goldengate::ModelPortGroup> dataGroups;
       for (auto attr : dataAnnotations) {
         Annotation annotation(attr);
         if (!annotation.isClass(goldengate::AnnotationClasses::ChannelPorts))
           continue;
         auto group = goldengate::analyzeModelPortGroup(circuit, annotation,
-                                                       error);
+                                                       error, &targets);
         if (!group)
           return fail("FAME data model ports: " + error);
         dataGroups.push_back(std::move(*group));
+      }
       }
       auto dataBindings = goldengate::bindChannelToModels(
           *dataChannel, *dataHierarchy, dataGroups, error);
@@ -2809,7 +3018,7 @@ int main(int argc, char **argv) {
             failed(goldengate::transferFAMEPortDebugTargets(
                 circuit, rename.oldModel, rename.newModel, error))))
           return fail("FAME input debug target transfer: " + error);
-      if (failed(mlir::verify(*module)))
+      if (emitDebugSnapshots && failed(mlir::verify(*module)))
         return fail("FAME data channel produced invalid FIRRTL IR");
       llvm::SmallString<256> dataIRPath(outputDir);
       llvm::SmallString<256> dataAnnotationPath(outputDir);
@@ -2869,7 +3078,7 @@ int main(int argc, char **argv) {
       if (failed(goldengate::rewriteFAMEFiredStates(
               dataModel, thisInput, error)))
         return fail("FAME input fired state: " + error);
-      if (failed(mlir::verify(*module)))
+      if (emitDebugSnapshots && failed(mlir::verify(*module)))
         return fail("FAME input controls produced invalid FIRRTL IR");
       llvm::SmallString<256> dataControlIRPath(outputDir);
       llvm::sys::path::append(dataControlIRPath,
@@ -2885,6 +3094,10 @@ int main(int argc, char **argv) {
       ++channelIndex;
       }
 
+      // Baseline compilation verifies the whole circuit at phase boundaries;
+      // scanning every untouched target definition twice per channel makes
+      // large traced models prohibitively expensive. Debug snapshots retain
+      // the per-channel checks above as well as this complete phase check.
       // Retain the input-only cycle equation as a verified intermediate
       // boundary before any output is converted. The output must join this
       // equation when its fired and valid rules are installed.
@@ -2924,23 +3137,26 @@ int main(int argc, char **argv) {
           circuit->getAttrOfType<mlir::ArrayAttr>("rawAnnotations");
       std::optional<goldengate::GGChannelConnection> outputChannel;
       llvm::SmallVector<goldengate::ModelPortGroup> outputGroups;
+      {
+      goldengate::AnnotationTargetIndex targets(circuit);
       for (auto attr : outputAnnotations) {
         Annotation annotation(attr);
         if (annotation.isClass(goldengate::AnnotationClasses::ChannelConnection)) {
           auto name = annotation.getMember<mlir::StringAttr>("globalName");
           if (name && name.getValue() == outputName) {
             outputChannel = goldengate::analyzeChannelConnection(
-                circuit, annotation, error);
+                circuit, annotation, error, &targets);
             if (!outputChannel)
               return fail("FAME output channel: " + error);
           }
         } else if (annotation.isClass(goldengate::AnnotationClasses::ChannelPorts)) {
           auto group = goldengate::analyzeModelPortGroup(circuit, annotation,
-                                                        error);
+                                                        error, &targets);
           if (!group)
             return fail("FAME output model ports: " + error);
           outputGroups.push_back(std::move(*group));
         }
+      }
       }
       if (!outputChannel || outputChannel->kind != expectedKind ||
           outputChannel->sources.size() != expectedFields)
@@ -3060,7 +3276,7 @@ int main(int argc, char **argv) {
             (!rename.oldModel.empty() && failed(goldengate::transferFAMEPortDebugTargets(
                 circuit, rename.oldModel, rename.newModel, error)))))
           return fail("FAME output debug target transfer: " + error);
-      if (failed(mlir::verify(*module)))
+      if (emitDebugSnapshots && failed(mlir::verify(*module)))
         return fail("FAME output produced invalid FIRRTL IR");
       llvm::SmallString<256> outputIRPath(outputDir), outputAnnotationPath(outputDir);
       llvm::sys::path::append(outputIRPath,
@@ -3101,11 +3317,18 @@ int main(int argc, char **argv) {
               clockModel, thisOutputFired, error)))
         return fail("FAME output fired state: " + error);
       convertedOutputs.push_back(outputGroup.name);
-      if (failed(goldengate::rewriteFAMEFinishing(
+      // Fired/valid rewrites refer to the finishing wire, not its driver.
+      // Build its complete equation once after production channel conversion;
+      // rebuilding every prefix leaves quadratic dead expression trees for
+      // later rewrites to scan. Debug snapshots retain each intermediate
+      // equation. The final rewrite still validates every converted channel,
+      // and the complete output phase is verified below in both modes.
+      if ((emitDebugSnapshots || outputIndex == selectedOutputs.size()) &&
+          failed(goldengate::rewriteFAMEFinishing(
               clockModel, convertedInputs, convertedOutputs, clockGroup->name,
               error)))
         return fail("FAME output cycle completion: " + error);
-      if (failed(mlir::verify(*module)))
+      if (emitDebugSnapshots && failed(mlir::verify(*module)))
         return fail("FAME output controls produced invalid FIRRTL IR");
       llvm::SmallString<256> outputControlIRPath(outputDir);
       llvm::sys::path::append(outputControlIRPath,
@@ -3118,6 +3341,21 @@ int main(int argc, char **argv) {
       llvm::outs() << "Added CIRCT FAME output controls for "
                    << outputChannel->name << " in " << outputControlIRPath << '\n';
       }
+      // Check the entire output phase before another transform can consume
+      // its results, including when intermediate snapshots are disabled.
+      if (failed(mlir::verify(*module)))
+        return fail("FAME output controls produced invalid FIRRTL IR");
+      // Direct bridge paths have no model binding. SFC channelizes those
+      // separately from transformed model inputs/outputs, before channel queues.
+      unsigned bridgeLoopbacks = 0;
+      if (failed(goldengate::channelizeFAMEBridgeLoopbacks(
+              circuit, bridgeLoopbacks, error)))
+        return fail("FAME bridge loopback channels: " + error);
+      if (failed(mlir::verify(*module)))
+        return fail("FAME bridge loopback channels produced invalid FIRRTL IR");
+      if (bridgeLoopbacks)
+        llvm::outs() << "Channelized " << bridgeLoopbacks
+                     << " direct CIRCT bridge loopback paths\n";
       // All output payload, valid, fired and finishing rewrites are complete.
       if (failed(goldengate::addRemainingFanoutAnnotations(circuit, error)))
         return fail("FAME remaining fanout annotations: " + error);
@@ -3203,6 +3441,22 @@ int main(int argc, char **argv) {
       llvm::outs() << "Activated CIRCT FAME PipeChannel wrapper in "
                    << activeIRPath << '\n';
       } // Selected SRAM and baseline FAME paths share all host/platform stages.
+      bool hasCPUStreams = false;
+      if (isVitis) {
+        if (failed(goldengate::assembleVitisSimulator(circuit, originalTargetName,
+                                                     error, ctrlAddressBits)))
+          return fail("ordinary FPGA-managed Vitis simulator: " + error);
+        if (failed(mlir::verify(*module)))
+          return fail("ordinary FPGA-managed Vitis simulator produced invalid FIRRTL IR");
+        llvm::SmallString<256> vitisPath(outputDir), vitisAnnotations(outputDir);
+        llvm::sys::path::append(vitisPath, "post-fame-vitis-platform.mlir");
+        llvm::sys::path::append(vitisAnnotations, "post-fame-vitis-platform-all.json");
+        if (auto ec = emitDebugSnapshot(module->getOperation(), vitisPath, emitDebugSnapshots))
+          return fail("cannot write Vitis platform assembly: " + ec.message());
+        if (failed(goldengate::emitAllAnnotations(circuit, vitisAnnotations, error)))
+          return fail("Vitis platform annotations: " + error);
+        llvm::outs() << "Assembled CIRCT ordinary FPGA-managed Vitis simulator in " << vitisPath << '\n';
+      } else {
       if (enableSynthAsserts) {
         llvm::SmallVector<FModuleOp> assertionHosts;
         if (failed(goldengate::materializeAssertionBridgeHosts(
@@ -3300,6 +3554,28 @@ int main(int argc, char **argv) {
         return fail("cannot write ResetPulseBridge control annotations: " + error);
       llvm::outs() << "Mapped CIRCT ResetPulseBridge MCRFile transactions in "
                    << resetControlIRPath << '\n';
+      bool hasUART = false, hasTSI = false, hasGroundTest = false;
+      unsigned dmiCount;if(failed(goldengate::getDMIBridgeCount(circuit,dmiCount,error)))return fail("DMI constructor count: "+error);
+      bool hasDMI=dmiCount!=0;
+      for (auto attr : circuit->getAttrOfType<ArrayAttr>("rawAnnotations")) {
+        auto row = dyn_cast<DictionaryAttr>(attr);
+        hasUART |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.UARTBridgeModule";
+        hasTSI |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.TSIBridgeModule";
+        hasGroundTest |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.GroundTestBridgeModule";
+      }
+      circuit->setAttr("goldengate.uartEnabled", mlir::BoolAttr::get(&context, hasUART));
+      circuit->setAttr("goldengate.tsiEnabled", mlir::BoolAttr::get(&context, hasTSI));
+      unsigned tsiCount=0;
+      for(auto attr:circuit->getAttrOfType<ArrayAttr>("rawAnnotations")) if(auto row=dyn_cast<DictionaryAttr>(attr)) {
+        auto cls=row.getAs<StringAttr>("class"),widget=row.getAs<StringAttr>("widgetClass");
+        tsiCount+=cls && cls.getValue()==goldengate::AnnotationClasses::BridgeIO &&
+          widget && widget.getValue()=="firechip.goldengateimplementations.TSIBridgeModule";
+      }
+      if(tsiCount>1)circuit->setAttr("goldengate.tsiCount",IntegerAttr::get(IntegerType::get(&context,32),tsiCount));
+      if (hasUART) {
       if (failed(goldengate::addUARTSerialEngine(circuit, error)))
         return fail("UART serial mapping: " + error);
       if (failed(mlir::verify(*module)))
@@ -3356,6 +3632,7 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, uartControlAnnotationPath, error)))
         return fail("cannot write UART MCRFile transactions annotations: " + error);
       llvm::outs() << "Mapped CIRCT UART MCRFile transactions in " << uartControlIRPath << '\n';
+      }
       if (failed(goldengate::addPeekPokeCycleEngine(circuit, error)))
         return fail("PeekPoke cycle engine: " + error);
       if (failed(mlir::verify(*module)))
@@ -3399,12 +3676,26 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, peekPokeControlAnnotations, error)))
         return fail("PeekPoke MCRFile transactions annotations: " + error);
       llvm::outs() << "Mapped CIRCT PeekPoke MCRFile transactions in " << peekPokeControlPath << '\n';
-      bool hasTracerV = false;
+      bool hasTracerV = false, hasCospike = false;
+      unsigned blockDevCount = 0;
+      bool hasCTC = false, hasNIC = false;
       for (auto attr : circuit->getAttrOfType<ArrayAttr>("rawAnnotations")) {
         auto row = dyn_cast<DictionaryAttr>(attr);
         hasTracerV |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
             row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.TracerVBridgeModule";
+        if (row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.BlockDevBridgeModule")
+          ++blockDevCount;
+        hasCospike |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.CospikeBridgeModule";
+        hasCTC |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.CTCBridgeModule";
+        hasNIC |= row && row.getAs<StringAttr>("class") == goldengate::AnnotationClasses::BridgeIO &&
+            row.getAs<StringAttr>("widgetClass") == "firechip.goldengateimplementations.SimpleNICBridgeModule";
       }
+      circuit->setAttr("goldengate.blockDevEnabled", mlir::BoolAttr::get(&context, blockDevCount != 0));
+      circuit->setAttr("goldengate.blockDevCount", mlir::IntegerAttr::get(
+          mlir::IntegerType::get(&context, 32), blockDevCount));
       if (hasTracerV) {
       if (failed(goldengate::addTracerVTokenEngine(circuit, error)))
         return fail("TracerV token engine: " + error);
@@ -3500,6 +3791,41 @@ int main(int argc, char **argv) {
         if (failed(goldengate::emitAllAnnotations(circuit, streamQueueAnnotations, error)))
           return fail("NIC CPU stream queue annotations: " + error);
       }
+      if (hasCospike) {
+        if (failed(goldengate::attachCospikeTokenEngines(circuit, circuit.getName(),
+                "GGCospikeTokenWrapper", error)))
+          return fail("Cospike token engines: " + error);
+        if (failed(mlir::verify(*module)))
+          return fail("Cospike token engines produced invalid FIRRTL IR");
+        llvm::SmallString<256> tokenPath(outputDir), tokenAnnotations(outputDir);
+        llvm::sys::path::append(tokenPath, "post-fame-cospike-token.mlir");
+        llvm::sys::path::append(tokenAnnotations, "post-fame-cospike-token-all.json");
+        if (auto ec = emitDebugSnapshot(module->getOperation(), tokenPath, emitDebugSnapshots))
+          return fail("cannot write Cospike token engines: " + ec.message());
+        if (failed(goldengate::emitAllAnnotations(circuit, tokenAnnotations, error)))
+          return fail("Cospike token annotations: " + error);
+        if (failed(goldengate::attachCospikeStreamQueues(circuit, circuit.getName(),
+                "GGCospikeStreamQueueWrapper", error)))
+          return fail("Cospike stream queues: " + error);
+        if (failed(mlir::verify(*module)))
+          return fail("Cospike stream queues produced invalid FIRRTL IR");
+        llvm::SmallString<256> queuePath(outputDir), queueAnnotations(outputDir);
+        llvm::sys::path::append(queuePath, "post-fame-cospike-stream-queues.mlir");
+        llvm::sys::path::append(queueAnnotations, "post-fame-cospike-stream-queues-all.json");
+        if (auto ec = emitDebugSnapshot(module->getOperation(), queuePath, emitDebugSnapshots))
+          return fail("cannot write Cospike stream queues: " + ec.message());
+        if (failed(goldengate::emitAllAnnotations(circuit, queueAnnotations, error)))
+          return fail("Cospike stream queue annotations: " + error);
+        if (failed(goldengate::attachCospikeControls(circuit, ctrlAddressBits, 12, error)))
+          return fail("Cospike empty control endpoints: " + error);
+        if (failed(verify(*module))) return fail("Cospike empty controls produced invalid FIRRTL IR");
+        llvm::outs() << "Mapped CIRCT Cospike token engines and buffered CPU streams in " << queuePath << '\n';
+      }
+      if (hasCTC) {
+        if (failed(goldengate::attachCTCBridge(circuit, error)))
+          return fail("CTC bridge: " + error);
+        if (failed(mlir::verify(*module))) return fail("CTC bridge produced invalid FIRRTL IR");
+      }
       SmallVector<goldengate::CPUStreamSourcePort> rocketStreams, cpuSinks;
       SmallVector<goldengate::CPUStreamCountPort> rocketCounts;
       if (failed(goldengate::deriveCPUStreamPorts(circuit, rocketStreams, cpuSinks, rocketCounts, error)))
@@ -3507,7 +3833,7 @@ int main(int argc, char **argv) {
       if (!productionPrintHosts.empty() &&
           failed(goldengate::appendPrintBridgeCPUStreamPorts(circuit, rocketStreams, rocketCounts, error)))
         return fail("shared Print CPU stream catalog: " + error);
-      const bool hasCPUStreams = !rocketStreams.empty() || !cpuSinks.empty();
+      hasCPUStreams = !rocketStreams.empty() || !cpuSinks.empty();
       // SFC omits the CPUManagedStreamEngine entirely when both lists are empty.
       if (hasCPUStreams) {
       if (failed(goldengate::addCPUStreamRead(circuit, rocketStreams, error)))
@@ -3600,6 +3926,7 @@ int main(int argc, char **argv) {
         if (failed(goldengate::emitAllAnnotations(circuit, duplexAnnotations, error)))
           return fail("NIC buffered CPU transport annotations: " + error);
         llvm::outs() << "Mapped CIRCT NIC CPU AW/W/B/AR/R buffers in " << duplexPath << '\n';
+        if (hasNIC) {
         if (failed(compileTimeNICLoopback
                        ? goldengate::addNICLoopbackMMIOBank(circuit, error)
                        : goldengate::addNICMMIOBank(circuit, error)))
@@ -3631,8 +3958,11 @@ int main(int argc, char **argv) {
         if (failed(goldengate::emitAllAnnotations(circuit, nicControlAnnotations, error)))
           return fail("NIC control transport annotations: " + error);
         llvm::outs() << "Mapped CIRCT NIC Nasti control transactions in " << nicControlPath << '\n';
+        }
+        if (hasCTC && failed(goldengate::mapCTCBridgeControl(circuit, ctrlAddressBits, 12, error)))
+          return fail("CTC control transport: " + error);
         if (failed(goldengate::attachCPUStreamControl(circuit,
-                "GGNICBridgeControlWrapper", "GGNICCPUStreamControlWrapper",
+                circuit.getName(), "GGNICCPUStreamControlWrapper",
                 ctrlAddressBits, 12, error)))
           return fail("NIC CPU stream MCRFile transactions: " + error);
         if (failed(mlir::verify(*module)))
@@ -3737,9 +4067,19 @@ int main(int argc, char **argv) {
       // With no streams, retain the PeekPoke control boundary for LoadMem.
       // No dummy stream, occupancy register or CPU driver is materialized.
       // Both CPU transport profiles now enter the same native LoadMem path.
-      if (failed(goldengate::attachLoadMemWriter(circuit, !hasCPUStreams
+      StringRef loadMemInput = !hasCPUStreams
               ? "GGPeekPokeBridgeControlWrapper" : cpuSinks.empty()
-              ? "GGCPUStreamWriteResponseBufferWrapper" : "GGNICCPUStreamControlWrapper", error)))
+              ? "GGCPUStreamWriteResponseBufferWrapper" : "GGNICCPUStreamControlWrapper";
+      if (hasGroundTest) {
+        if (failed(goldengate::addGroundTestBridge(circuit, loadMemInput, error)) ||
+            failed(goldengate::mapGroundTestBridgeControl(circuit, ctrlAddressBits, 12, error)))
+          return fail("GroundTest bridge: " + error);
+        if (failed(mlir::verify(*module)))
+          return fail("GroundTest bridge produced invalid FIRRTL IR");
+        loadMemInput = "GGGroundTestBridgeControlWrapper";
+      }
+      if (hasHostMemory) {
+      if (failed(goldengate::attachLoadMemWriter(circuit, loadMemInput, error)))
         return fail("LoadMem writer: " + error);
       if (failed(mlir::verify(*module)))
         return fail("LoadMem writer produced invalid FIRRTL IR");
@@ -3837,7 +4177,8 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, loadMemControlAnnotations, error)))
         return fail("LoadMem control annotations: " + error);
       llvm::outs() << "Mapped CIRCT LoadMem MCRFile transactions in " << loadMemControlPath << '\n';
-      if (failed(goldengate::addControlErrorSlave(circuit, ctrlAddressBits, 12, error)))
+      }
+      if (failed(goldengate::addControlErrorSlave(circuit, ctrlAddressBits, 12, circuit.getName(), error)))
         return fail("control error slave: " + error);
       if (failed(mlir::verify(*module)))
         return fail("control error slave produced invalid FIRRTL IR");
@@ -3871,7 +4212,11 @@ int main(int argc, char **argv) {
       llvm::outs() << "Materialized CIRCT SimulationMaster bank before control allocation in " << masterBankPath << '\n';
       // Materialize TSI independently of its late queue/scheduler attachment.
       // Allocation reads the actual nine-word bank and its register registry.
+      SmallVector<FModuleOp> dmiHosts;
+      if(hasDMI && failed(goldengate::materializeDMIBridgeHosts(circuit,ctrlAddressBits,12,dmiHosts,error)))
+        return fail("DMI host materialization: "+error);
       FModuleOp tsiMMIOBank;
+      if (hasTSI) {
       if (failed(goldengate::materializeTSIMMIOBank(circuit, tsiMMIOBank, error)))
         return fail("TSI MMIO materialization: " + error);
       if (failed(mlir::verify(*module)))
@@ -3886,11 +4231,15 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, tsiBankAnnotations, error)))
         return fail("TSI MMIO materialization annotations: " + error);
       llvm::outs() << "Materialized CIRCT TSI MMIO bank before control allocation in " << tsiBankPath << '\n';
+      }
       // Materialize BlockDev independently of its late queue/geometry/latency attachment.
       // Allocation reads the actual 26-word bank and its register registry.
-      FModuleOp blockDevMMIOBank;
-      if (failed(goldengate::materializeBlockDevMMIOBank(circuit, blockDevMMIOBank, error)))
-        return fail("BlockDev MMIO materialization: " + error);
+      SmallVector<FModuleOp> blockDevMMIOBanks(blockDevCount);
+      if (blockDevCount) {
+      for (unsigned device = 0; device < blockDevCount; ++device)
+        if (failed(goldengate::materializeBlockDevMMIOBank(
+                circuit, blockDevMMIOBanks[device], error, device)))
+          return fail("BlockDev MMIO materialization: " + error);
       if (failed(mlir::verify(*module)))
         return fail("BlockDev MMIO materialization produced invalid FIRRTL IR");
       llvm::SmallString<256> blockDevBankPath(outputDir), blockDevBankAnnotations(outputDir);
@@ -3903,10 +4252,30 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, blockDevBankAnnotations, error)))
         return fail("BlockDev MMIO materialization annotations: " + error);
       llvm::outs() << "Materialized CIRCT BlockDev MMIO bank before control allocation in " << blockDevBankPath << '\n';
+      }
       FModuleOp fasedFRFCFSBank, fasedLatencyBank, fasedRequestLimitsBank,
           fasedFunctionalModelBank, fasedResponseErrorsBank, fasedStatisticsBank,
           fasedHistogramsBank;
-      if (fasedDRAM) {
+      if (hasHostMemory) {
+      if (goldengate::getFASEDControlModelCount(circuit) > 1) {
+        SmallVector<goldengate::FASEDControlBanks> banks;
+        if (failed(goldengate::materializeFASEDControlBanks(circuit, banks, error)))
+          return fail("per-model FASED control banks: " + error);
+        if (failed(mlir::verify(*module)))
+          return fail("per-model FASED control banks produced invalid FIRRTL IR");
+        const auto &first = banks.front();
+        fasedFRFCFSBank = first.dram; fasedLatencyBank = first.latency;
+        fasedRequestLimitsBank = first.requestLimits; fasedFunctionalModelBank = first.functionalModel;
+        fasedResponseErrorsBank = first.responseErrors; fasedStatisticsBank = first.statistics;
+        fasedHistogramsBank = first.histograms;
+        llvm::SmallString<256> path(outputDir), annotations(outputDir);
+        llvm::sys::path::append(path, "post-fame-fased-control-banks.mlir");
+        llvm::sys::path::append(annotations, "post-fame-fased-control-banks-all.json");
+        if (auto ec = emitDebugSnapshot(module->getOperation(), path, emitDebugSnapshots))
+          return fail("cannot write per-model FASED control banks: " + ec.message());
+        if (failed(goldengate::emitAllAnnotations(circuit, annotations, error)))
+          return fail("per-model FASED control bank annotations: " + error);
+      } else if (fasedDRAM || fasedLatencyPipeLLC) {
         if (failed(goldengate::materializeFASEDFRFCFSMMIO(circuit, fasedFRFCFSBank, error)))
           return fail("FASED FRFCFS MMIO materialization: " + error);
         if (failed(mlir::verify(*module)))
@@ -4020,11 +4389,12 @@ int main(int argc, char **argv) {
           return fail("FASED histogram materialization annotations: " + error);
         llvm::outs() << "Materialized CIRCT FASED histogram bank before control allocation in " << fasedHistogramsBankPath << '\n';
       }
+      }
       // HasWidgets registration order is independent of IR module order. All
       // FASED fragments now exist, so derive its size from their complete
       // registry. Validate the assembled typed MCR port again before binding.
       SmallVector<llvm::StringRef> fasedRegisterModules;
-      if (fasedDRAM)
+      if (fasedDRAM || fasedLatencyPipeLLC)
         fasedRegisterModules = {"GGFASEDFRFCFSMMIO"};
       else
         fasedRegisterModules = {"GGFASEDLatencyRegisters", "GGFASEDRequestLimits",
@@ -4214,6 +4584,7 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, masterBoundAnnotations, error)))
         return fail("SimulationMaster binding annotations: " + error);
       llvm::outs() << "Bound CIRCT SimulationMaster requests and responses using the control decoder catalog in " << masterBoundPath << '\n';
+      if (hasTSI) {
       if (failed(goldengate::addTSITokenEngine(circuit, error)))
         return fail("TSI token mapping: " + error);
       if (failed(mlir::verify(*module))) return fail("TSI token mapping produced invalid FIRRTL IR");
@@ -4252,15 +4623,16 @@ int main(int argc, char **argv) {
       llvm::outs() << "Mapped CIRCT TSI queue and scheduler MMIO registers in " << tsiMMIOPath << '\n';
       if (failed(goldengate::mapTSIBridgeControl(circuit, ctrlAddressBits, 12, error)))
         return fail("TSI MCRFile control: " + error);
-      goldengate::ControlMMIOWidget mappedTSI;
-      if (failed(goldengate::deriveControlMMIOWidget(circuit, "TSIBridgeModule_0",
-              "GGTSIMCRFile", {tsiMMIOBank.getName()}, mappedTSI, error)))
-        return fail("TSI adapter register registry: " + error);
-      auto tsiWidget = llvm::find_if(controlWidgets, [](const auto &widget) {
-        return widget.name == "TSIBridgeModule_0";
-      });
-      if (tsiWidget == controlWidgets.end() || mappedTSI.registerCount != tsiWidget->registerCount)
-        return fail("TSI adapter word count differs from its allocated register bank");
+      for(unsigned i=0;i<tsiCount;++i) {
+        auto widgetName=StringAttr::get(&context,"TSIBridgeModule_"+std::to_string(i));
+        auto adapter=goldengate::indexedTSIName("GGTSIMCRFile",i),bank=goldengate::indexedTSIName("GGTSIMMIOBank",i);
+        goldengate::ControlMMIOWidget mappedTSI;
+        if(failed(goldengate::deriveControlMMIOWidget(circuit,widgetName.getValue(),adapter,{bank},mappedTSI,error)))
+          return fail("TSI adapter register registry: "+error);
+        auto widget=llvm::find_if(controlWidgets,[&](const auto &w){return w.name==widgetName.getValue();});
+        if(widget==controlWidgets.end() || mappedTSI.registerCount!=widget->registerCount)
+          return fail("TSI adapter register registry differs from its control allocation");
+      }
       if (failed(mlir::verify(*module))) return fail("TSI MCRFile control produced invalid FIRRTL IR");
       llvm::SmallString<256> tsiControlPath(outputDir), tsiControlAnnotations(outputDir);
       llvm::sys::path::append(tsiControlPath, "post-fame-tsi-control.mlir");
@@ -4283,9 +4655,19 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, tsiBoundAnnotations, error)))
         return fail("TSI binding annotations: " + error);
       llvm::outs() << "Bound CIRCT TSI requests and responses to control slave 3 in " << tsiBoundPath << '\n';
+      }
       // NIC and no-NIC catalogs share the one-tracker BlockDev constructor.
       // Build its queues, control slave and target-cycle scheduler in both.
-      if (failed(goldengate::addBlockDevTokenEngine(circuit, error)))
+      if(hasDMI) {
+        if(failed(goldengate::attachDMIBridgeHosts(circuit,dmiHosts,error)))return fail("DMI channel binding: "+error);
+        if(failed(goldengate::bindDMIBridgeControl(circuit,error)))return fail("DMI control binding: "+error);
+        if(failed(mlir::verify(*module)))return fail("DMI binding produced invalid FIRRTL IR");
+        llvm::outs()<<"Attached "<<dmiCount<<" CIRCT DMI bridge hosts and allocated control routes\n";
+      }
+      for (unsigned device = 0; device < blockDevCount; ++device) {
+      auto blockDevMMIOBank = blockDevMMIOBanks[device];
+      auto widgetName = "BlockDevBridgeModule_" + std::to_string(device);
+      if (failed(goldengate::attachBlockDevTokenEngine(circuit, circuit.getName(), error, device)))
         return fail("BlockDev token engine: " + error);
       if (failed(mlir::verify(*module))) return fail("BlockDev token engine produced invalid FIRRTL IR");
       llvm::SmallString<256> blockDevPath(outputDir), blockDevAnnotations(outputDir);
@@ -4357,14 +4739,14 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, blockDevMMIOAnnotations, error)))
         return fail("BlockDev MMIO bank annotations: " + error);
       llvm::outs() << "Mapped CIRCT BlockDev 26-word MMIO bank in " << blockDevMMIOPath << '\n';
-      if (failed(goldengate::mapBlockDevBridgeControl(circuit, ctrlAddressBits, 12, error)))
+      if (failed(goldengate::mapBlockDevBridgeControl(circuit, ctrlAddressBits, 12, error, device)))
         return fail("BlockDev control transport: " + error);
       goldengate::ControlMMIOWidget mappedBlockDev;
-      if (failed(goldengate::deriveControlMMIOWidget(circuit, "BlockDevBridgeModule_0",
+      if (failed(goldengate::deriveControlMMIOWidget(circuit, widgetName,
               "GGBlockDevMCRFile", {blockDevMMIOBank.getName()}, mappedBlockDev, error)))
         return fail("BlockDev adapter register registry: " + error);
-      auto blockDevWidget = llvm::find_if(controlWidgets, [](const auto &widget) {
-        return widget.name == "BlockDevBridgeModule_0";
+      auto blockDevWidget = llvm::find_if(controlWidgets, [&](const auto &widget) {
+        return widget.name == widgetName;
       });
       if (blockDevWidget == controlWidgets.end() || mappedBlockDev.registerCount != blockDevWidget->registerCount)
         return fail("BlockDev adapter word count differs from its allocated register bank");
@@ -4378,7 +4760,7 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, blockDevControlAnnotations, error)))
         return fail("BlockDev control transport annotations: " + error);
       llvm::outs() << "Mapped CIRCT BlockDev MCRFile transactions in " << blockDevControlPath << '\n';
-      if (failed(goldengate::bindBlockDevBridgeControl(circuit, error)))
+      if (failed(goldengate::bindBlockDevBridgeControl(circuit, error, device)))
         return fail("BlockDev control binding: " + error);
       if (failed(mlir::verify(*module))) return fail("BlockDev control binding produced invalid FIRRTL IR");
       llvm::SmallString<256> blockDevBoundPath(outputDir), blockDevBoundAnnotations(outputDir);
@@ -4389,7 +4771,8 @@ int main(int argc, char **argv) {
       if (blockDevBoundError) return fail("cannot write BlockDev control binding: " + blockDevBoundError.message());
       if (failed(goldengate::emitAllAnnotations(circuit, blockDevBoundAnnotations, error)))
         return fail("BlockDev control binding annotations: " + error);
-      llvm::outs() << "Bound CIRCT BlockDev requests and responses to control slave 0 in " << blockDevBoundPath << '\n';
+      llvm::outs() << "Bound CIRCT BlockDev device " << device
+                   << " to its allocated control region in " << blockDevBoundPath << '\n';
       if (failed(goldengate::addBlockDevWriteLatency(circuit, error)))
         return fail("BlockDev write latency: " + error);
       if (failed(mlir::verify(*module))) return fail("BlockDev write latency produced invalid FIRRTL IR");
@@ -4426,7 +4809,12 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, blockDevResponseSchedulerAnnotations, error)))
         return fail("BlockDev response scheduler annotations: " + error);
       llvm::outs() << "Mapped CIRCT BlockDev response scheduler in " << blockDevResponseSchedulerPath << '\n';
-      if (failed(goldengate::addFASEDTokenEngine(circuit, error)))
+      if (failed(goldengate::isolateBlockDevInstance(circuit, device, blockDevCount, error)) ||
+          failed(mlir::verify(*module)))
+        return fail("BlockDev device isolation: " + error);
+      }
+      if (hasHostMemory) {
+      if (failed(hasDMI?goldengate::attachFASEDTokenEngine(circuit,circuit.getName(),error):goldengate::addFASEDTokenEngine(circuit, error)))
         return fail("FASED token engine: " + error);
       if (failed(mlir::verify(*module))) return fail("FASED token engine produced invalid FIRRTL IR");
       llvm::SmallString<256> fasedTokenPath(outputDir), fasedTokenAnnotations(outputDir);
@@ -4573,7 +4961,7 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, fasedWriteEgressAnnotations, error)))
         return fail("FASED write egress annotations: " + error);
       llvm::outs() << "Mapped CIRCT FASED per-ID write acknowledgements and token readiness in " << fasedWriteEgressPath << '\n';
-      if (fasedDRAM) {
+      if (fasedDRAM || fasedLatencyPipeLLC) {
         if (failed(goldengate::addFASEDFRFCFSBridge(circuit, error)))
           return fail("FASED FRFCFS timing/functional attachment: " + error);
         if (failed(mlir::verify(*module)))
@@ -4631,7 +5019,7 @@ int main(int argc, char **argv) {
         if (fasedReadLatencyError) return fail("cannot write FASED read latency: " + fasedReadLatencyError.message());
         if (failed(goldengate::emitAllAnnotations(circuit, fasedReadLatencyAnnotations, error)))
           return fail("FASED read latency annotations: " + error);
-        llvm::outs() << "Mapped CIRCT FASED ten-entry read latency queue and completion retirement in " << fasedReadLatencyPath << '\n';
+        llvm::outs() << "Mapped CIRCT FASED constructor-sized read latency queues and completion retirement in " << fasedReadLatencyPath << '\n';
         if (failed(goldengate::addFASEDWriteLatency(circuit, error)))
           return fail("FASED write latency: " + error);
         if (failed(mlir::verify(*module))) return fail("FASED write latency produced invalid FIRRTL IR");
@@ -4643,7 +5031,7 @@ int main(int argc, char **argv) {
         if (fasedWriteLatencyError) return fail("cannot write FASED write latency: " + fasedWriteLatencyError.message());
         if (failed(goldengate::emitAllAnnotations(circuit, fasedWriteLatencyAnnotations, error)))
           return fail("FASED write latency annotations: " + error);
-        llvm::outs() << "Mapped CIRCT FASED ten-entry write latency queue and completion boundary in " << fasedWriteLatencyPath << '\n';
+        llvm::outs() << "Mapped CIRCT FASED constructor-sized write latency queues and completion boundary in " << fasedWriteLatencyPath << '\n';
         if (failed(goldengate::addFASEDTimingAWQueue(circuit, error)))
           return fail("FASED timing AW queue: " + error);
         if (failed(mlir::verify(*module))) return fail("FASED timing AW queue produced invalid FIRRTL IR");
@@ -4655,7 +5043,7 @@ int main(int argc, char **argv) {
         if (fasedTimingAWQueueError) return fail("cannot write FASED timing AW queue: " + fasedTimingAWQueueError.message());
         if (failed(goldengate::emitAllAnnotations(circuit, fasedTimingAWQueueAnnotations, error)))
           return fail("FASED timing AW queue annotations: " + error);
-        llvm::outs() << "Mapped CIRCT FASED ten-entry timing AW metadata queue and completion ID binding in " << fasedTimingAWQueuePath << '\n';
+        llvm::outs() << "Mapped CIRCT FASED constructor-sized timing AW metadata queues and completion ID binding in " << fasedTimingAWQueuePath << '\n';
         if (failed(goldengate::addFASEDWritePairing(circuit, error)))
           return fail("FASED write pairing: " + error);
         if (failed(mlir::verify(*module))) return fail("FASED write pairing produced invalid FIRRTL IR");
@@ -4794,16 +5182,19 @@ int main(int argc, char **argv) {
       }
       if (failed(goldengate::mapFASEDBridgeControl(circuit, ctrlAddressBits, 12, error)))
         return fail("FASED MCRFile control: " + error);
-      goldengate::ControlMMIOWidget mappedFASED;
-      if (failed(goldengate::deriveControlMMIOWidget(circuit, "FASEDMemoryTimingModel_0",
-              "GGFASEDMCRFile", fasedRegisterModules, mappedFASED, error)))
-        return fail("FASED adapter register registry: " + error);
-      auto allocatedFASED = llvm::find_if(controlWidgets, [](const auto &widget) {
-        return widget.name == "FASEDMemoryTimingModel_0";
-      });
-      if (allocatedFASED == controlWidgets.end() ||
-          mappedFASED.registerCount != allocatedFASED->registerCount)
-        return fail("FASED adapter and fragment registry word count differs from the allocated widget");
+      for(unsigned index=0;index<goldengate::getFASEDControlModelCount(circuit);++index) {
+        std::vector<std::string> storage;SmallVector<llvm::StringRef> fragments;
+        for(auto name:fasedRegisterModules)storage.push_back(goldengate::indexedFASEDName(name,index));
+        for(auto &name:storage)fragments.push_back(name);
+        auto widgetName="FASEDMemoryTimingModel_"+std::to_string(index);
+        goldengate::ControlMMIOWidget mappedFASED;
+        if(failed(goldengate::deriveControlMMIOWidget(circuit,widgetName,
+            goldengate::indexedFASEDName("GGFASEDMCRFile",index),fragments,mappedFASED,error)))
+          return fail("FASED adapter register registry: "+error);
+        auto allocated=llvm::find_if(controlWidgets,[&](const auto &widget){return widget.name==widgetName;});
+        if(allocated==controlWidgets.end() || mappedFASED.registerCount!=allocated->registerCount)
+          return fail("FASED adapter and fragment registry word count differs from allocated widget");
+      }
       if (failed(mlir::verify(*module))) return fail("FASED MCRFile control produced invalid FIRRTL IR");
       llvm::SmallString<256> fasedControlPath(outputDir), fasedControlAnnotations(outputDir);
       llvm::sys::path::append(fasedControlPath, "post-fame-fased-control.mlir");
@@ -4826,9 +5217,10 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, fasedBoundAnnotations, error)))
         return fail("FASED control binding annotations: " + error);
       llvm::outs() << "Bound CIRCT FASED requests and responses to its catalog-selected control slave in " << fasedBoundPath << '\n';
+      }
       // NIC and no-NIC share the full host-facing control ABI. Bind the
       // dispatcher requests and arbiter responses after all catalog slaves.
-      if (failed(goldengate::bindControlMaster(circuit, error)))
+      if (failed(goldengate::bindControlMaster(circuit, circuit.getName(), error)))
         return fail("host control master binding: " + error);
       if (failed(mlir::verify(*module))) return fail("host control master binding produced invalid FIRRTL IR");
       llvm::SmallString<256> controlMasterPath(outputDir), controlMasterAnnotations(outputDir);
@@ -4842,6 +5234,7 @@ int main(int argc, char **argv) {
       llvm::outs() << "Assembled CIRCT host control master in " << controlMasterPath << '\n';
       // NIC shares FASED's local 35/64/4-bit NASTI-to-AXI adaptation.
       // Keep its streaming ports while assembling the memory master.
+      if (hasHostMemory) {
       if (failed(goldengate::bindFASEDHostMemory(circuit, error)))
         return fail("FASED host memory binding: " + error);
       if (failed(mlir::verify(*module))) return fail("FASED host memory binding produced invalid FIRRTL IR");
@@ -4890,6 +5283,29 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, memoryBufferAnnotations, error)))
         return fail("FASED host memory buffer annotations: " + error);
       llvm::outs() << "Buffered CIRCT FASED host memory with five two-entry queues in " << memoryBufferPath << '\n';
+      unsigned hostModelCount;
+      if(failed(goldengate::getFASEDModelCount(circuit,hostModelCount,error)))
+        return fail("host memory source selection: "+error);
+      bool multipleHostSources=hostModelCount>1||goldengate::getFASEDGeometry(circuit).idBits!=4||hostIDSpace.has_value();
+      if(multipleHostSources||isVCU118||isF1) {
+        goldengate::HostMemoryCrossbarOptions options;
+        options.channels=connectedHostMemoryChannels;
+        options.channelAddressBits=isF1?34:31;
+        options.channelIDBits=isF1?16:6;
+        options.fasedMaxFlightPerID=goldengate::getFASEDGeometry(circuit).idReuse;
+        auto attached=multipleHostSources?goldengate::attachFASEDHostMemoryCrossbar(circuit,error):
+          goldengate::attachHostMemoryCrossbar(circuit,options,error);
+        if(failed(attached))return fail("host memory crossbar: "+error);
+        if(failed(mlir::verify(*module)))return fail("multi-channel host memory crossbar produced invalid FIRRTL IR");
+        llvm::SmallString<256> path(outputDir),annotations(outputDir);
+        llvm::sys::path::append(path,"post-fame-host-memory-crossbar.mlir");
+        llvm::sys::path::append(annotations,"post-fame-host-memory-crossbar-all.json");
+        if(auto ec=emitDebugSnapshot(module->getOperation(),path,emitDebugSnapshots))
+          return fail("cannot write host crossbar: "+ec.message());
+        if(failed(goldengate::emitAllAnnotations(circuit,annotations,error)))
+          return fail("host crossbar annotations: "+error);
+        llvm::outs()<<"Attached CIRCT "<<(isF1?"F1":"VCU118")<<" host crossbar with "<<connectedHostMemoryChannels<<" connected channels in "<<path<<'\n';
+      } else {
       if (failed(goldengate::addHostMemoryWriteArbiter(circuit, error)))
         return fail("host memory write arbiter: " + error);
       if (failed(mlir::verify(*module))) return fail("host memory write arbiter produced invalid FIRRTL IR");
@@ -4962,6 +5378,8 @@ int main(int argc, char **argv) {
       if (failed(goldengate::emitAllAnnotations(circuit, hostPlatformAnnotations, error)))
         return fail("host memory platform annotations: " + error);
       llvm::outs() << "Adapted CIRCT host memory to the sixteen-bit mem_0 ID interface in " << hostPlatformPath << '\n';
+      }
+      }
       if (hasCPUStreams && failed(goldengate::assembleCPUStreamPort(circuit, error)))
         return fail("CPU stream platform port: " + error);
       if (failed(mlir::verify(*module))) return fail("CPU stream platform port produced invalid FIRRTL IR");
@@ -4978,7 +5396,7 @@ int main(int argc, char **argv) {
                    << cpuPlatformPath << '\n';
       if (isF2 && hasCPUStreams && failed(goldengate::enableF2CPUStreamWordReads(circuit, error)))
         return fail("F2 CPU-managed DWORD reads: " + error);
-      if (failed(goldengate::assembleFPGATopShell(circuit, error, isF2)))
+      if (failed(goldengate::assembleFPGATopShell(circuit, error, isF2, ctrlAddressBits)))
         return fail("FPGA top shell: " + error);
       if (failed(mlir::verify(*module))) return fail("FPGA top shell produced invalid FIRRTL IR");
       llvm::SmallString<256> fpgaTopPath(outputDir), fpgaTopAnnotations(outputDir);
@@ -4992,7 +5410,8 @@ int main(int argc, char **argv) {
       llvm::outs() << "Assembled CIRCT FPGATop clock/reset and "
                    << (hasCPUStreams ? "three" : "two") << " AXI4 interfaces in "
                    << fpgaTopPath << '\n';
-      if (failed(goldengate::assembleF1Shim(circuit, error, isF2)))
+      if (failed(goldengate::assembleF1Shim(circuit, error, isF2, preLinkPath,
+                                          postLinkPath, ctrlAddressBits)))
         return fail("platform F1 shim: " + error);
       if (failed(mlir::verify(*module))) return fail("platform F1 shim produced invalid FIRRTL IR");
       // Scala SimulationMapping generates the platform header before AutoILA
@@ -5009,7 +5428,7 @@ int main(int argc, char **argv) {
       if (shimError) return fail("cannot write F1 shim: " + shimError.message());
       if (failed(goldengate::emitAllAnnotations(circuit, shimAnnotations, error)))
         return fail("F1 shim annotations: " + error);
-      llvm::outs() << "Assembled CIRCT " << (isF2 ? "F2" : "U250")
+      llvm::outs() << "Assembled CIRCT " << platformConfig
                    << " F1Shim and accepted control request ID counters in " << shimPath << '\n';
       if (!cpuSinks.empty()) {
         // SimulationMapping derives interface constants from the physical
@@ -5044,7 +5463,7 @@ int main(int argc, char **argv) {
         if (failed(goldengate::emitOutputFiles(circuit, streamDirectory, outputBase, error)))
           return fail("NIC CPU stream header collateral: " + error);
         llvm::outs() << "Emitted CIRCT incoming/outgoing CPU stream descriptors in " << streamDirectory << '\n';
-        if (failed(goldengate::prepareNICHeader(circuit, error)))
+        if (hasNIC && failed(goldengate::prepareNICHeader(circuit, error)))
           return fail("SimpleNIC driver header: " + error);
         llvm::SmallString<256> nicAnnotations(outputDir), nicDirectory(outputDir);
         llvm::sys::path::append(nicAnnotations, "post-fame-nic-header-all.json");
@@ -5090,7 +5509,11 @@ int main(int argc, char **argv) {
         // already completed diagnostic header above.
         circuit->setAttr("rawAnnotations", interfaceAnnotations);
       }
+      } // CPU-managed host, platform and diagnostic header assembly.
       auto prepareDriverHeaders = [&]() -> int {
+        // The Vitis composition validates and publishes drivers before adding
+        // its physical shim; the CPU path retains its established late gate.
+        if (isVitis) return 0;
         if (failed(goldengate::prepareRocketDriverHeaders(circuit, error)))
           return fail("Rocket driver headers: " + error);
         return 0;
@@ -5182,7 +5605,7 @@ int main(int argc, char **argv) {
       llvm::sys::path::append(normalizedRTLPath, outputBase + ".sv");
       unsigned inlinedHostWrappers = 0;
       if (failed(goldengate::normalizeHostHierarchy(
-              *module, normalizedRTLPath, inlinedHostWrappers, error)))
+              *module, normalizedRTLPath, inlinedHostWrappers, error, firPath)))
         return fail("host hierarchy normalization: " + error);
       llvm::SmallString<256> normalizedHierarchyPath(outputDir);
       llvm::sys::path::append(normalizedHierarchyPath, "post-host-hierarchy-normalization.mlir");
@@ -5204,7 +5627,7 @@ int main(int argc, char **argv) {
         }
         // CPU stream geometry was validated before payload lowering. Publish
         // its map with the captured header after restoring the same archive.
-        updated.push_back(ilaPeerMap);
+        if (!isVitis) updated.push_back(ilaPeerMap);
         if (ilaF2StreamProtocol) updated.push_back(ilaF2StreamProtocol);
         circuit->setAttr("rawAnnotations", mlir::ArrayAttr::get(&context, updated));
       }

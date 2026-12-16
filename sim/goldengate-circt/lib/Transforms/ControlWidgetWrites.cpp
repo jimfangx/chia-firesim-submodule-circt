@@ -4,10 +4,13 @@
 // independent AW/W routes and the MCRFile's independent request capture.
 #include "goldengate/ControlRegionGeometry.h"
 #include "goldengate/ControlWidgetWrites.h"
+#include "goldengate/CospikeControl.h"
 #include "goldengate/ControlPortWidth.h"
 #include "goldengate/ControlAddressDecode.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/AutoCounterBridge.h"
 #include "goldengate/AssertionBridge.h"
+#include "goldengate/UARTSerialEngine.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
 #include <map>
@@ -44,6 +47,8 @@ LogicalResult goldengate::bindControlWidgetWrites(CircuitOp circuit,
 LogicalResult goldengate::bindRocketControlWidgetWrites(CircuitOp circuit,
                                                        std::string &error) {
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
+  bool hasMemory;
+  if(failed(getHostMemoryEnabled(circuit,hasMemory,error)))return failure();
   FModuleOp bound, top, decoder;
   std::map<std::string, FModuleOp> modules;
   for (auto m : circuit.getOps<FModuleOp>()) {
@@ -54,12 +59,19 @@ LogicalResult goldengate::bindRocketControlWidgetWrites(CircuitOp circuit,
   }
   auto regions = decoder ? decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions") : ArrayAttr{};
   if (!top || !regions) return reject("Rocket request binding requires an active top and allocation");
+  auto uartRaw = circuit->getAttr("goldengate.uartEnabled");
+  auto uartEnabled = dyn_cast_or_null<BoolAttr>(uartRaw);
+  if (uartRaw && !uartEnabled)
+    return reject("Rocket request UART selection must be Boolean");
   std::set<std::string> allocatedPrints, allocatedTracers;
-  std::set<std::string> allocatedNICs;
+  std::set<std::string> allocatedNICs, allocatedCospikes;
   for (auto attr : regions) {
     auto row = dyn_cast<DictionaryAttr>(attr);
     auto name = row ? row.getAs<StringAttr>("name") : StringAttr{};
     if (!name) return reject("Rocket request allocation lacks a widget identity");
+    if (name.getValue().starts_with("CospikeBridgeModule_") &&
+        !allocatedCospikes.insert(name.getValue().str()).second)
+      return reject("Rocket request allocation duplicates a Cospike endpoint");
     if (name.getValue().starts_with("SimpleNICBridgeModule_")) {
       if (!allocatedNICs.insert(name.getValue().str()).second)
         return reject("Rocket request allocation duplicates a NIC bank");
@@ -90,6 +102,30 @@ LogicalResult goldengate::bindRocketControlWidgetWrites(CircuitOp circuit,
   if (tracers.size() != allocatedTracers.size())
     return reject("Rocket request allocation must identify every instantiated TracerV bank");
   SmallVector<ControlWidgetPort> widgets;
+  unsigned ctcRegions = 0;
+  for (auto attr : regions) {
+    auto row = cast<DictionaryAttr>(attr);
+    if (row.getAs<StringAttr>("name") == "CTCBridgeModule_0")
+      ++ctcRegions;
+  }
+  auto ctc = modules.find("GGCTCMCRFile");
+  if (ctcRegions != (ctc != modules.end() ? 1u : 0u))
+    return reject("Rocket request allocation must identify the CTC bank");
+  if (ctcRegions) {
+    ControlMMIOWidget registry;
+    if (failed(deriveControlMMIOWidget(circuit, "CTCBridgeModule_0",
+            "GGCTCMCRFile", {"GGCTCMMIOBank"}, registry, error)))
+      return failure();
+    widgets.push_back({"CTCBridgeModule_0", "ctc_ctrl"});
+  }
+  SmallVector<CospikeControlEntry> cospikes;
+  if (failed(discoverCospikeControls(circuit, cospikes, error))) return failure();
+  if (cospikes.size() != allocatedCospikes.size()) return reject("Rocket allocation must identify every Cospike endpoint");
+  for (const auto &entry : cospikes) {
+    if (!allocatedCospikes.erase(entry.widgetName.getValue().str()) ||
+        failed(validateCospikeControlInput(circuit, top, entry, error))) return failure();
+    widgets.push_back({entry.widgetName.getValue().str(), entry.portName.getValue().str()});
+  }
   for (unsigned i = 0; i < tracers.size(); ++i) {
     auto suffix = i ? "_" + std::to_string(i) : "";
     auto widget = "TracerVBridgeModule_" + std::to_string(i);
@@ -144,10 +180,34 @@ LogicalResult goldengate::bindRocketControlWidgetWrites(CircuitOp circuit,
       auto row = dyn_cast<DictionaryAttr>(attr);
       return row && row.getAs<StringAttr>("name") == w.widget;
     });
+    if(StringRef(w.widget)=="LoadMemWidget_0"&&!hasMemory) {
+      if(allocated||llvm::any_of(top.getPorts(),[&](const PortInfo &p){return p.name==w.port;}))
+        return reject("disabled host memory retains a LoadMem control port or allocation");
+      continue;
+    }
     if (w.widget == "CPUManagedStreamEngine_0" && !allocated &&
         !modules.count("GGCPUStreamMCRFile")) continue;
+    if (StringRef(w.widget) == "UARTBridgeModule_0") {
+      unsigned count;
+      if (failed(getUARTBridgeCount(circuit, count, error))) return failure();
+      if (!count && (allocated || modules.count("GGUARTMCRFile") || modules.count("GGUARTMMIOBank") ||
+          llvm::any_of(top.getPorts(), [&](const PortInfo &p) { return p.name == w.port; })))
+        return reject("disabled UART retains a control port, bank or allocation");
+      for (unsigned i = 0; i < count; ++i) {
+        if (count > 1 && failed(validateUARTControlRoute(circuit, top, i, count, error))) return failure();
+        widgets.push_back({"UARTBridgeModule_" + std::to_string(i), indexedUARTName("uartBridge_ctrl", i)});
+      }
+      continue;
+    }
     widgets.push_back({w.widget, w.port});
   }
+  bool groundTestAllocated=llvm::any_of(regions,[](Attribute attr){
+    auto row=dyn_cast<DictionaryAttr>(attr);
+    return row&&row.getAs<StringAttr>("name")=="GroundTestBridgeModule_0";
+  });
+  if(groundTestAllocated!=bool(modules.count("GGGroundTestMCRFile")))
+    return reject("GroundTest request binding needs matching bank and allocation");
+  if(groundTestAllocated)widgets.push_back({"GroundTestBridgeModule_0","groundTestBridge_ctrl"});
   if (bound) {
     auto registry = bound->getAttrOfType<ArrayAttr>("goldengate.printHostBindings");
     if (!registry || registry.empty() || registry.size() != allocatedPrints.size())

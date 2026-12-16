@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "FASEDGeometryFixture.h"
 #include "goldengate/FASEDUnifiedTransactionScheduler.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -74,9 +75,10 @@ struct Interpreter {
 };
 
 struct Request {uint64_t id,len,isWrite,addr;};
-void behavior(MLIRContext &ctx,unsigned capacity,llvm::StringRef output) {
+void behavior(MLIRContext &ctx,unsigned capacity,llvm::StringRef output,unsigned addrBits=35) {
   auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
   auto circuit=*root->getOps<CircuitOp>().begin();auto top=*circuit.getOps<FModuleOp>().begin();
+  setFASEDTestAddressWidth(circuit,addrBits);
   auto before=print(top);FModuleOp helper;std::string error;
   require(succeeded(goldengate::materializeFASEDUnifiedTransactionScheduler(circuit,capacity,helper,error)),error);
   require(succeeded(verify(*root)),"invalid unified scheduler IR");
@@ -97,8 +99,8 @@ void behavior(MLIRContext &ctx,unsigned capacity,llvm::StringRef output) {
                     uint64_t pendingW,
                     uint64_t pendingAW) {
     sim.memo.clear();
-    Request read{rng() % 16, rng() % 256, 0, rng() & ((1ULL << 35) - 1)},
-        write{rng() % 16, rng() % 256, 1, rng() & ((1ULL << 35) - 1)};
+    Request read{rng() % 16, rng() % 256, 0, rng() & ((1ULL << addrBits) - 1)},
+        write{rng() % 16, rng() % 256, 1, rng() & ((1ULL << addrBits) - 1)};
     sim.inputs={{"reset",reset},{"targetFire",fire},{"arValid",ar},{"arId",read.id},{"arLen",read.len},{"arAddr",read.addr},
       {"awValid",aw},{"awId",write.id},{"awLen",write.len},{"awAddr",write.addr},{"wValid",w},{"wLast",last},{"pendingWReq",pendingW},{"pendingAWReq",pendingAW},{"nextReady",ready}};
     // Independent two-way round-robin reference: after a successful grant,
@@ -196,7 +198,8 @@ int main(int argc,char **argv){try{
   if (argc == 3)
     behavior(ctx, std::stoul(argv[1]), argv[2]);
   else
-    for (unsigned capacity : {10u, 16u, 20u, 32u})
-      behavior(ctx, capacity, "");
+    for (unsigned addrBits : {32u, 33u, 35u, 40u})
+      for (unsigned capacity : {10u, 16u, 20u, 32u})
+        behavior(ctx, capacity, "",addrBits);
   return 0;
 }catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}}

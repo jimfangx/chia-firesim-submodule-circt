@@ -1,16 +1,20 @@
 // See LICENSE for license details.
 // TSIBridge.scala: inBuf/outBuf Queue(UInt(32.W), 16), flow=false, pipe=false.
 #include "goldengate/TSIWordQueues.h"
+#include "goldengate/TSITokenEngine.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addTSIWordQueues(CircuitOp circuit, std::string &error) {
-  constexpr llvm::StringLiteral queueName = "GGTSIWordQueue16";
-  constexpr llvm::StringLiteral wrapperName = "GGTSIWordQueuesWrapper";
+static LogicalResult addTSIWordQueuesOne(CircuitOp circuit, unsigned index, unsigned count,
+    bool validateOnly, std::string &error) {
+  using namespace goldengate;
+  auto queueStorage=indexedTSIName("GGTSIWordQueue16",index);
+  auto wrapperStorage=index+1==count?std::string("GGTSIWordQueuesWrapper"):"GGTSIWordQueuesWrapper_"+std::to_string(index);
+  llvm::StringRef queueName=queueStorage, wrapperName=wrapperStorage;
   auto reject = [&](llvm::StringRef reason) { error = reason.str(); return failure(); };
-  if (circuit.getName() != "GGTSITokenWrapper")
+  if (circuit.getName() != (validateOnly || index==0?std::string("GGTSITokenWrapper"):"GGTSIWordQueuesWrapper_"+std::to_string(index-1)))
     return reject("TSI word queues require the active TSI token wrapper");
   FModuleOp inner;
   for (auto &op : circuit.getBodyBlock()->getOperations()) {
@@ -33,17 +37,18 @@ LogicalResult goldengate::addTSIWordQueues(CircuitOp circuit, std::string &error
     return std::nullopt;
   };
   auto clock = port("hostClock", ClockType::get(context), Direction::In);
-  auto input = port("tsi_in_deq", token, Direction::In);
-  auto output = port("tsi_out_enq", token, Direction::Out);
-  auto reset = port("tsi_queue_reset", bit, Direction::Out);
+  auto input = port(indexedTSIName("tsi_in_deq",index), token, Direction::In);
+  auto output = port(indexedTSIName("tsi_out_enq",index), token, Direction::Out);
+  auto reset = port(indexedTSIName("tsi_queue_reset",index), bit, Direction::Out);
   if (!clock || !input || !output || !reset)
     return reject("TSI word queues need hostClock, input/output Decoupled words and queue reset");
   for (auto p : inner.getPorts())
-    if (p.name == "tsi_in_enq" || p.name == "tsi_out_deq")
+    if (p.name == indexedTSIName("tsi_in_enq",index) || p.name == indexedTSIName("tsi_out_deq",index))
       return reject("TSI host queue boundary already exists");
   bool used = false;
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("TSI word queues need an uninstantiated top");
+  if(validateOnly) return success();
 
   // Create hardware only after all boundary invariants have been checked.
   Location loc = circuit.getLoc();
@@ -99,9 +104,9 @@ LogicalResult goldengate::addTSIWordQueues(CircuitOp circuit, std::string &error
       copied.push_back(i); ports.push_back(p);
     }
   unsigned hostInput = ports.size();
-  ports.push_back({b.getStringAttr("tsi_in_enq"), token, Direction::In});
+  ports.push_back({b.getStringAttr(indexedTSIName("tsi_in_enq",index)), token, Direction::In});
   unsigned hostOutput = ports.size();
-  ports.push_back({b.getStringAttr("tsi_out_deq"), token, Direction::Out});
+  ports.push_back({b.getStringAttr(indexedTSIName("tsi_out_deq",index)), token, Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -149,5 +154,13 @@ LogicalResult goldengate::addTSIWordQueues(CircuitOp circuit, std::string &error
   };
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::addTSIWordQueues(CircuitOp circuit, std::string &error) {
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI word queues require an enabled bridge";return failure();}
+  for(unsigned i=0;i<count;++i)if(failed(addTSIWordQueuesOne(circuit,i,count,true,error)))return failure();
+  for(unsigned i=0;i<count;++i)if(failed(addTSIWordQueuesOne(circuit,i,count,false,error)))return failure();
   return success();
 }

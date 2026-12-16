@@ -14,8 +14,13 @@
 // These bindings add no state and preserve host clock/reset and tracker wiring.
 #include "goldengate/ControlRegionGeometry.h"
 #include "goldengate/SimulationMasterControl.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/TSITokenEngine.h"
+#include "goldengate/DMIBridge.h"
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "goldengate/ControlPortWidth.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include <functional>
 #include <map>
 #include <set>
@@ -27,7 +32,7 @@ struct WidgetBinding {
   llvm::StringRef inputName, wrapperName, controlPort, catalogName, slaveAttr;
 };
 LogicalResult bindWidgetControl(CircuitOp circuit, const WidgetBinding &spec,
-                                std::string &error) {
+                                std::string &error, bool validateOnly=false) {
   auto wrapperName = spec.wrapperName;
   auto reject = [&](llvm::StringRef s) { error = spec.catalogName.str()+": "+s.str(); return failure(); };
   if (circuit.getName() != spec.inputName)
@@ -136,6 +141,7 @@ LogicalResult bindWidgetControl(CircuitOp circuit, const WidgetBinding &spec,
       if (!required(prefix+"_bits_"+f.name,uint(f.width),Direction::In))
         return reject("widget binding is missing a response field");
   }
+  if(validateOnly)return success();
   // Every check above precedes mutation, including shared metadata validation.
   SmallVector<PortInfo> ports;
   for (auto p : inner.getPorts()) if (!consumed.count(p.name.getValue().str())) {
@@ -184,7 +190,7 @@ LogicalResult bindWidgetControl(CircuitOp circuit, const WidgetBinding &spec,
       return b.getStringAttr(np+suffix);
     }
     if (auto xs = dyn_cast<ArrayAttr>(a)) { SmallVector<Attribute> out; for (auto x : xs) out.push_back(retarget(x)); return b.getArrayAttr(out); }
-    if (auto xs = dyn_cast<DictionaryAttr>(a)) { NamedAttrList out; for (auto x : xs) out.set(x.getName(),retarget(x.getValue())); return out.getDictionary(ctx); }
+    if (auto xs = dyn_cast<DictionaryAttr>(a)) { NamedAttrList out; for (auto x : xs) out.set(x.getName(),goldengate::isRetainedAnnotationLiteral(x.getName().getValue())?x.getValue():retarget(x.getValue())); return out.getDictionary(ctx); }
     return a;
   };
   circuit->setAttr("rawAnnotations",retarget(raw)); circuit.setNameAttr(b.getStringAttr(wrapperName));
@@ -203,9 +209,34 @@ LogicalResult goldengate::bindSimulationMasterControl(CircuitOp circuit,
 
 LogicalResult goldengate::bindTSIBridgeControl(CircuitOp circuit,
                                               std::string &error) {
-  return bindWidgetControl(circuit,
-      {"GGTSIBridgeControlWrapper", "GGTSIBridgeBoundWrapper",
-       "tsiBridge_ctrl", "TSIBridgeModule_0", "goldengate.tsiSlave"}, error);
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI binding requires an enabled bridge";return failure();}
+  if(circuit.getName()!="GGTSIBridgeControlWrapper"){error="TSI binding requires its MCRFile wrapper";return failure();}
+  FModuleOp top;for(auto m:circuit.getOps<FModuleOp>())if(m.getName()==circuit.getName())top=m;
+  struct Plan {std::string wrapper,port,catalog;};SmallVector<Plan> plans;
+  for(unsigned i=0;i<count;++i) {
+    if(count>1 && failed(validateTSIControlRoute(circuit,top,i,count,error)))return failure();
+    plans.push_back({i+1==count?std::string("GGTSIBridgeBoundWrapper"):"GGTSIBridgeBoundWrapper_"+std::to_string(i),
+      indexedTSIName("tsiBridge_ctrl",i),"TSIBridgeModule_"+std::to_string(i)});
+  }
+  for(auto &p:plans)if(failed(bindWidgetControl(circuit,{circuit.getName(),p.wrapper,p.port,p.catalog,"goldengate.tsiSlave"},error,true)))return failure();
+  for(auto &p:plans)if(failed(bindWidgetControl(circuit,{circuit.getName(),p.wrapper,p.port,p.catalog,"goldengate.tsiSlave"},error)))return failure();
+  return success();
+}
+
+LogicalResult goldengate::bindDMIBridgeControl(CircuitOp circuit,std::string &error) {
+  unsigned count;if(failed(getDMIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="DMI binding requires retained constructors";return failure();}
+  struct Plan {std::string wrapper,port,widget;};SmallVector<Plan> plans;
+  for(unsigned i=0;i<count;++i)plans.push_back({indexedDMIName("GGDMIBridgeBoundWrapper",i),
+    indexedDMIName("dmiBridge_ctrl",i),"DMIBridgeModule_"+std::to_string(i)});
+  for(auto &p:plans)if(failed(bindWidgetControl(circuit,{circuit.getName(),p.wrapper,p.port,p.widget,"goldengate.dmiSlave"},error,true)))return failure();
+  for(auto &p:plans) {
+    auto source=circuit.getNameAttr();
+    if(failed(bindWidgetControl(circuit,{circuit.getName(),p.wrapper,p.port,p.widget,"goldengate.dmiSlave"},error)))return failure();
+    for(auto module:circuit.getOps<FModuleOp>())if(module.getName()==p.wrapper)module->setAttr("goldengate.dmiControlSource",source);
+  }
+  return success();
 }
 
 // Requires: uninstantiated GGBlockDevBridgeControlWrapper, exact Nasti and
@@ -218,10 +249,10 @@ LogicalResult goldengate::bindTSIBridgeControl(CircuitOp circuit,
 // metadata and existing tracker retirement through arbiter ready signals.
 // Output: internally bound catalog-selected slave; other boundaries stay explicit.
 LogicalResult goldengate::bindBlockDevBridgeControl(CircuitOp circuit,
-                                                  std::string &error) {
+                                                  std::string &error, unsigned index) {
   return bindWidgetControl(circuit,
       {"GGBlockDevBridgeControlWrapper", "GGBlockDevBridgeBoundWrapper",
-       "blockdevBridge_ctrl", "BlockDevBridgeModule_0", "goldengate.blockdevSlave"}, error);
+       "blockdevBridge_ctrl", "BlockDevBridgeModule_" + std::to_string(index), "goldengate.blockdevSlave"}, error);
 }
 
 // Requires: uninstantiated GGFASEDBridgeControlWrapper, exact Nasti and
@@ -233,11 +264,13 @@ LogicalResult goldengate::bindBlockDevBridgeControl(CircuitOp circuit,
 // Analyses required: none. Preserves: inner timing state, host clocks/reset,
 // channels, constructor metadata and tracker retirement on accepted responses.
 // Output: internally bound catalog-selected slave; other boundaries stay explicit.
-LogicalResult goldengate::bindFASEDBridgeControl(CircuitOp circuit,
-                                               std::string &error) {
-  return bindWidgetControl(circuit,
-      {"GGFASEDBridgeControlWrapper", "GGFASEDBridgeBoundWrapper",
-       "fasedBridge_ctrl", "FASEDMemoryTimingModel_0", "goldengate.fasedSlave"}, error);
+LogicalResult goldengate::bindFASEDBridgeControl(CircuitOp circuit,std::string &error) {
+ return runFASEDModelStage(circuit,error,[&](CircuitOp c,unsigned index,unsigned count,bool selected,bool validateOnly,std::string &e){
+  FASEDModelStage stage(index,count,selected,validateOnly,"FASEDBridgeControlWrapper","FASEDBridgeBoundWrapper");
+  if(!stage.accepts(c)){e="FASED control binding needs its MCRFile wrapper";return failure();}
+  auto port=stage.name("fasedBridge_ctrl"),catalog="FASEDMemoryTimingModel_"+std::to_string(index),attr=indexedFASEDName("goldengate.fasedSlave",index);
+  return bindWidgetControl(c,{c.getName(),stage.wrapper,port,catalog,attr},e,validateOnly);
+ },true);
 }
 
 // Requires: an uninstantiated completed binding stage and matching platform master
@@ -260,7 +293,11 @@ LogicalResult goldengate::bindControlMaster(CircuitOp circuit,
                                           std::string &error) {
   constexpr llvm::StringLiteral wrapperName="GGControlMasterWrapper";
   auto reject=[&](llvm::StringRef s){error=s.str();return failure();};
-  if(inputName != "GGFASEDBridgeBoundWrapper" &&
+  bool hasMemory;
+  if(failed(getHostMemoryEnabled(circuit,hasMemory,error)))return failure();
+  bool memoryless=!hasMemory&&(inputName=="GGBlockDevResponseSchedulerWrapper"||
+      inputName=="GGTSIBridgeBoundWrapper"||inputName=="GGSimulationMasterBoundWrapper");
+  if(!memoryless && inputName != "GGFASEDBridgeBoundWrapper" &&
      inputName != "GGControlWriteTrackerWrapper")
     return reject("control master requires a supported completed binding stage");
   if(circuit.getName()!=inputName)
@@ -361,7 +398,7 @@ LogicalResult goldengate::bindControlMaster(CircuitOp circuit,
       return b.getStringAttr(np+suffix);
     }
     if(auto xs=dyn_cast<ArrayAttr>(a)){SmallVector<Attribute> out;for(auto x:xs)out.push_back(retarget(x));return b.getArrayAttr(out);}
-    if(auto xs=dyn_cast<DictionaryAttr>(a)){NamedAttrList out;for(auto x:xs)out.set(x.getName(),retarget(x.getValue()));return out.getDictionary(ctx);}
+    if(auto xs=dyn_cast<DictionaryAttr>(a)){NamedAttrList out;for(auto x:xs)out.set(x.getName(),goldengate::isRetainedAnnotationLiteral(x.getName().getValue())?x.getValue():retarget(x.getValue()));return out.getDictionary(ctx);}
     return a;
   };
   circuit->setAttr("rawAnnotations",retarget(raw));circuit.setNameAttr(b.getStringAttr(wrapperName));return success();

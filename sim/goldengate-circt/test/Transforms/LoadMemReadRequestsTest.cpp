@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "HostMemoryGeometryFixture.h"
 #include "goldengate/LoadMemWriter.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/Builders.h"
@@ -34,16 +35,17 @@ struct Interpreter {
     if (auto f = v.getDefiningOp<SubindexOp>()) return key(f.getInput()) + "[" + std::to_string(f.getIndex()) + "]";
     return std::to_string(reinterpret_cast<uintptr_t>(v.getAsOpaquePointer()));
   }
-  Interpreter(FModuleOp m) : module(m) {
+  Interpreter(FModuleOp m,unsigned hostBits=34) : module(m) {
+    for(auto &word:memory)word&=(uint64_t(1)<<hostBits)-1;
     for (auto c : m.getOps<StrictConnectOp>())
       require(drivers.emplace(key(c.getDest()), c.getSrc()).second, "multiple drivers");
     ram=*m.getOps<MemOp>().begin();
-    require(ram.getDepth()==2 && ram.getDataType()==UIntType::get(m.getContext(),34,false) &&
+    require(ram.getDepth()==2 && ram.getDataType()==UIntType::get(m.getContext(),hostBits,false) &&
         ram.getReadLatency()==0 && ram.getWriteLatency()==1 && ram.getRuw()==RUWAttr::Undefined &&
         ram.getNumResults()==2 && ram.getPortKind(size_t(0))==MemOp::PortKind::Read &&
         ram.getPortKind(size_t(1))==MemOp::PortKind::Write,"wrong queue RAM geometry");
     unsigned regular=0,reset=0;
-    for(auto v:m.getOps<RegOp>()){++regular;state[v.getResult()]=3;require(v.getName()=="R_ADDRESS_H" && v.getResult().getType()==UIntType::get(m.getContext(),2,false),"wrong high address register");}
+    for(auto v:m.getOps<RegOp>()){++regular;state[v.getResult()]=3&((1u<<(hostBits>32?hostBits-32:0))-1);require(v.getName()=="R_ADDRESS_H" && v.getResult().getType()==UIntType::get(m.getContext(),(hostBits>32?hostBits-32:0),false),"wrong high address register");}
     for(auto v:m.getOps<RegResetOp>()){++reset;state[v.getResult()]=0;require(v.getResult().getType()==UIntType::get(m.getContext(),1,false),"wrong control width");}
     require(regular==1 && reset==3,"wrong reset policy");
   }
@@ -64,6 +66,7 @@ struct Interpreter {
     else if (isa_and_nonnull<XorPrimOp>(op)) n = eval(op->getOperand(0)) ^ eval(op->getOperand(1));
     else if (isa_and_nonnull<NotPrimOp>(op)) n = !eval(op->getOperand(0));
     else if (isa_and_nonnull<CatPrimOp>(op)) n = (eval(op->getOperand(0)) << cast<UIntType>(op->getOperand(1).getType()).getWidthOrSentinel()) | eval(op->getOperand(1));
+    else if (auto tail = dyn_cast_or_null<TailPrimOp>(op)) { require(tail.getAmount()==32,"unexpected tail width"); n=0; }
     else if (isa_and_nonnull<PadPrimOp>(op)) n = eval(op->getOperand(0));
     else if (isa_and_nonnull<MuxPrimOp>(op)) n = eval(op->getOperand(eval(op->getOperand(0)) ? 1 : 2));
     else if (auto bits = dyn_cast_or_null<BitsPrimOp>(op))
@@ -98,11 +101,11 @@ OwningOpRef<ModuleOp> fixture(MLIRContext &context) {
     b.getNamedAttr("class",b.getStringAttr("test.Annotation")),
     b.getNamedAttr("target",b.getStringAttr("~GGLoadMemWriteDataWrapper|GGLoadMemWriteDataWrapper>other"))})}));return root;
 }
-void behavior(MLIRContext &context) {
-  auto root=fixture(context);auto c=*root->getOps<CircuitOp>().begin();std::string error;
+void behavior(MLIRContext &context,unsigned hostBits=34) {
+  auto root=fixture(context);setHostMemoryTestBits(root,hostBits);auto c=*root->getOps<CircuitOp>().begin();std::string error;
   require(succeeded(goldengate::addLoadMemReadRequests(c,error)),error);require(succeeded(verify(*root)),"invalid read request IR");
-  Interpreter sim(named(c,"GGLoadMemReadRequests"));std::deque<uint32_t> addresses;std::mt19937 random(172);
-  unsigned high=3,cycles=0,pushes=0,pops=0,resetWrites=0,fullBlocks=0,emptyBlocks=0,highResetWrites=0;
+  Interpreter sim(named(c,"GGLoadMemReadRequests"),hostBits);std::deque<uint64_t> addresses;std::mt19937 random(172);
+  unsigned high=3&((1u<<(hostBits>32?hostBits-32:0))-1),cycles=0,pushes=0,pops=0,resetWrites=0,fullBlocks=0,emptyBlocks=0,highResetWrites=0;
   auto cycle=[&](bool reset,bool valid,bool ready,bool highValid) {
     ++cycles;sim.memo.clear();uint32_t low=random(),hi=random();
     for(auto [i,n]:std::map<unsigned,uint64_t>{{1,reset},{3,highValid},{4,hi},{8,valid},{9,low},{12,0},{13,ready}}) sim.memo[sim.key(sim.arg(i))]=n;
@@ -112,9 +115,10 @@ void behavior(MLIRContext &context) {
         sim.eval(sim.arg(10))==0 && sim.eval(sim.arg(11))==0,"read address permissions/readback differ");
     if(canPop)require(sim.eval(sim.arg(15))==addresses.front(),"read address packing/order differs");
     auto before=sim.memory;unsigned pos=sim.outputMemory(1,"addr");bool push=canPush&&valid,pop=canPop&&ready;
-    if(pop)addresses.pop_front();if(push)addresses.push_back(low);if(reset)addresses.clear();if(highValid)high=hi&3;
+    uint64_t captured=(uint64_t(high)<<32)|(low&((uint64_t(1)<<std::min(hostBits,32u))-1));
+    if(pop)addresses.pop_front();if(push)addresses.push_back(captured);if(reset)addresses.clear();if(highValid)high=hi&((1u<<(hostBits>32?hostBits-32:0))-1);
     sim.edge();sim.memo.clear();
-    for(unsigned i=0;i<2;++i)require(sim.memory[i]==(push&&i==pos ? low:before[i]),"reset-time RAM write differs");
+    for(unsigned i=0;i<2;++i)require(sim.memory[i]==(push&&i==pos ? captured:before[i]),"reset-time RAM write differs");
     require(sim.eval(sim.arg(6))==high,"high address reset/capture differs");
     pushes+=push;pops+=pop;resetWrites+=reset&&push;highResetWrites+=reset&&highValid;
     fullBlocks+=!canPush&&valid&&ready;emptyBlocks+=!canPop&&valid&&ready;
@@ -160,4 +164,19 @@ void rejection(MLIRContext &context) {
   }
 }
 }
-int main(){try{MLIRContext context;context.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();behavior(context);mapping(context);rejection(context);llvm::outs()<<"Read queue, high truncation/readback, reset writes, decoded mapping and ten atomic rejections passed\n";return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<'\n';return 1;}}
+int main(int argc,char **argv){try{MLIRContext context;context.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();for(unsigned bits:{30u,31u,32u,33u,34u,35u,36u})behavior(context,bits);
+    if(argc>1) {
+      require(argc<=3,"usage: test [helper.mlir [host-bits]]");
+      unsigned bits=argc==3?std::stoul(argv[2]):32;
+      auto root=fixture(context);setHostMemoryTestBits(root,bits);
+      auto c=*root->getOps<CircuitOp>().begin();std::string error;
+      require(succeeded(goldengate::addLoadMemReadRequests(c,error))&&succeeded(verify(*root)),error);
+      auto projected=ModuleOp::create(c.getLoc());OpBuilder b(&context);
+      b.setInsertionPointToStart(projected.getBody());
+      auto circuit=b.create<CircuitOp>(c.getLoc(),b.getStringAttr("GGLoadMemReadRequests"));
+      circuit.getBodyBlock()->push_back(named(c,"GGLoadMemReadRequests")->clone());
+      require(succeeded(verify(projected)),"projected helper is invalid");
+      std::error_code ec;llvm::raw_fd_ostream out(argv[1],ec);require(!ec,"cannot write helper");
+      projected.print(out);out<<'\n';projected.erase();
+    }
+mapping(context);rejection(context);llvm::outs()<<"Read queue, high truncation/readback, reset writes, decoded mapping and ten atomic rejections passed\n";return 0;}catch(const std::exception &e){llvm::errs()<<e.what()<<'\n';return 1;}}

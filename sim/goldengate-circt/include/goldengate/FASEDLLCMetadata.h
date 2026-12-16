@@ -21,5 +21,9 @@ namespace goldengate {
 mlir::LogicalResult materializeFASEDLLCMetadata(
     circt::firrtl::CircuitOp circuit, circt::firrtl::FModuleOp &result,
     std::string &error);
+// Explicit set depth is used by independent banks; the legacy entry retains4096 sets.
+mlir::LogicalResult materializeFASEDLLCMetadata(
+    circt::firrtl::CircuitOp circuit, circt::firrtl::FModuleOp &result,
+    std::string &error, unsigned sets);
 }
 #endif

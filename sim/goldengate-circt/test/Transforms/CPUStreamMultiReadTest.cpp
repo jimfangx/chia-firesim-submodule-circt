@@ -182,6 +182,14 @@ void reject(MLIRContext &ctx, ArrayRef<Spec> sources, std::function<void(Circuit
   require(failed(goldengate::addCPUStreamRead(c, sources, error)) && !error.empty() && dump(*root) == before, "bad source list accepted or rejected with mutation");
 }
 void invalid(MLIRContext &ctx) {
+  for (int64_t width : {-1, 0, 1, 7, 8, 12, 16, 32, 64, 127, 129, 513, 1024})
+    reject(ctx, specs, [=](CircuitOp c) {
+      c->setAttr("goldengate.cpuManagedDataBits", IntegerAttr::get(
+          IntegerType::get(c.getContext(), 64), width));
+    });
+  reject(ctx, specs, [](CircuitOp c) {
+    c->setAttr("goldengate.cpuManagedDataBits", StringAttr::get(c.getContext(), "128"));
+  });
   reject(ctx, {});
   for (SmallVector<Spec> sources : {SmallVector<Spec>{{"", "sourceA", 1}}, {{"a", "", 1}}, {{"a", "missing", 1}},
       {{"a", "sourceA", 0}}, {{"a", "sourceA", ~0U}}, {{"a", "sourceA", 1U << 25}},
@@ -207,8 +215,16 @@ int main(int argc, char **argv) {
   try {
     MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>(); auto root = fixture(ctx);
     auto c = *root->getOps<CircuitOp>().begin(); std::string error;
-    require(succeeded(goldengate::addCPUStreamRead(c, specs, error)), error); require(succeeded(verify(*root)), "generated multistream IR invalid");
-    mapping(c); behavior(c);
+    bool narrowFixture = argc == 4 && StringRef(argv[1]) == "--narrow-fixture";
+    if (narrowFixture) {
+      unsigned width;
+      require(!StringRef(argv[3]).getAsInteger(10, width), "bad CPU data width");
+      c->setAttr("goldengate.cpuManagedDataBits", IntegerAttr::get(IntegerType::get(&ctx, 64), width));
+      c->setAttr("goldengate.cpuManagedIDBits", IntegerAttr::get(IntegerType::get(&ctx, 64), 4));
+    }
+    SmallVector<Spec> narrowSpecs{{"source0", "sourceB", 3}, {"source1", "sourceA", 5}};
+    require(succeeded(goldengate::addCPUStreamRead(c, narrowFixture ? narrowSpecs : specs, error)), error); require(succeeded(verify(*root)), "generated multistream IR invalid");
+    if (!narrowFixture) { mapping(c); behavior(c); }
     if (argc > 1) {
       // Reachable helper-only IR permits direct RTL comparison without any
       // synthetic fixture annotation or source producer behavior in the way.
@@ -216,8 +232,9 @@ int main(int argc, char **argv) {
       b.setInsertionPointToEnd(projected->getBody()); auto circuit = b.create<CircuitOp>(c.getLoc(), b.getStringAttr("GGCPUStreamRead"));
       b.setInsertionPointToEnd(circuit.getBodyBlock()); IRMapping map; b.clone(*named(c, "GGCPUStreamRead"), map);
       require(succeeded(verify(*projected)), "projected helper IR invalid");
-      std::error_code ec; llvm::raw_fd_ostream out(argv[1], ec); require(!ec, "cannot write fixture"); projected->print(out); out << '\n';
+      std::error_code ec; llvm::raw_fd_ostream out(argv[narrowFixture ? 2 : 1], ec); require(!ec, "cannot write fixture"); projected->print(out); out << '\n';
     }
+    if (narrowFixture) return 0;
     auto before = dump(*root); require(failed(goldengate::addCPUStreamRead(c, specs, error)) && dump(*root) == before, "repeated API call mutated circuit");
     auto single = fixture(ctx); auto one = *single->getOps<CircuitOp>().begin();
     require(succeeded(goldengate::addCPUStreamRead(one, {{"single", "sourceA", 1}}, error)), error);
@@ -232,7 +249,7 @@ int main(int argc, char **argv) {
       require(named(v, "GGCPUStreamRead")->getAttrOfType<IntegerAttr>("goldengate.streamAddressSpaceBits").getInt() == bits,
           "max depth window ceilLog2 rounded incorrectly");
     }
-    invalid(ctx); llvm::outs() << "PASS ordered source windows, global counters, live payloads, 27 atomic rejects and repeated call\n";
+    invalid(ctx); llvm::outs() << "PASS ordered source windows, global counters, live payloads, 41 atomic rejects and repeated call\n";
   } catch (const std::exception &e) { llvm::errs() << e.what() << '\n'; return 1; }
   return 0;
 }

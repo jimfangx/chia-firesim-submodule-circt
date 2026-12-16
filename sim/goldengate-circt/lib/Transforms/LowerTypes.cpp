@@ -1,5 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/LowerTypes.h"
+#include "goldengate/SignalWiring.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/TargetUtils.h"
 #include "goldengate/HierarchicalTargets.h"
@@ -666,6 +667,12 @@ LogicalResult goldengate::lowerTypesWithRetainedTargets(
   passes.nest<CircuitOp>().addNestedPass<FModuleOp>(createLowerCHIRRTLPass());
   passes.addNestedPass<CircuitOp>(createInferWidthsPass());
   passes.addNestedPass<CircuitOp>(createInferResetsPass());
+  // Match firtool's standard pipeline: const is an elaboration qualifier.
+  // LowerTypes scalarizes a const aggregate declaration to ordinary leaves,
+  // but retains const literal types, producing invalid strictconnects unless
+  // the qualifier is dropped first. The native pass also removes constcasts
+  // consistently across declarations, instance ports and nested aggregates.
+  passes.addNestedPass<CircuitOp>(createDropConstPass());
   if (failed(passes.run(module))) {
     error = "CIRCT LowerTypes input inference failed";
     return failure();
@@ -834,8 +841,160 @@ LogicalResult goldengate::lowerTypesWithRetainedTargets(
   return success();
 }
 
+LogicalResult goldengate::lowerSourceSinkWiring(
+    ModuleOp module, CircuitOp circuit, std::string &error) {
+  auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
+  if (!raw) {
+    error = "source/sink wiring needs retained annotations";
+    return failure();
+  }
+  SmallVector<Attribute> wiring, retained;
+  std::set<std::string> pins;
+  for (auto attr : raw) {
+    auto row = dyn_cast<DictionaryAttr>(attr);
+    auto cls = row ? row.getAs<StringAttr>("class") : StringAttr{};
+    if (!cls || (cls != "firrtl.passes.wiring.SourceAnnotation" &&
+                 cls != "firrtl.passes.wiring.SinkAnnotation")) {
+      retained.push_back(attr);
+      continue;
+    }
+    auto pin = row.getAs<StringAttr>("pin");
+    auto target = row.getAs<StringAttr>("target");
+    if (!pin || pin.getValue().empty() || !target || target.getValue().empty()) {
+      error = "source/sink wiring requires nonempty pin and target strings";
+      return failure();
+    }
+    pins.insert(pin.getValue().str());
+    // Legacy ComponentName spelling has no hierarchy tokens. Canonicalize
+    // only schema targets; arbitrary annotation strings remain untouched.
+    auto text = target.getValue();
+    if (!text.starts_with("~")) {
+      auto first = text.split('.'); auto second = first.second.split('.');
+      if (first.first != circuit.getName() || second.first.empty() || second.second.empty()) {
+        error = "malformed legacy source/sink target"; return failure();
+      }
+      NamedAttrList fields(row);
+      fields.set("target", StringAttr::get(module.getContext(), "~" + first.first.str() + "|" + second.first.str() + ">" + second.second.str()));
+      attr = fields.getDictionary(module.getContext());
+    }
+    wiring.push_back(attr);
+  }
+  if (wiring.empty()) return success();
+
+  // Annotation lowering mutates module interfaces while resolving hierarchy.
+  // Stage it independently, so a malformed net cannot leave earlier nets
+  // connected or consume metadata in the caller's circuit.
+  OwningOpRef<ModuleOp> staged = ModuleOp::create(module.getLoc());
+  auto next = cast<CircuitOp>(circuit->clone());
+  staged->getBody()->push_back(next);
+  // Route only the ancestry of actual wiring endpoints. FIRRTL instance
+  // declarations are unconditional even when nested under a when; retain
+  // their conditional input connects and explicitly preserve their otherwise
+  // unspecified input values when moving the declaration to module scope.
+  llvm::DenseSet<Operation *> routed;
+  {
+    circt::igraph::InstanceGraph graph(next);
+    SmallVector<circt::igraph::InstanceGraphNode *> pending;
+    for (auto attr : wiring) {
+      auto text = cast<DictionaryAttr>(attr).getAs<StringAttr>("target").getValue();
+      auto owner = text.split('|').second.split('>').first;
+      if (owner.contains('/')) owner = owner.rsplit('/').second.split(':').second;
+      auto *node = graph.lookup(StringAttr::get(module.getContext(), owner));
+      if (node) pending.push_back(node);
+    }
+    while (!pending.empty()) {
+      auto *node = pending.pop_back_val();
+      if (!routed.insert(node->getModule().getOperation()).second) continue;
+      for (auto *use : node->uses()) {
+        auto instance = use->getInstance<InstanceOp>();
+        auto parent = instance ? instance->getParentOfType<FModuleOp>() : FModuleOp();
+        if (parent) pending.push_back(graph.lookup(parent));
+      }
+    }
+  }
+  next.walk([&](FModuleOp owner) {
+    SmallVector<InstanceOp> nested;
+    owner.walk([&](InstanceOp instance) {
+      auto child = next.lookupSymbol<FModuleLike>(instance.getModuleNameAttr());
+      if (instance->getBlock() != owner.getBodyBlock() && child &&
+          routed.contains(child.getOperation())) nested.push_back(instance);
+    });
+    if (nested.empty()) return;
+    Operation *first = &owner.getBodyBlock()->front();
+    OpBuilder b(module.getContext());
+    for (auto instance : nested) {
+      instance->moveBefore(first);
+      b.setInsertionPointAfter(instance);
+      std::function<void(Value, FIRRTLBaseType, bool)> defaults =
+          [&](Value value, FIRRTLBaseType type, bool input) {
+        if (auto bundle = dyn_cast<BundleType>(type)) {
+          for (auto [i, field] : llvm::enumerate(bundle.getElements()))
+            defaults(b.create<SubfieldOp>(instance.getLoc(), value, i), field.type,
+                     input != field.isFlip);
+        } else if (auto vector = dyn_cast<FVectorType>(type)) {
+          for (unsigned i = 0; i < vector.getNumElements(); ++i)
+            defaults(b.create<SubindexOp>(instance.getLoc(), value, i),
+                     vector.getElementType(), input);
+        } else if (input) {
+          Value invalid = b.create<InvalidValueOp>(instance.getLoc(), type);
+          b.create<ConnectOp>(instance.getLoc(), value, invalid);
+        }
+      };
+      for (unsigned i = 0; i < instance.getNumResults(); ++i)
+        defaults(instance.getResult(i), cast<FIRRTLBaseType>(instance.getResult(i).getType()),
+                 instance.getPortDirection(i) == Direction::In);
+    }
+  });
+  next->setAttr("rawAnnotations", ArrayAttr::get(module.getContext(), wiring));
+  for (auto &pin : pins) {
+    // The native reset/clock router supports every instance of a pathless
+    // sink and validates its source ownership before mutation. Prefer it for
+    // whole passive values; CIRCT handles unique structured field selectors.
+    auto attempt = cast<CircuitOp>(next->clone());
+    auto trial = ModuleOp::create(module.getLoc());
+    trial.getBody()->push_back(attempt);
+    OwningOpRef<ModuleOp> owner(trial);
+    unsigned connected = 0;
+    std::string routeError;
+    if (succeeded(goldengate::detail::wireSignal(attempt, connected, routeError,
+                                               false, false, pin))) {
+      next->setAttrs(attempt->getAttrs());
+      next->getRegion(0).takeBody(attempt->getRegion(0));
+      continue;
+    }
+    SmallVector<Attribute> selected, other;
+    for (auto attr : next->getAttrOfType<ArrayAttr>("rawAnnotations")) {
+      auto row = cast<DictionaryAttr>(attr);
+      (row.getAs<StringAttr>("pin") == pin ? selected : other).push_back(attr);
+    }
+    next->setAttr("rawAnnotations", ArrayAttr::get(module.getContext(), selected));
+    PassManager passes(module.getContext());
+    passes.nest<CircuitOp>().addPass(createLowerFIRRTLAnnotationsPass(
+        /*ignoreUnhandledAnnotations=*/false,
+        /*ignoreClasslessAnnotations=*/false,
+        /*noRefTypePorts=*/true,
+        /*allowAddingPortsOnPublic=*/true));
+    if (failed(passes.run(*staged))) {
+      error = "CIRCT source/sink annotation wiring failed: " + routeError;
+      return failure();
+    }
+    auto remaining = next->getAttrOfType<ArrayAttr>("rawAnnotations");
+    if (remaining && !remaining.empty()) {
+      error = "CIRCT source/sink annotation wiring left unresolved annotations";
+      return failure();
+    }
+    next->setAttr("rawAnnotations", ArrayAttr::get(module.getContext(), other));
+  }
+  next->setAttr("rawAnnotations", ArrayAttr::get(module.getContext(), retained));
+  circuit->setAttrs(next->getAttrs());
+  circuit->getRegion(0).takeBody(next->getRegion(0));
+  return success();
+}
+
 LogicalResult goldengate::normalizeFAMEInput(
     ModuleOp module, CircuitOp circuit, std::string &error) {
+  if (failed(lowerSourceSinkWiring(module, circuit, error)))
+    return failure();
   if (failed(lowerTypesWithRetainedTargets(module, circuit, error)))
     return failure();
   // SFC's LowForm boundary resolves conditional and last-connect semantics

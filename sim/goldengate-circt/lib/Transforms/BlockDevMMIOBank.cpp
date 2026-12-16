@@ -14,6 +14,7 @@
 // Latency outputs feed a later timing pass; decoded MCR transport is separate.
 // Oracle: BlockDevBridgeModule.scala, Widget.gen{RO,WO}Reg and MCRIO.bindReg.
 #include "goldengate/BlockDevMMIOBank.h"
+#include "goldengate/BlockDevInstances.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
 using namespace mlir;
@@ -97,7 +98,8 @@ LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
 } // namespace
 
 LogicalResult goldengate::materializeBlockDevMMIOBank(CircuitOp circuit,
-    FModuleOp &result, std::string &error) {
+    FModuleOp &result, std::string &error, unsigned index) {
+  auto bankName = blockDevBankName(index);
   for (auto module : circuit.getOps<FModuleLike>())
     if (module.getName() == bankName) {
       error = "BlockDev MMIO bank module already exists";
@@ -186,7 +188,8 @@ LogicalResult goldengate::attachBlockDevMMIOBank(CircuitOp circuit,
   FModuleOp inner; unsigned indices[8];
   if (failed(attachmentTop(circuit, inner, indices, error))) return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
+  if (!bank || bank->getParentOp() != circuit.getOperation() ||
+      (bank.getName() != bankName && !bank.getName().starts_with("GGBlockDevMMIOBank_")))
     return reject("BlockDev MMIO attachment requires its materialized bank in this circuit");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto expected = blockDevBankPorts(ctx); auto actual = bank.getPorts();

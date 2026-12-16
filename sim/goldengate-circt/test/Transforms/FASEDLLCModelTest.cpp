@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "FASEDGeometryFixture.h"
 #include "goldengate/FASEDLLCModel.h"
 #include "circt/Dialect/HW/HWDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -14,8 +15,11 @@ int main(int argc,char **argv) {
  try {
   require(argc<=2,"usage: test [output.mlir]");
   MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();
+  for(unsigned addrBits:{8u,12u,32u,33u,35u,40u}) {
+  if(argc==2&&addrBits!=35)continue;
   auto root=parseSourceString<ModuleOp>("module { firrtl.circuit \"Top\" { firrtl.module @Top() {} } }",&ctx);
   auto circuit=*root->getOps<CircuitOp>().begin();auto top=*circuit.getOps<FModuleOp>().begin();
+  setFASEDTestAddressWidth(circuit,addrBits);
   auto original=print(top);FModuleOp helper;std::string error;
   require(succeeded(goldengate::materializeFASEDLLCModel(circuit,helper,error)),error);
   require(succeeded(verify(*root)),"invalid LLC composed IR");require(print(top)==original&&circuit.getName()=="Top","changed original circuit");
@@ -25,7 +29,7 @@ int main(int argc,char **argv) {
   require(unreset==24,"four depth-two three-field queues must preserve unreset payload");
   require(resets==18,"four queue pointer/full groups, state/busy and four counters required");
   for(auto p:helper.getPorts())if(p.getName()=="arAddr"||p.getName()=="awAddr"||p.getName()=="memArAddr"||p.getName()=="memAwAddr")
-    require(*cast<UIntType>(p.type).getWidth()==35,"address width changed");
+    require(*cast<UIntType>(p.type).getWidth()==addrBits,"address width changed");
   auto sentinel=helper;
   for(auto symbol:{"GGFASEDLLCModel","GGFASEDLLCMetadata","GGFASEDLLCMSHRTable"})for(bool external:{false,true}) {
     std::string text="module { firrtl.circuit \"Top\" { firrtl.module @Top() {} ";
@@ -36,6 +40,7 @@ int main(int argc,char **argv) {
     require(before==print(collision->getOperation())&&sentinel==helper,"dependency collision partially mutated circuit");
   }
   if(argc==2){circuit.setName(helper.getName());std::error_code ec;llvm::raw_fd_ostream os(argv[1],ec);require(!ec,"output file failed");root->print(os);os<<"\n";}
+  }
   llvm::outs()<<"LLC model: verified exact queue payload/reset geometry, dependency composition and atomic collisions\n";return 0;
  }catch(const std::exception &e){llvm::errs()<<e.what()<<"\n";return 1;}
 }

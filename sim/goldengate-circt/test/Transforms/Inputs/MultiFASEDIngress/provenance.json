@@ -1,0 +1,41 @@
+{
+  "oracles": [
+    {
+      "count": 2,
+      "base": 16,
+      "file": "count2-base16.v.gz",
+      "sha256": "dca07d44763a8fd67ab5a283c23b6061d1aeac9ab73fbe63c5afa414c7aaa74c",
+      "uncompressed_sha256": "c7ff07fc4e09a55e27d13573c0020dcbb9ececc3a484b2b3fc9ed66a9ad22cde"
+    },
+    {
+      "count": 4,
+      "base": 32,
+      "file": "count4-base32.v.gz",
+      "sha256": "4575a6f3853161de4205fd88793592ae9003a5a9145a5704f8e2e8c5f88232b7",
+      "uncompressed_sha256": "317e19c223fa8197359039d7d7db75286ebecb361225fd877d910b99a6bb6742"
+    },
+    {
+      "count": 8,
+      "base": 16,
+      "file": "count8-base16.v.gz",
+      "sha256": "95106cf4eef6572f071f94a002f2686daa0a0f85d1d2baeba0547f1d4ef9210e",
+      "uncompressed_sha256": "bc5022b9bc4ca310aa21852be6929c45bcbec53dc985c5b331f7d58957e48b75"
+    },
+    {
+      "count": 8,
+      "base": 32,
+      "file": "count8-base32.v.gz",
+      "sha256": "f5d68863485788fa0bba39487de0f1a0d5f809bc1b761994ae18b6b630b590df",
+      "uncompressed_sha256": "d66ae391d9189054ec23ee908b28f57cb754bb939c2cd6fa90d438cffa6a57e6"
+    }
+  ],
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/Util.scala": "c8691a31a8fe1ea8df12d9d630fc24f538e4a78deca4f842f0f8376025144e00",
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/IngressUnit.scala": "43386dc0f6f77f37afc3a1ab86648499bcecbc51f584269a0efd3e00ccb797c5",
+    "automation/config_matrix/reference/MultiFASEDIngressReference.scala": "32341ce49452998bcdb79e05435f705213698dcf59cb016e0a56d754ba17aad9"
+  },
+  "source_scope": "Complete original Widget.scala, Lib.scala, Util.scala and IngressUnit.scala recompiled with a parameter-only wrapper. Not a full SBT build.",
+  "generator": "automation/config_matrix/reference/MultiFASEDIngressReference.scala"
+}

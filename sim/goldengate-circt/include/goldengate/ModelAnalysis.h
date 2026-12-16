@@ -55,7 +55,8 @@ private:
 std::optional<ModelPortGroup>
 analyzeModelPortGroup(circt::firrtl::CircuitOp circuit,
                       circt::firrtl::Annotation annotation,
-                      std::string &error);
+                      std::string &error,
+                      AnnotationTargetIndex *targets = nullptr);
 
 // Join a global channel to local model ports through FIRRTL SSA connections.
 // This deliberately compares port identities: reverse decoupled and target

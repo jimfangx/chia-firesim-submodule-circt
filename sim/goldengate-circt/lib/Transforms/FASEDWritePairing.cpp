@@ -1,7 +1,7 @@
 // See LICENSE for license details.
 // Oracle: TimingModel.scala 108-114 and 236-239, widgets/Lib.scala 71-86.
-// Required invariants: uninstantiated legacy or selected Print timing AW wrapper, recorded
-// 35/64/4-bit no-LLC model, exact clock/reset/fire/request/pairing boundaries.
+// Required invariants: uninstantiated legacy or selected Print timing AW wrapper, constructor-matched
+// AXI no-LLC model, exact clock/reset/fire/request/pairing boundaries.
 // Annotations consumed/produced: none; copied targets move to the new top;
 // consumed pairing targets remain on the instantiated inner module.
 // IR mutations: two constructor-sized saturating counters and combinational AW/W pairing;
@@ -12,40 +12,47 @@
 // Pairing uses pre-edge counts and is not gated by full, reset or targetFire.
 // Target B.fire and runtime maximum remain explicit boundaries. Request-ready
 // admission is unchanged; observed full flags will drive it in a later pass.
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/FASEDWritePairing.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,
-                                             std::string &error) {
-  constexpr llvm::StringLiteral helperName = "GGFASEDWritePairing";
-  const bool selected = circuit.getName() == "GGSelectedPrintFASEDTimingAWQueueWrapper";
-  const llvm::StringRef wrapperName = selected ? "GGSelectedPrintFASEDWritePairingWrapper"
-                                               : "GGFASEDWritePairingWrapper";
+static LogicalResult addFASEDWritePairingOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selectedModel,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selectedModel,validateOnly,"FASEDTimingAWQueueWrapper","FASEDWritePairingWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
+  const std::string helperName = modelName("GGFASEDWritePairing");
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!selected && circuit.getName() != "GGFASEDTimingAWQueueWrapper")
+  if (!stage.accepts(circuit))
     return reject("FASED write pairing requires the active timing AW queue wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == helperName || m.getModuleName() == wrapperName)
       return reject("FASED write pairing helper or wrapper already exists");
     if (m.getModuleName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw) return reject("FASED write pairing needs top, engine and annotations");
   auto key = engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
   auto widths = key ? key.getAs<DictionaryAttr>("axi4Widths") : DictionaryAttr();
   auto has = [&](llvm::StringRef n, int w) {
-    auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && a.getInt() == w;
+    auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth()<=64 && a.getInt() == w;
   };
-  if (!has("addrBits", 35) || !has("dataBits", 64) || !has("idBits", 4))
-    return reject("FASED write pairing requires the recorded 35/64/4-bit profile");
+  if (!has("addrBits", geometry.addrBits) || !has("dataBits", geometry.dataBits) || !has("idBits", geometry.idBits))
+    return reject("FASED write pairing requires constructor-matched AXI widths");
   unsigned limit, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, limit, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, key, limit, countWidth, error)))
     return failure();
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
@@ -58,13 +65,13 @@ LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,
     return BundleType::get(ctx, {{b.getStringAttr("ready"), true, bit},
       {b.getStringAttr("valid"), false, bit}, {b.getStringAttr("bits"), false, bits}});
   };
-  auto address = payload({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},{"cache",4},
-      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
-  auto data = payload({{"user",1},{"strb",8},{"id",4},{"last",1},{"data",64}});
+  auto address = payload({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},{"cache",4},
+      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
+  auto data = payload({{"user",1},{"strb",geometry.dataBits/8},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits}});
   auto requests = BundleType::get(ctx, {{b.getStringAttr("aw"),false,decoupled(address)},
       {b.getStringAttr("w"),false,decoupled(data)},{b.getStringAttr("ar"),false,decoupled(address)}});
-  const llvm::StringRef names[]{"hostClock", "fased_model_reset", "fased_tfire",
-      "fased_timing_requests", "fased_write_pair_complete"};
+  const std::string names[]{"hostClock", modelName("fased_model_reset"), modelName("fased_tfire"),
+      modelName("fased_timing_requests"), modelName("fased_write_pair_complete")};
   const Type types[]{ClockType::get(ctx), bit, bit, requests, bit};
   const Direction dirs[]{Direction::In, Direction::Out, Direction::Out, Direction::Out, Direction::In};
   unsigned indices[5];
@@ -76,7 +83,7 @@ LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,
     indices[j] = *i;
   }
   for (auto p : inner.getPorts())
-    if (p.name == "fased_target_b_fire" || p.name == "fased_write_max_reqs" || p.name == "fased_pending_writes")
+    if (p.name == modelName("fased_target_b_fire") || p.name == modelName("fased_write_max_reqs") || p.name == modelName("fased_pending_writes"))
       return reject("FASED write pairing boundary already exists");
   bool used = false; circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("FASED write pairing needs an uninstantiated top");
@@ -86,6 +93,7 @@ LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,
       {b.getStringAttr("awFire"), bit, Direction::In}, {b.getStringAttr("wLastFire"), bit, Direction::In},
       {b.getStringAttr("bFire"), bit, Direction::In}, {b.getStringAttr("writeMaxReqs"), uint(countWidth), Direction::In},
       {b.getStringAttr("pairComplete"), bit, Direction::Out}, {b.getStringAttr("pending"), pending, Direction::Out}};
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto helper = b.create<FModuleOp>(loc, b.getStringAttr(helperName), ConventionAttr::get(ctx, Convention::Internal), hp);
   b.setInsertionPointToStart(helper.getBodyBlock());
@@ -121,9 +129,9 @@ LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,
   for (auto [i,p] : llvm::enumerate(inner.getPorts()))
     if (i != indices[4]) { copied.push_back(i); ports.push_back(p); }
   unsigned added = ports.size();
-  ports.push_back({b.getStringAttr("fased_target_b_fire"),bit,Direction::In});
-  ports.push_back({b.getStringAttr("fased_write_max_reqs"),uint(countWidth),Direction::In});
-  ports.push_back({b.getStringAttr("fased_pending_writes"),pending,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_target_b_fire")),bit,Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_write_max_reqs")),uint(countWidth),Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_pending_writes")),pending,Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -162,4 +170,8 @@ LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,
   };
   SmallVector<Attribute> annotations;for(auto a:raw)annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));circuit.setName(wrapperName);return success();
+}
+
+LogicalResult goldengate::addFASEDWritePairing(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDWritePairingOne);
 }

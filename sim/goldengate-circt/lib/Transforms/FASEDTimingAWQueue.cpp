@@ -1,7 +1,7 @@
 // See LICENSE for license details.
 // Oracle: TimingModel.scala 234-254, LatencyPipe.awQueue (SFC Queue_14).
-// Required input invariants: uninstantiated legacy or selected Print write latency top, recorded
-// 35/64/4-bit LatencyPipe profile, exact model clock/reset/fire, request and
+// Required input invariants: uninstantiated legacy or selected Print write latency top, constructor-matched
+// AXI LatencyPipe profile, exact model clock/reset/fire, request and
 // completion bundles. Only ID is used from AW metadata in this no-LLC model.
 // Annotations consumed/produced: none. Retained targets on copied ports move to
 // the new top; consumed completion targets stay on the instantiated inner top.
@@ -12,43 +12,50 @@
 // Output invariants: verified FIRRTL; queue state/reset/RAM/assertions advance
 // only on targetFire. Capacity is diagnostic, never an AW acceptance gate.
 // Pending AW/W counters will supply the pairing pulse in a subsequent pass.
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/FASEDTimingAWQueue.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,
-                                             std::string &error) {
+static LogicalResult addFASEDTimingAWQueueOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selectedModel,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selectedModel,validateOnly,"FASEDWriteLatencyWrapper","FASEDTimingAWQueueWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
   // Retain the historical helper symbol; its storage follows the constructor.
-  constexpr llvm::StringLiteral helperName = "GGFASEDTimingAWQueue10";
-  bool selectedPrint = circuit.getName() == "GGSelectedPrintFASEDWriteLatencyWrapper";
-  llvm::StringRef wrapperName = selectedPrint ? "GGSelectedPrintFASEDTimingAWQueueWrapper"
-                                            : "GGFASEDTimingAWQueueWrapper";
+  const std::string helperName = modelName("GGFASEDTimingAWQueue10");
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!selectedPrint && circuit.getName() != "GGFASEDWriteLatencyWrapper")
+  if (!stage.accepts(circuit))
     return reject("FASED timing AW queue requires the active write latency wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == helperName || m.getModuleName() == wrapperName)
       return reject("FASED timing AW queue helper or wrapper already exists");
     if (m.getModuleName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw) return reject("FASED timing AW queue needs top, engine and annotations");
   auto key = engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
   auto widths = key ? key.getAs<DictionaryAttr>("axi4Widths") : DictionaryAttr();
   auto has = [&](llvm::StringRef n, int w) {
-    auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && a.getInt() == w;
+    auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr(); return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth()<=64 && a.getInt() == w;
   };
-  if (!has("addrBits", 35) || !has("dataBits", 64) || !has("idBits", 4))
-    return reject("FASED timing AW queue requires the recorded 35/64/4-bit profile");
+  if (!has("addrBits", geometry.addrBits) || !has("dataBits", geometry.dataBits) || !has("idBits", geometry.idBits))
+    return reject("FASED timing AW queue requires constructor-matched AXI widths");
   unsigned depth, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, depth, countWidth, error))) return failure();
+  if (failed(getFASEDRequestLimitProfile(circuit, key, depth, countWidth, error))) return failure();
   const unsigned pointerWidth = std::max(1u, llvm::Log2_64_Ceil(depth));
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
@@ -61,16 +68,16 @@ LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,
     return BundleType::get(ctx, {{b.getStringAttr("ready"), true, bit},
       {b.getStringAttr("valid"), false, bit}, {b.getStringAttr("bits"), false, bits}});
   };
-  auto metadata = decoupled(payload({{"id",4}}));
+  auto metadata = decoupled(payload({{"id",geometry.idBits}}));
   auto completion = BundleType::get(ctx, {{b.getStringAttr("valid"),false,bit},
-      {b.getStringAttr("bits"),false,payload({{"id",4}})}});
-  auto address = payload({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},{"cache",4},
-      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
-  auto data = payload({{"user",1},{"strb",8},{"id",4},{"last",1},{"data",64}});
+      {b.getStringAttr("bits"),false,payload({{"id",geometry.idBits}})}});
+  auto address = payload({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},{"cache",4},
+      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
+  auto data = payload({{"user",1},{"strb",geometry.dataBits/8},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits}});
   auto requests = BundleType::get(ctx, {{b.getStringAttr("aw"),false,decoupled(address)},
       {b.getStringAttr("w"),false,decoupled(data)},{b.getStringAttr("ar"),false,decoupled(address)}});
-  const llvm::StringRef names[]{"hostClock", "fased_model_reset", "fased_tfire",
-      "fased_timing_requests", "fased_write_completion"};
+  const std::string names[]{"hostClock", modelName("fased_model_reset"), modelName("fased_tfire"),
+      modelName("fased_timing_requests"), modelName("fased_write_completion")};
   const Type types[]{ClockType::get(ctx), bit, bit, requests, completion};
   const Direction dirs[]{Direction::In, Direction::Out, Direction::Out, Direction::Out, Direction::In};
   unsigned indices[5];
@@ -82,13 +89,14 @@ LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,
     indices[j] = *i;
   }
   for (auto p : inner.getPorts())
-    if (p.name == "fased_write_pair_complete" || p.name == "fased_timing_aw_queue_ready")
+    if (p.name == modelName("fased_write_pair_complete") || p.name == modelName("fased_timing_aw_queue_ready"))
       return reject("FASED timing AW queue boundary already exists");
   bool used = false; circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("FASED timing AW queue needs an uninstantiated top");
   SmallVector<PortInfo> hp{{b.getStringAttr("clock"), types[0], Direction::In},
       {b.getStringAttr("reset"), bit, Direction::In}, {b.getStringAttr("targetFire"), bit, Direction::In},
       {b.getStringAttr("enq"), metadata, Direction::In}, {b.getStringAttr("deq"), metadata, Direction::Out}};
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto helper = b.create<FModuleOp>(loc, b.getStringAttr(helperName), ConventionAttr::get(ctx, Convention::Internal), hp);
   b.setInsertionPointToStart(helper.getBodyBlock());
@@ -106,8 +114,8 @@ LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,
   Value ep = reg(pointerWidth,"enq_ptr_value"), dp = reg(pointerWidth,"deq_ptr_value"), mf = reg(1,"maybe_full");
   Value equal = b.create<EQPrimOp>(loc,ep,dp), empty = both(equal,neg(mf)), full = both(equal,mf);
   Value ready = neg(full), ev = field(arg(3),"valid"), dr = field(arg(4),"ready"), eb = field(arg(3),"bits");
-  SmallVector<Type> memoryTypes{MemOp::getTypeForPort(depth,uint(4),MemOp::PortKind::Read),
-      MemOp::getTypeForPort(depth,uint(4),MemOp::PortKind::Write)};
+  SmallVector<Type> memoryTypes{MemOp::getTypeForPort(depth,uint(geometry.idBits),MemOp::PortKind::Read),
+      MemOp::getTypeForPort(depth,uint(geometry.idBits),MemOp::PortKind::Write)};
   SmallVector<Attribute> memoryNames{b.getStringAttr("read"),b.getStringAttr("write")};
   auto ram = b.create<MemOp>(loc,memoryTypes,0,1,depth,RUWAttr::Undefined,memoryNames,"ram");
   Value reader=ram.getResult(0),writer=ram.getResult(1);
@@ -136,8 +144,8 @@ LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,
   for (auto [i,p] : llvm::enumerate(inner.getPorts()))
     if (i != indices[4]) { copied.push_back(i); ports.push_back(p); }
   unsigned added = ports.size();
-  ports.push_back({b.getStringAttr("fased_write_pair_complete"),bit,Direction::In});
-  ports.push_back({b.getStringAttr("fased_timing_aw_queue_ready"),bit,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_write_pair_complete")),bit,Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_timing_aw_queue_ready")),bit,Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -176,4 +184,8 @@ LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,
   };
   SmallVector<Attribute> annotations;for(auto a:raw)annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));circuit.setName(wrapperName);return success();
+}
+
+LogicalResult goldengate::addFASEDTimingAWQueue(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDTimingAWQueueOne);
 }

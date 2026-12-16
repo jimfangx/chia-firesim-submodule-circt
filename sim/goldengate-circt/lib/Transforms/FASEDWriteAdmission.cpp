@@ -1,7 +1,7 @@
 // See LICENSE for license details.
 // Oracle: TimingModel.scala SplitTransactionModel AW/W ready := ~pending.full.
-// Required invariants: uninstantiated legacy or selected Print write-retirement top, exact recorded
-// 35/64/4-bit requests and constructor-sized pending-counter observations.
+// Required invariants: uninstantiated legacy or selected Print write-retirement top, exact constructor-matched
+// AXI requests and constructor-sized pending-counter observations.
 // Annotations consumed/produced: none; copied top references transfer to the
 // wrapper, including ready fields whose identities now denote driven outputs.
 // IR mutations: wrap the top and close AW/W reverse ready with NotPrimOps.
@@ -11,21 +11,32 @@
 // No reset, fire, queue-ready or host-ready mask. All request payloads and AR
 // reverse ready pass through. AW/W ready remain observable but cannot be driven
 // from the external boundary; only those two bundle flips change.
+#include "goldengate/FASEDGeometry.h"
 #include "goldengate/FASEDWriteAdmission.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::bindFASEDWriteAdmission(CircuitOp circuit,
-                                                std::string &error) {
-  bool selectedPrint = circuit.getName() == "GGSelectedPrintFASEDWriteRetirementWrapper";
-  llvm::StringRef wrapperName = selectedPrint ? "GGSelectedPrintFASEDWriteAdmissionWrapper"
-                                              : "GGFASEDWriteAdmissionWrapper";
+static LogicalResult bindFASEDWriteAdmissionOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selectedModel,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selectedModel,validateOnly,"FASEDWriteRetirementWrapper","FASEDWriteAdmissionWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
+  DictionaryAttr key;
+  for(auto m:circuit.getOps<FModuleOp>())if(m.getName()==modelName("GGFASEDTokenEngine"))
+    key=m->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
+  if(!key){error="FASED timing requires the selected model constructor";return failure();}
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
-  if ((!selectedPrint && circuit.getName() != "GGFASEDWriteRetirementWrapper") || !raw)
+  if ((!stage.accepts(circuit)) || !raw)
     return reject("FASED write admission requires the active retirement wrapper and annotations");
   FModuleOp inner;
   for (auto m : circuit.getOps<FModuleLike>()) {
@@ -38,7 +49,7 @@ LogicalResult goldengate::bindFASEDWriteAdmission(CircuitOp circuit,
   circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("FASED write admission needs an uninstantiated top");
   unsigned limit, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, limit, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, key, limit, countWidth, error)))
     return failure();
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
@@ -51,9 +62,9 @@ LogicalResult goldengate::bindFASEDWriteAdmission(CircuitOp circuit,
     return BundleType::get(ctx, {{b.getStringAttr("ready"),reverseReady,bit},
         {b.getStringAttr("valid"),false,bit},{b.getStringAttr("bits"),false,bits}});
   };
-  auto address = payload({{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},{"cache",4},
-      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}});
-  auto data = payload({{"user",1},{"strb",8},{"id",4},{"last",1},{"data",64}});
+  auto address = payload({{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},{"cache",4},
+      {"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
+  auto data = payload({{"user",1},{"strb",geometry.dataBits/8},{"id",geometry.idBits},{"last",1},{"data",geometry.dataBits}});
   auto requests = [&](bool reverseWriteReady) {
     return BundleType::get(ctx, {{b.getStringAttr("aw"),false,channel(address,reverseWriteReady)},
       {b.getStringAttr("w"),false,channel(data,reverseWriteReady)},
@@ -65,11 +76,12 @@ LogicalResult goldengate::bindFASEDWriteAdmission(CircuitOp circuit,
       if (p.name == n && p.type == t && p.direction == Direction::Out) return i;
     return std::nullopt;
   };
-  auto req = port("fased_timing_requests", requests(true));
-  auto counts = port("fased_pending_writes", pending);
+  auto req = port(modelName("fased_timing_requests"), requests(true));
+  auto counts = port(modelName("fased_pending_writes"), pending);
   if (!req || !counts) return reject("FASED write admission needs exact request and pending-counter boundaries");
   auto ports = inner.getPorts();
   ports[*req].type = requests(false);
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -111,4 +123,8 @@ LogicalResult goldengate::bindFASEDWriteAdmission(CircuitOp circuit,
   SmallVector<Attribute> annotations;for(auto a:raw)annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::bindFASEDWriteAdmission(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,bindFASEDWriteAdmissionOne);
 }

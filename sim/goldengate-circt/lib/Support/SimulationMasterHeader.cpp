@@ -1,3 +1,4 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Oracle: Master.scala.genHeader, Widget.scala.genConstructor and Lib.scala's
 // MCR substruct registration order. Addresses come from the CIRCT MMIO catalog,
@@ -13,8 +14,9 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareSimulationMasterHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult prepareSimulationMasterHeaderImpl(
+    CircuitOp circuit, const goldengate::detail::AllocatedWidgetHeaderControl *allocated, std::string &error) {
+  using namespace goldengate;
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("SimulationMaster header needs retained annotations");
@@ -60,10 +62,11 @@ LogicalResult goldengate::prepareSimulationMasterHeader(
   auto bank = liveModule("GGSimulationMasterBank");
   auto decoder = liveModule("GGControlAddressDecode");
   auto binding = liveModule("GGSimulationMasterBoundWrapper");
-  if (!bank || !decoder || !binding)
+  if (!bank || (!allocated && (!decoder || !binding)))
     return reject("SimulationMaster bank, decoder and binding must each have one live instance path");
-  auto slave = binding->getAttrOfType<IntegerAttr>("goldengate.simulationMasterSlave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto allocationBinding = allocated ? allocated->binding("simulationMaster_ctrl") : DictionaryAttr{};
+  auto slave = allocated ? (allocationBinding ? allocationBinding.getAs<IntegerAttr>("slave") : IntegerAttr{}) : binding->getAttrOfType<IntegerAttr>("goldengate.simulationMasterSlave");
+  auto regions = allocated ? allocated->regions : decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing SimulationMaster control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -77,7 +80,7 @@ LogicalResult goldengate::prepareSimulationMasterHeader(
       identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 12)
     return reject("invalid SimulationMaster widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address = allocated ? UIntType::get(circuit.getContext(), allocated->addressBits) : (decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -160,4 +163,12 @@ LogicalResult goldengate::prepareSimulationMasterHeader(
   annotations[outputIndex] = updated.getDictionary(circuit.getContext());
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations));
   return success();
+}
+
+LogicalResult goldengate::prepareSimulationMasterHeader(CircuitOp circuit, std::string &error) {
+  return prepareSimulationMasterHeaderImpl(circuit,nullptr,error);
+}
+LogicalResult goldengate::detail::prepareAllocatedSimulationMasterHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareSimulationMasterHeaderImpl(circuit,&control,error);
 }

@@ -1,11 +1,12 @@
 // See LICENSE for license details.
 // Oracle: models/dram/DramCommon.scala BankStateTracker (371-449), and
-// Util.scala DownCounter (170-187). Selected organization has 26-bit rows.
+// Util.scala DownCounter (170-187). Row width follows the DRAM organization.
 // DownCounter accepts a set only when it is >= the old value; otherwise it
 // decrements, including on a rejected smaller set. Seven-bit timing arithmetic
 // wraps exactly as Chisel UInt arithmetic does. No scheduler/platform acceptance
 // is implied by this reusable primitive.
 #include "goldengate/FASEDBankStateTracker.h"
+#include "goldengate/FASEDDRAMProfile.h"
 #include "mlir/IR/Builders.h"
 #include <tuple>
 using namespace mlir;
@@ -13,6 +14,8 @@ using namespace circt::firrtl;
 
 LogicalResult goldengate::materializeFASEDBankStateTracker(
     CircuitOp circuit, FModuleOp &result, std::string &error) {
+  FASEDDRAMGeometry geometry;
+  if (failed(getFASEDDRAMGeometry(circuit, geometry, error))) return failure();
   constexpr llvm::StringLiteral name = "GGFASEDBankStateTracker";
   for (auto module : circuit.getOps<FModuleLike>())
     if (module.getModuleName() == name) {
@@ -34,10 +37,10 @@ LogicalResult goldengate::materializeFASEDBankStateTracker(
   port("selectedCmd", u(3), Direction::In);
   port("cmdUsesThisBank", bit, Direction::In);
   port("autoPRE", bit, Direction::In);
-  port("cmdRow", u(26), Direction::In);
+  port("cmdRow", u(geometry.rowBits()), Direction::In);
   port("timings", BundleType::get(ctx, fields), Direction::In);
   for (auto n : {"canCASW", "canCASR", "canPRE", "canACT", "state"}) port(n, bit, Direction::Out);
-  port("openRow", u(26), Direction::Out);
+  port("openRow", u(geometry.rowBits()), Direction::Out);
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto module = b.create<FModuleOp>(loc, b.getStringAttr(name),
       ConventionAttr::get(ctx, Convention::Internal), ports);
@@ -58,7 +61,7 @@ LogicalResult goldengate::materializeFASEDBankStateTracker(
     return b.create<RegResetOp>(loc,u(w),arg(0),enabledReset,constant(w,0),n).getResult();
   };
   Value state = reg(1,"state"), pre = reg(7,"nextLegalPRE"), act = reg(7,"nextLegalACT"), cas = reg(7,"nextLegalCAS");
-  Value row = b.create<RegOp>(loc,u(26),arg(0),"openRowAddr").getResult();
+  Value row = b.create<RegOp>(loc,u(geometry.rowBits()),arg(0),"openRowAddr").getResult();
   Value zero = constant(7,0), one = constant(7,1);
   Value canCAS = and_(state,eq(cas,zero)), canPRE = and_(state,eq(pre,zero));
   Value canACT = and_(not_(state),eq(act,zero));

@@ -15,10 +15,13 @@
 // No MCRFile AXI transport, write-data FIFO, or read-memory path is introduced.
 #include "goldengate/LoadMemWriter.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::addLoadMemWriteMMIO(CircuitOp circuit, std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr llvm::StringLiteral wrapperName = "GGLoadMemWriteMMIOWrapper";
   constexpr llvm::StringLiteral bankName = "GGLoadMemWriteMMIOBank";
   constexpr llvm::StringLiteral controlName = "loadmemWrite_mcr";
@@ -37,7 +40,7 @@ LogicalResult goldengate::addLoadMemWriteMMIO(CircuitOp circuit, std::string &er
   auto uint = [&](unsigned w) { return UIntType::get(context, w, false); }; auto bit = uint(1);
   const llvm::StringRef names[]{"hostClock", "hostReset", "loadmem_write_ready", "loadmem_write_valid",
       "loadmem_write_bits_addr", "loadmem_write_bits_len", "loadmem_zero_ready", "loadmem_zero_valid", "loadmem_zero_finished"};
-  const unsigned widths[]{0,1,1,1,34,34,1,1,1};
+  const unsigned widths[]{0,1,1,1,hostAddrBits,hostAddrBits,1,1,1};
   const auto innerPorts = inner.getPorts();
   unsigned indices[9];
   for (unsigned j = 0; j < 9; ++j) {
@@ -97,12 +100,20 @@ LogicalResult goldengate::addLoadMemWriteMMIO(CircuitOp circuit, std::string &er
   auto connect = [&](Value d,Value s) { b.create<StrictConnectOp>(loc,d,s); };
   auto constant = [&](unsigned w,uint64_t n) -> Value { return b.create<ConstantOp>(loc,uint(w),APInt(w,n)); };
   Value one = constant(1,1), zero = constant(1,0), resetInactive = b.create<NotPrimOp>(loc,arg(1));
-  Value high = b.create<RegOp>(loc,uint(2),arg(0),"W_ADDRESS_H").getResult(), low = b.create<RegOp>(loc,uint(32),arg(0),"W_ADDRESS_L").getResult();
+  unsigned highBits=getHostMemoryHighAddressBits(hostAddrBits);
+  unsigned lowBits=getHostMemoryLowAddressBits(hostAddrBits);
+  auto truncateWord=[&](Value word,unsigned bits)->Value {
+    if(!bits)return b.create<TailPrimOp>(loc,word,32);
+    return bits==32?word:Value(b.create<BitsPrimOp>(loc,word,bits-1,0));
+  };
+  Value high=b.create<RegOp>(loc,uint(highBits),arg(0),"W_ADDRESS_H").getResult();
+  Value low=b.create<RegOp>(loc,uint(lowBits),arg(0),"W_ADDRESS_L").getResult();
   connect(high,b.create<MuxPrimOp>(loc,field(slot("write",0),"valid"),
-      b.create<BitsPrimOp>(loc,field(slot("write",0),"bits"),1,0),high));
-  connect(low,b.create<MuxPrimOp>(loc,field(slot("write",1),"valid"),field(slot("write",1),"bits"),low));
+      truncateWord(field(slot("write",0),"bits"),highBits),high));
+  connect(low,b.create<MuxPrimOp>(loc,field(slot("write",1),"valid"),
+      truncateWord(field(slot("write",1),"bits"),lowBits),low));
   connect(arg(3),field(slot("write",2),"valid")); connect(arg(4),b.create<CatPrimOp>(loc,high,low));
-  connect(arg(5),b.create<PadPrimOp>(loc,field(slot("write",2),"bits"),34));
+  connect(arg(5),b.create<PadPrimOp>(loc,truncateWord(field(slot("write",2),"bits"),lowBits),hostAddrBits));
   connect(field(slot("write",2),"ready"),arg(2));
   connect(arg(7),field(slot("write",3),"valid")); connect(field(slot("write",3),"ready"),arg(6));
   for (auto i : slots) {

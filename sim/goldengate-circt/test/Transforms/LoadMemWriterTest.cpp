@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "HostMemoryGeometryFixture.h"
 #include "goldengate/LoadMemWriter.h"
 #include "llvm/ADT/APSInt.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -91,11 +92,11 @@ struct Interpreter {
     state = std::move(next);
   }
 };
-void behavior(MLIRContext &context) {
-  auto root = fixture(context); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
+void behavior(MLIRContext &context,unsigned hostBits=34) {
+  auto root = fixture(context);setHostMemoryTestBits(root,hostBits); auto c = *root->getOps<CircuitOp>().begin(); std::string error;
   require(succeeded(goldengate::addLoadMemWriter(c, error)), error); require(succeeded(verify(*root)), "writer IR invalid");
   Interpreter sim(named(c, "GGLoadMemWriter")); std::mt19937_64 rng(168);
-  constexpr uint64_t addressMask = (uint64_t(1) << 34) - 1;
+  const uint64_t addressMask = (uint64_t(1) << hostBits) - 1;
   uint64_t address = 0, length = 0, beats = 0, zero = 0, state = 0;
   unsigned cases = 0, requests = 0, bursts = 0, writes = 0, responses = 0, resetPayload = 0;
   auto cycle = [&](unsigned reset, unsigned req, unsigned rz, uint64_t ra, uint64_t rl,
@@ -201,7 +202,7 @@ int main(int argc, char **argv) {
       require(succeeded(verify(root)), "standalone writer verification failed");
       std::error_code ec; llvm::raw_fd_ostream os(argv[2], ec); require(!ec, "cannot write standalone writer");
       root.print(os); os << '\n'; root.erase();
-    } else { behavior(c);mapping(c);mapping(c,true);rejection(c); }
+    } else { for(unsigned bits:{30u,31u,32u,33u,34u,35u,36u})behavior(c,bits);mapping(c);mapping(c,true);rejection(c); }
     return 0; }
   catch(const std::exception &e) { llvm::errs()<<e.what()<<'\n';return 1; }
 }

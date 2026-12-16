@@ -1,4 +1,5 @@
 // See LICENSE for license details.
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "goldengate/TSITokenEngine.h"
 #include "goldengate/AnnotationClasses.h"
 #include "goldengate/TargetUtils.h"
@@ -10,11 +11,14 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &error) {
-  constexpr llvm::StringLiteral engineName = "GGTSITokenEngine";
-  constexpr llvm::StringLiteral wrapperName = "GGTSITokenWrapper";
+static LogicalResult addTSITokenEngineOne(CircuitOp circuit, llvm::StringRef inputBoundary, unsigned index, unsigned count,
+    bool validateOnly, SmallVectorImpl<unsigned> *consumed, std::string &error) {
+  using namespace goldengate;
+  auto engineStorage=indexedTSIName("GGTSITokenEngine",index);
+  auto wrapperStorage=index+1==count?std::string("GGTSITokenWrapper"):"GGTSITokenWrapper_"+std::to_string(index);
+  llvm::StringRef engineName=engineStorage, wrapperName=wrapperStorage;
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (circuit.getName() != "GGSimulationMasterBoundWrapper")
+  if (circuit.getName() != (validateOnly || index==0 ? inputBoundary.str() : "GGTSITokenWrapper_"+std::to_string(index-1)))
     return reject("TSI token mapping requires the active SimulationMaster binding wrapper");
   FModuleOp inner;
   for (auto m : circuit.getOps<FModuleLike>()) {
@@ -24,23 +28,21 @@ LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &erro
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("TSI token mapping needs a top and retained annotations");
-  DictionaryAttr bridge; unsigned bridgeIndex = 0;
+  DictionaryAttr bridge; unsigned bridgeIndex = 0, ordinal = 0;
   for (auto [i, attr] : llvm::enumerate(raw)) {
     Annotation a(attr);
     auto widget = a.getMember<StringAttr>("widgetClass");
     if (a.isClass(AnnotationClasses::BridgeIO) && widget &&
         widget.getValue() == "firechip.goldengateimplementations.TSIBridgeModule") {
-      if (bridge) return reject("multiple TSI constructors are unsupported");
-      bridge = cast<DictionaryAttr>(attr); bridgeIndex = i;
+      if (ordinal++ == index) { bridge = cast<DictionaryAttr>(attr); bridgeIndex = i; }
     }
   }
   auto key = bridge ? bridge.getAs<DictionaryAttr>("widgetConstructorKey") : DictionaryAttr();
   auto mapping = bridge ? bridge.getAs<DictionaryAttr>("channelMapping") : DictionaryAttr();
-  auto keyClass = key ? key.getAs<StringAttr>("class") : StringAttr();
-  auto region = key ? key.getAs<StringAttr>("memoryRegionNameOpt") : StringAttr();
-  if (!keyClass || keyClass.getValue() != "firechip.bridgeinterfaces.TSIBridgeParams" ||
-      !region || region.getValue() != "MainMemory_0" || !mapping || mapping.size() != 5)
-    return reject("TSI token mapping requires the Rocket MainMemory_0 constructor and five channels");
+  bool hasMemory;
+  if(failed(getTSIMemoryMode(key,hasMemory,error)))return failure();
+  if (!mapping || mapping.size() != 5)
+    return reject("TSI token mapping requires five channels");
   auto *ctx = circuit.getContext();
   auto bit = UIntType::get(ctx, 1, false), word = UIntType::get(ctx, 32, false);
   const llvm::StringRef locals[]{"tsi_in_rev", "tsi_out_fwd", "reset", "tsi_in_fwd", "tsi_out_rev"};
@@ -69,7 +71,7 @@ LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &erro
       return reject("TSI needs five single-boundary Pipe/Decoupled channels");
     if (j == 2) {
       auto latency = info.getAs<IntegerAttr>("latency");
-      if (!latency || latency.getInt() != 1) return reject("TSI reset needs a latency-one pipe");
+      if (!latency || isa<BoolAttr>(latency) || latency.getValue().getBitWidth()>64 || latency.getInt() != 1) return reject("TSI reset needs a latency-one pipe");
     }
     auto channelClock = channel.get("clock");
     if (!channelClock || (clock && clock != channelClock)) return reject("TSI channels must share one clock");
@@ -133,13 +135,15 @@ LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &erro
   }
   std::optional<unsigned> hostClock, hostReset;
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) {
-    if (p.name == "tsi_control" || p.name == "tsi_in_deq" || p.name == "tsi_out_enq" || p.name == "tsi_queue_reset")
+    if (p.name == indexedTSIName("tsi_control",index) || p.name == indexedTSIName("tsi_in_deq",index) || p.name == indexedTSIName("tsi_out_enq",index) || p.name == indexedTSIName("tsi_queue_reset",index))
       return reject("TSI boundary already exists");
     if (p.name == "hostClock" && p.direction == Direction::In && isa<ClockType>(p.type)) hostClock = i;
     if (p.name == "hostReset" && p.direction == Direction::In && p.type == bit) hostReset = i;
   }
   bool used = false; circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (!hostClock || !hostReset || used) return reject("TSI needs host controls and an uninstantiated top");
+  if(consumed) consumed->append(std::begin(tokenPorts),std::end(tokenPorts));
+  if(validateOnly) return success();
 
   OpBuilder b(circuit.getBodyBlock(), circuit.getBodyBlock()->begin()); Location loc = circuit.getLoc();
   auto field = [&](Value v, llvm::StringRef n) -> Value { return b.create<SubfieldOp>(loc, v, n); };
@@ -189,10 +193,10 @@ LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &erro
   auto removed = [&](unsigned i) { return llvm::is_contained(tokenPorts, i); };
   SmallVector<PortInfo> ports; SmallVector<unsigned> copied;
   for (auto [i, p] : llvm::enumerate(inner.getPorts())) if (!removed(i)) { copied.push_back(i); ports.push_back(p); }
-  ports.push_back({b.getStringAttr("tsi_control"), control, Direction::Out});
-  ports.push_back({b.getStringAttr("tsi_in_deq"), queue, Direction::In});
-  ports.push_back({b.getStringAttr("tsi_out_enq"), queue, Direction::Out});
-  ports.push_back({b.getStringAttr("tsi_queue_reset"), bit, Direction::Out});
+  ports.push_back({b.getStringAttr(indexedTSIName("tsi_control",index)), control, Direction::Out});
+  ports.push_back({b.getStringAttr(indexedTSIName("tsi_in_deq",index)), queue, Direction::In});
+  ports.push_back({b.getStringAttr(indexedTSIName("tsi_out_enq",index)), queue, Direction::Out});
+  ports.push_back({b.getStringAttr(indexedTSIName("tsi_queue_reset",index)), bit, Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -247,7 +251,7 @@ LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &erro
       SmallVector<Attribute> values; for (auto v : a) values.push_back(retarget(v)); return b.getArrayAttr(values);
     }
     if (auto d = dyn_cast<DictionaryAttr>(attr)) {
-      NamedAttrList values; for (auto v : d) values.set(v.getName(), retarget(v.getValue())); return values.getDictionary(ctx);
+      NamedAttrList values; for (auto v : d) values.set(v.getName(), goldengate::isRetainedAnnotationLiteral(v.getName().getValue()) ? v.getValue() : retarget(v.getValue())); return values.getDictionary(ctx);
     }
     return attr;
   };
@@ -267,5 +271,29 @@ LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &erro
     annotations[channelIndices[j]] = channel.getDictionary(ctx);
   }
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
+  return success();
+}
+
+LogicalResult goldengate::addTSITokenEngine(CircuitOp circuit, std::string &error) {
+  return attachTSITokenEngine(circuit, "GGSimulationMasterBoundWrapper", error);
+}
+
+LogicalResult goldengate::attachTSITokenEngine(CircuitOp circuit,
+    llvm::StringRef inputBoundary, std::string &error) {
+  if (inputBoundary.empty() || circuit.getName() != inputBoundary) {
+    error = "TSI token mapping requires the selected active boundary"; return failure();
+  }
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI token mapping requires an enabled bridge";return failure();}
+  std::set<unsigned> ports;
+  for(unsigned i=0;i<count;++i) {
+    SmallVector<unsigned> consumed;
+    if(failed(addTSITokenEngineOne(circuit,inputBoundary,i,count,true,&consumed,error)))return failure();
+    for(auto port:consumed) if(!ports.insert(port).second) {
+      error="independent TSI bridges cannot share token ports";return failure();
+    }
+  }
+  for(unsigned i=0;i<count;++i)
+    if(failed(addTSITokenEngineOne(circuit,inputBoundary,i,count,false,nullptr,error)))return failure();
   return success();
 }

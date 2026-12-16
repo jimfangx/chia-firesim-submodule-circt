@@ -165,10 +165,16 @@ Value pin(InstanceOp i, StringRef n) {
       return i.getResult(p);
   throw std::runtime_error("missing pin " + n.str());
 }
-void test(MLIRContext &ctx, unsigned flight, bool selected) {
+void test(MLIRContext &ctx, unsigned flight, bool selected, unsigned addrBits=35,
+          StringRef profile="") {
   auto root = goldengate::test::makeFASEDFRFCFSWriteEgressFixture(
-      ctx, flight, selected);
+      ctx, flight, selected, 0, addrBits);
   auto c = *root->getOps<CircuitOp>().begin();
+  if (!profile.empty()) {
+    OpBuilder b(&ctx);
+    c->setAttr("goldengate.fasedDRAMProfile",b.getStringAttr(profile));
+    c->setAttr("goldengate.fasedBaseCapacity",b.getI64IntegerAttr((profile=="fcfs"||profile=="fcfs-llc")?16:32));
+  }
   std::string oldName = c.getName().str();
   auto originalModule = named(c, oldName);
   auto original = print(originalModule);
@@ -201,7 +207,10 @@ void test(MLIRContext &ctx, unsigned flight, bool selected) {
                 p.name != "fased_write_egress_req" &&
                 p.name != "fased_write_egress_resp",
             "egress/model boundary still external");
-  auto helper = named(c, "GGFASEDFRFCFSTimingModel" + std::to_string(flight));
+  auto helper = named(c, "GGFASEDFRFCFSTimingModel" + std::to_string((profile=="fcfs"||profile=="fcfs-llc")?std::min(flight,16u):flight));
+  for (StringRef name : {"arAddr","awAddr"})
+    require(*cast<UIntType>(pin(model,name).getType()).getWidth()==addrBits,
+            "timing model lost the target address width");
   require(w.drivers.at(w.key(pin(model, "clock"))) == w.arg(0),
           "host clock binding differs");
   unsigned exportCount = 0;
@@ -454,6 +463,9 @@ int main() {
     for (unsigned flight : {10, 20})
       for (bool selected : {false, true})
         test(ctx, flight, selected);
+    for (unsigned bits : {32u,33u,40u})
+      for (StringRef profile : {"fcfs","fcfs-llc","frfcfs","frfcfs-llc"})
+        for (bool selected : {false,true}) test(ctx,20,selected,bits,profile);
     rejects(ctx);
     return 0;
   } catch (const std::exception &e) {

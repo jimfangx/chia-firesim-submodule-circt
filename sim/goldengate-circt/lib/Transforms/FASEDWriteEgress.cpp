@@ -17,34 +17,37 @@
 // sampling and qualified reset/fire match SFC; request ID remains unreset.
 #include "goldengate/FASEDWriteEgress.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &error) {
-  auto geometry = getFASEDGeometry(circuit);
-  constexpr llvm::StringLiteral helperName = "GGFASEDWriteEgress";
-  bool isSelectedPrint = circuit.getName() == "GGSelectedPrintFASEDReadSchedulerWrapper";
-  llvm::StringRef wrapperName = isSelectedPrint ? "GGSelectedPrintFASEDWriteEgressWrapper"
-                                        : "GGFASEDWriteEgressWrapper";
+static LogicalResult addFASEDWriteEgressOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selectedPrint,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selectedPrint,validateOnly,"FASEDReadSchedulerWrapper","FASEDWriteEgressWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  const std::string helperName=modelName("GGFASEDWriteEgress");
   auto reject = [&](llvm::StringRef s) { error=s.str();return failure(); };
-  if (!isSelectedPrint && circuit.getName() != "GGFASEDReadSchedulerWrapper")
+  if (!stage.accepts(circuit))
     return reject("FASED write egress requires the active read scheduler wrapper");
   FModuleOp inner,engine;
   for (auto m:circuit.getOps<FModuleLike>()) {
     if (m.getModuleName()==helperName || m.getModuleName()==wrapperName)
       return reject("FASED write egress helper or wrapper already exists");
     if (m.getModuleName()==circuit.getName()) inner=dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName()=="GGFASEDTokenEngine") engine=dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName()==modelName("GGFASEDTokenEngine")) engine=dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw) return reject("FASED write egress needs top, engine and annotations");
   auto key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto edge=key?key.getAs<DictionaryAttr>("axi4Edge"):DictionaryAttr();
+  auto edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   auto widths=key?key.getAs<DictionaryAttr>("axi4Widths"):DictionaryAttr();
   auto has=[&](DictionaryAttr d,llvm::StringRef n,int v) {
-    auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();return a&&a.getValue().getBitWidth()<=64&&a.getInt()==v;
+    auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();return a&&!isa<BoolAttr>(a)&&a.getValue().getBitWidth()<=64&&a.getInt()==v;
   };
   auto reuse=edge?edge.getAs<IntegerAttr>("idReuse"):IntegerAttr();
   auto flight=edge?edge.getAs<IntegerAttr>("maxFlight"):IntegerAttr();
@@ -52,8 +55,8 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
   // Its acknowledgment width uses maxReqsPerId directly, without clamping
   // to maxFlight; maxFlight=1 still needs two bits when idReuse=2.
   if (!reuse || !flight || !edge.getAs<IntegerAttr>("maxWriteTransfer") ||
-      !validFASEDGeometry(geometry) || !has(widths, "addrBits", 35) ||
-      !has(widths, "idBits", 4))
+      !validFASEDGeometry(geometry) || !has(widths, "addrBits", geometry.addrBits) ||
+      !has(widths, "idBits", geometry.idBits))
     return reject("FASED requires a valid byte-addressable AXI data width, "
                   "transfer lengths, ID reuse and maxFlight");
 
@@ -66,7 +69,7 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
     return BundleType::get(ctx,fields);
   };
   auto flat=bundle({{"bReady",1},{"bValid",1}});
-  const llvm::StringRef names[]{"hostClock","fased_egress_reset","fased_tfire","fased_write_egress_valid","fased_host_write_responses"};
+  const std::string names[]{"hostClock",modelName("fased_egress_reset"),modelName("fased_tfire"),modelName("fased_write_egress_valid"),modelName("fased_host_write_responses")};
   const Type types[]{ClockType::get(ctx),bit,bit,bit,flat};
   const Direction dirs[]{Direction::In,Direction::Out,Direction::Out,Direction::In,Direction::In};
   unsigned indices[5];
@@ -78,14 +81,15 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
     indices[j]=*i;
   }
   for(auto p:inner.getPorts())
-    if(p.name=="fased_host_write_response"||p.name=="fased_write_egress_req"||p.name=="fased_write_egress_resp")
+    if(p.name==modelName("fased_host_write_response")||p.name==modelName("fased_write_egress_req")||p.name==modelName("fased_write_egress_resp"))
       return reject("FASED write egress boundary already exists");
   bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==inner.getName();});
   if(used) return reject("FASED write egress needs an uninstantiated top");
-  auto req=BundleType::get(ctx,{{b.getStringAttr("valid"),false,bit},{b.getStringAttr("bits"),false,uint(4)}});
-  auto write=bundle({{"user",1},{"id",4},{"resp",2}});
+  auto req=BundleType::get(ctx,{{b.getStringAttr("valid"),false,bit},{b.getStringAttr("bits"),false,uint(geometry.idBits)}});
+  auto write=bundle({{"user",1},{"id",geometry.idBits},{"resp",2}});
   auto token=BundleType::get(ctx,{{b.getStringAttr("ready"),true,bit},{b.getStringAttr("valid"),false,bit},{b.getStringAttr("bits"),false,write}});
   auto resp=BundleType::get(ctx,{{b.getStringAttr("tReady"),true,bit},{b.getStringAttr("hValid"),false,bit},{b.getStringAttr("tBits"),false,write}});
+  if(validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   SmallVector<PortInfo> hp{{b.getStringAttr("clock"),types[0],Direction::In},
       {b.getStringAttr("reset"),bit,Direction::In},{b.getStringAttr("targetFire"),bit,Direction::In},
@@ -106,23 +110,23 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
     return b.create<RegResetOp>(loc,uint(width),arg(0),arg(1),constant(width,0),name).getResult();
   };
   Value valid=reg("currReqReg_valid"),ack=reg("haveAck");
-  Value id=b.create<RegOp>(loc,uint(4),arg(0),"currReqReg_bits").getResult();
+  Value id=b.create<RegOp>(loc,uint(geometry.idBits),arg(0),"currReqReg_bits").getResult();
   SmallVector<Value> counters;
-  for(unsigned i=0;i<16;++i) counters.push_back(reg("ackCounters_"+std::to_string(i),counterWidth));
+  for(unsigned i=0;i<(1u << geometry.idBits);++i) counters.push_back(reg("ackCounters_"+std::to_string(i),counterWidth));
   Value start=both(arg(2),field(arg(3),"valid"));
   Value retire=both(both(both(arg(2),valid),ack),field(arg(5),"tReady"));
   Value retry=both(valid,neg(ack)),deqId=mux(retry,id,field(arg(3),"bits"));
   Value selected=counters.front();
-  for(unsigned i=1;i<16;++i) selected=mux(eq(deqId,constant(4,i)),counters[i],selected);
+  for(unsigned i=1;i<(1u << geometry.idBits);++i) selected=mux(eq(deqId,constant(geometry.idBits,i)),counters[i],selected);
   if(counterWidth>1) selected=neg(eq(selected,constant(counterWidth,0)));
   connect(valid,mux(start,constant(1,1),mux(retire,constant(1,0),valid)));
   connect(id,mux(start,field(arg(3),"bits"),id));
   connect(ack,mux(either(retry,start),selected,ack));
   Value enq=field(arg(4),"valid"),enqId=field(field(arg(4),"bits"),"id");
   Value cancel=both(both(retire,enq),eq(id,enqId));
-  for(unsigned i=0;i<16;++i) {
+  for(unsigned i=0;i<(1u << geometry.idBits);++i) {
     if(counterWidth==1) {
-      Value change=both(neg(cancel),either(both(enq,eq(enqId,constant(4,i))),both(retire,eq(id,constant(4,i)))));
+      Value change=both(neg(cancel),either(both(enq,eq(enqId,constant(geometry.idBits,i))),both(retire,eq(id,constant(geometry.idBits,i)))));
       // Width one: increment and decrement both toggle, without saturation.
       connect(counters[i],mux(change,neg(counters[i]),counters[i]));
     } else {
@@ -132,8 +136,8 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
       // width, including overflow and underflow. Do not saturate at idReuse.
       increment=b.create<BitsPrimOp>(loc,increment,counterWidth-1,0);
       decrement=b.create<BitsPrimOp>(loc,decrement,counterWidth-1,0);
-      Value next=mux(both(enq,eq(enqId,constant(4,i))),increment,
-                     mux(both(retire,eq(id,constant(4,i))),decrement,counters[i]));
+      Value next=mux(both(enq,eq(enqId,constant(geometry.idBits,i))),increment,
+                     mux(both(retire,eq(id,constant(geometry.idBits,i))),decrement,counters[i]));
       connect(counters[i],mux(cancel,counters[i],next));
     }
   }
@@ -146,9 +150,9 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
   for(auto [i,p]:llvm::enumerate(inner.getPorts()))
     if(i!=indices[3]&&i!=indices[4]) {copied.push_back(i);ports.push_back(p);}
   unsigned added=ports.size();
-  ports.push_back({b.getStringAttr("fased_host_write_response"),token,Direction::In});
-  ports.push_back({b.getStringAttr("fased_write_egress_req"),req,Direction::In});
-  ports.push_back({b.getStringAttr("fased_write_egress_resp"),resp,Direction::Out});
+  ports.push_back({b.getStringAttr(modelName("fased_host_write_response")),token,Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_write_egress_req")),req,Direction::In});
+  ports.push_back({b.getStringAttr(modelName("fased_write_egress_resp")),resp,Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -173,9 +177,9 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
       if(ref.consume_front(modulePrefix)) {
         auto n=ref.take_front(ref.find_first_of(".["));
         for(auto i:copied)if(n==inner.getPortName(i)){suffix="|"+wrapperName.str()+">"+ref.str();break;}
-        if(ref=="fased_write_egress_valid")suffix="|"+wrapperName.str()+">fased_write_egress_resp.hValid";
-        if(ref=="fased_host_write_responses.bReady")suffix="|"+wrapperName.str()+">fased_host_write_response.ready";
-        if(ref=="fased_host_write_responses.bValid")suffix="|"+wrapperName.str()+">fased_host_write_response.valid";
+        if(ref==modelName("fased_write_egress_valid"))suffix="|"+wrapperName.str()+(">"+modelName("fased_write_egress_resp.hValid"));
+        if(ref==modelName("fased_host_write_responses.bReady"))suffix="|"+wrapperName.str()+(">"+modelName("fased_host_write_response.ready"));
+        if(ref==modelName("fased_host_write_responses.bValid"))suffix="|"+wrapperName.str()+(">"+modelName("fased_host_write_response.valid"));
       }
       return b.getStringAttr(newPrefix+suffix);
     }
@@ -185,4 +189,8 @@ LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit, std::string &er
   };
   SmallVector<Attribute> annotations;for(auto a:raw)annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));circuit.setName(wrapperName);return success();
+}
+
+LogicalResult goldengate::addFASEDWriteEgress(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDWriteEgressOne);
 }

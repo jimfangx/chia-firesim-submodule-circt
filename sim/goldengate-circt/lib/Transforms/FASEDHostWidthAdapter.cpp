@@ -1,6 +1,6 @@
 // See LICENSE for license details.
 #include "goldengate/FASEDHostWidthAdapter.h"
-#include "goldengate/FASEDGeometry.h"
+#include "goldengate/FASEDHostStages.h"
 #include "mlir/IR/Builders.h"
 #include <tuple>
 using namespace mlir;
@@ -10,7 +10,12 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
                                                            BundleType host,
                                                            FModuleOp &result,
                                                            std::string &error) {
-  auto g = getFASEDGeometry(circuit);
+  return materializeFASEDHostWidthAdapter(circuit,target,host,
+      getFASEDGeometry(circuit),"GGFASEDHostWidthAdapter",result,error);
+}
+LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
+    BundleType target,BundleType host,const FASEDGeometry &g,StringRef name,
+    FModuleOp &result,std::string &error,bool validateOnly) {
   if (!validFASEDGeometry(g) || g.dataBits == 64 ||
       uint64_t(std::max(g.readBeats, g.writeBeats)) *
               std::max(1u, g.dataBits / 64) >
@@ -20,10 +25,21 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
     return failure();
   }
   for (auto m : circuit.getOps<FModuleLike>())
-    if (m.getModuleName() == "GGFASEDHostWidthAdapter") {
+    if (m.getModuleName() == name) {
       error = "FASED host width adapter symbol already exists";
       return failure();
     }
+  auto rawBase=circuit->getAttr("goldengate.fasedBaseCapacity");
+  auto base=dyn_cast_or_null<IntegerAttr>(rawBase);
+  if((rawBase&&(!base||isa<BoolAttr>(rawBase)||base.getValue().getBitWidth()>64||
+       (base.getInt()!=16&&base.getInt()!=32))) ||
+      target!=getFASEDHostMasterType(circuit.getContext(),g.addrBits,g.idBits,g.dataBits)||
+      host!=getFASEDHostMasterType(circuit.getContext(),g.addrBits,g.idBits)) {
+    error="FASED width adapter requires exact constructor-sized AXI bundles and base capacity 16/32";
+    return failure();
+  }
+  if(validateOnly)return success();
+  unsigned ids=1u<<g.idBits;
   auto *ctx = circuit.getContext();
   OpBuilder b(ctx);
   auto loc = circuit.getLoc();
@@ -35,7 +51,7 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
   unsigned readSlots = llvm::PowerOf2Ceil(g.idReuse);
   unsigned readPtrBits = std::max(1u, llvm::Log2_64(readSlots));
   unsigned readCountBits = llvm::Log2_64_Ceil(readSlots + 1);
-  unsigned writeSlots = llvm::PowerOf2Ceil(getFASEDEffectiveCapacity(circuit));
+  unsigned writeSlots = llvm::PowerOf2Ceil(getFASEDEffectiveCapacity(circuit,g));
   unsigned writePtrBits = std::max(1u, llvm::Log2_64(writeSlots));
   unsigned writeCountBits = llvm::Log2_64_Ceil(writeSlots + 1);
   SmallVector<PortInfo> ports{
@@ -45,7 +61,7 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
       {b.getStringAttr("out"), host, Direction::Out}};
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto m = b.create<FModuleOp>(loc,
-                               b.getStringAttr("GGFASEDHostWidthAdapter"),
+                               b.getStringAttr(name),
                                ConventionAttr::get(ctx, Convention::Internal),
                                ports);
   b.setInsertionPointToStart(m.getBodyBlock());
@@ -188,7 +204,7 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
     con(writeOffsets[i],
         mux(push,
             b.create<BitsPrimOp>(
-                loc, f(f(sourceAW, "bits"), "addr"), offsetBits - 1, 0),
+                loc, (g.addrBits<offsetBits?Value(b.create<PadPrimOp>(loc,f(f(sourceAW, "bits"), "addr"),offsetBits)):f(f(sourceAW, "bits"), "addr")), offsetBits - 1, 0),
             mux(advance,
                 advanceOffset(writeOffsets[i], writeSizes[i]),
                 writeOffsets[i])));
@@ -196,8 +212,8 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
   // Read metadata is queued per AXI ID, allowing host-response interleaving.
   SmallVector<Value> readCount, readEnq, readDeq, readSegment, readData,
       readResp;
-  SmallVector<SmallVector<Value>> readSizes(16), readOffsets(16);
-  for (unsigned id = 0; id < 16; ++id) {
+  SmallVector<SmallVector<Value>> readSizes(ids), readOffsets(ids);
+  for (unsigned id = 0; id < ids; ++id) {
     std::string tag = std::to_string(id);
     readCount.push_back(reg("readCount" + tag, readCountBits));
     readEnq.push_back(reg("readEnq" + tag, readPtrBits));
@@ -214,20 +230,20 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
   }
   Value arId = f(f(sourceAR, "bits"), "id"), rId = f(f(destR, "bits"), "id");
   Value readSpace = b.create<LTPrimOp>(
-      loc, select(readCount, arId, 4), c(readCountBits, readSlots));
+      loc, select(readCount, arId, g.idBits), c(readCountBits, readSlots));
   Value rSize, rOffset;
   SmallVector<Value> headSizes, headOffsets;
-  for (unsigned id = 0; id < 16; ++id) {
+  for (unsigned id = 0; id < ids; ++id) {
     headSizes.push_back(select(readSizes[id], readDeq[id], readPtrBits));
     headOffsets.push_back(select(readOffsets[id], readDeq[id], readPtrBits));
   }
-  rSize = select(headSizes, rId, 4);
-  rOffset = select(headOffsets, rId, 4);
-  Value segment = select(readSegment, rId, 4),
+  rSize = select(headSizes, rId, g.idBits);
+  rOffset = select(headOffsets, rId, g.idBits);
+  Value segment = select(readSegment, rId, g.idBits),
         finalRead = eq(segment, splitLast(rSize));
   Value rOutValid = reg("responseValid", 1),
         rOutData = reg("responseData", g.dataBits),
-        rOutId = reg("responseId", 4), rOutLast = reg("responseLast", 1),
+        rOutId = reg("responseId", g.idBits), rOutLast = reg("responseLast", 1),
         rOutResp = reg("responseResp", 2);
   con(f(sourceR, "valid"), rOutValid);
   for (auto [name, value] : {std::pair<StringRef, Value>{"data", rOutData},
@@ -242,7 +258,7 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
   con(rOutValid,
       mux(rEmit, c(1, 1), mux(f(sourceR, "ready"), c(1, 0), rOutValid)));
   Value oldData = mux(
-      eq(segment, c(laneBits, 0)), c(g.dataBits, 0), select(readData, rId, 4));
+      eq(segment, c(laneBits, 0)), c(g.dataBits, 0), select(readData, rId, g.idBits));
   Value readLane = lane(rOffset, segment), merged;
   if (downsize) {
     for (int i = int(ratio) - 1; i >= 0; --i) {
@@ -263,7 +279,7 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
                    merged);
   }
   Value oldResp =
-            mux(eq(segment, c(laneBits, 0)), c(2, 0), select(readResp, rId, 4)),
+            mux(eq(segment, c(laneBits, 0)), c(2, 0), select(readResp, rId, g.idBits)),
         newResp = f(f(destR, "bits"), "resp");
   Value mergedResp =
       mux(b.create<GTPrimOp>(loc, newResp, oldResp), newResp, oldResp);
@@ -272,11 +288,11 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
   con(rOutLast, mux(rEmit, f(f(destR, "bits"), "last"), rOutLast));
   con(rOutResp, mux(rEmit, mergedResp, rOutResp));
   Value arPush = a(f(sourceAR, "valid"), f(sourceAR, "ready"));
-  for (unsigned id = 0; id < 16; ++id) {
-    Value push = a(arPush, eq(arId, c(4, id))),
-          pop = a(rPop, eq(rId, c(4, id)));
-    Value beat = a(rFire, eq(rId, c(4, id))),
-          word = a(rEmit, eq(rId, c(4, id)));
+  for (unsigned id = 0; id < ids; ++id) {
+    Value push = a(arPush, eq(arId, c(g.idBits, id))),
+          pop = a(rPop, eq(rId, c(g.idBits, id)));
+    Value beat = a(rFire, eq(rId, c(g.idBits, id))),
+          word = a(rEmit, eq(rId, c(g.idBits, id)));
     con(readCount[id], countNext(readCount[id], push, pop, readCountBits));
     con(readEnq[id],
         mux(push, increment(readEnq[id], readPtrBits, readSlots), readEnq[id]));
@@ -298,7 +314,7 @@ LogicalResult goldengate::materializeFASEDHostWidthAdapter(CircuitOp circuit,
       con(readOffsets[id][i],
           mux(enqueue,
               b.create<BitsPrimOp>(
-                  loc, f(f(sourceAR, "bits"), "addr"), offsetBits - 1, 0),
+                  loc, (g.addrBits<offsetBits?Value(b.create<PadPrimOp>(loc,f(f(sourceAR, "bits"), "addr"),offsetBits)):f(f(sourceAR, "bits"), "addr")), offsetBits - 1, 0),
               mux(advance,
                   advanceOffset(readOffsets[id][i], readSizes[id][i]),
                   readOffsets[id][i])));

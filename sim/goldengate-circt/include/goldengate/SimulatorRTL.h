@@ -13,13 +13,14 @@ namespace goldengate {
 // only modules forwarding through a unique `sim` instance are candidates.
 // Native CIRCT inlining maintains connections, annotations and inner symbols.
 // Anonymous side effects remain unnamed; named declarations retain uniqueness.
-// The serialized archive remains historical; inline blackboxes are attached
+// The serialized archive remains historical; inline/path sources are attached
 // before dead-module elimination and must not be replayed afterwards.
 // Failure leaves the source IR unchanged. Repeated calls are a no-op.
 mlir::LogicalResult normalizeHostHierarchy(mlir::ModuleOp source,
                                          llvm::StringRef outputFilename,
                                          unsigned &inlinedWrappers,
-                                         std::string &error);
+                                         std::string &error,
+                                         llvm::StringRef inputFilename = {});
 // Attach CIRCT's existing guarded initialization fragments to outlined memory
 // modules before single-file export. Establish guarded MEM/REG randomization in
 // the general header before its prolog is fixed, independent of module order.

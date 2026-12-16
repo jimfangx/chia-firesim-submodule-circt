@@ -7,17 +7,32 @@
 #include "goldengate/FASEDGeometry.h"
 #include <array>
 #include <tuple>
+#include "llvm/Support/MathExtras.h"
 using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::materializeFASEDLLCModel(
     CircuitOp circuit,FModuleOp &result,std::string &error) {
+  return materializeFASEDLLCBank(circuit,{},result,error);
+}
+LogicalResult goldengate::materializeFASEDLLCBank(
+    CircuitOp circuit,const FASEDLLCBankOptions &options,FModuleOp &result,std::string &error) {
+  if(options.sets<4||options.sets>4096||!llvm::isPowerOf2_32(options.sets)||
+      options.bankBits>13||options.bankIndex>=(1u<<options.bankBits)) {
+    error="LLC bank requires bounded power-of-two sets and a valid bank index";return failure();
+  }
+  unsigned setBits=llvm::Log2_32(options.sets);
+  unsigned setControlBits=std::max(1u,unsigned(llvm::Log2_32_Ceil(setBits)));
+
   for(auto module:circuit.getOps<FModuleLike>())
     for(auto name:{"GGFASEDLLCModel","GGFASEDLLCMetadata","GGFASEDLLCMSHRTable"})
       if(module.getModuleName()==name) {error="LLC model requires free model, metadata and MSHR symbols";return failure();}
   auto geometry = getFASEDGeometry(circuit);
+  if (!validFASEDGeometry(geometry) || geometry.addrBits<=3 || geometry.idBits<3) {
+    error="FASED LLC requires valid target geometry wider than the minimum block and at least three ID bits"; return failure();
+  }
   FModuleOp metadata,table;
-  if(failed(materializeFASEDLLCMetadata(circuit,metadata,error)) ||
-     failed(materializeFASEDLLCMSHRTable(circuit,table,error)))return failure();
+  if(failed(materializeFASEDLLCMetadata(circuit,metadata,error,options.sets)) ||
+     failed(materializeFASEDLLCMSHRTable(circuit,table,error,options.sets)))return failure();
   auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
   auto u=[&](unsigned w){return UIntType::get(ctx,w,false);};
   SmallVector<PortInfo> ports;
@@ -29,15 +44,15 @@ LogicalResult goldengate::materializeFASEDLLCModel(
   auto req=[&](StringRef n,bool input){
     port((n+"Valid").str(),1,input?Direction::In:Direction::Out);
     port((n+"Ready").str(),1,input?Direction::Out:Direction::In);
-    for(auto [suffix,width]:{std::pair<const char*,unsigned>{"Id",4},{"Len",8},{"Addr",35}})
+    for(auto [suffix,width]:{std::pair<const char*,unsigned>{"Id",geometry.idBits},{"Len",8},{"Addr",geometry.addrBits}})
       port((n+suffix).str(),width,input?Direction::In:Direction::Out);
   };
   req("ar",true);req("aw",true);in("wValid");out("wReady");in("wLast");
-  out("rRespValid");in("rRespReady");out("rRespId",4);out("rRespLen",8);
-  out("wRespValid");in("wRespReady");out("wRespId",4);
+  out("rRespValid");in("rRespReady");out("rRespId",geometry.idBits);out("rRespLen",8);
+  out("wRespValid");in("wRespReady");out("wRespId",geometry.idBits);
   req("memAr",false);req("memAw",false);out("memWValid");in("memWReady");out("memWLast");
-  in("memRValid");out("memRReady");in("memRId",4);in("memBValid");out("memBReady");in("memBId",4);
-  in("wayBits",2);in("setBits",4);in("blockBits",3);in("activeMSHRs",4);
+  in("memRValid");out("memRReady");in("memRId",geometry.idBits);in("memBValid");out("memBReady");in("memBId",geometry.idBits);
+  in("wayBits",2);in("setBits",setControlBits);in("blockBits",3);in("activeMSHRs",4);
   for(auto n:{"misses","writebacks","refills"})out(n,32);
   out("peakMSHRs",4);out("state",3);out("busy",8);
   for(auto n:{"hitValid","emptyValid","evictDirty","readStart","writeStart","refillStart"})out(n);
@@ -45,7 +60,7 @@ LogicalResult goldengate::materializeFASEDLLCModel(
   for(auto [m,n,renamed]:{std::tuple<FModuleOp,const char*,const char*>{table,"entries","mshrEntries"},
       {metadata,"metadata","metadata"}})
     for(auto p:m.getPorts())if(p.getName()==n)ports.push_back({b.getStringAttr(renamed),p.type,Direction::Out});
-  out("stage1Set",12);out("stage1Tag",35);out("lfsr",16);out("selectedWayOH",8);
+  out("stage1Set",setBits);out("stage1Tag",geometry.addrBits);out("lfsr",16);out("selectedWayOH",8);
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto module=b.create<FModuleOp>(loc,b.getStringAttr("GGFASEDLLCModel"),ConventionAttr::get(ctx,Convention::Internal),ports);
   b.setInsertionPointToStart(module.getBodyBlock());
@@ -77,7 +92,7 @@ LogicalResult goldengate::materializeFASEDLLCModel(
     Value push=a(valid,canEnq),pop=a(canDeq,ready);
     update(enq,mux(push,n(enq),enq));update(deq,mux(pop,n(deq),deq));
     update(fullFlag,mux(b.create<XorPrimOp>(loc,push,pop),push,fullFlag));
-    std::array<Value,3> data{id,len,addr},head;std::array<unsigned,3> widths{4,8,35};
+    std::array<Value,3> data{id,len,addr},head;std::array<unsigned,3> widths{geometry.idBits,8,geometry.addrBits};
     for(unsigned f=0;f<3;++f) {
       std::array<Value,2> slots;
       for(unsigned i=0;i<2;++i) {
@@ -93,8 +108,8 @@ LogicalResult goldengate::materializeFASEDLLCModel(
   Queue writes=queue("writes",arg("awValid"),arg("awId"),arg("awLen"),arg("awAddr"),writeReady);
   con(arg("arReady"),reads.ready);con(arg("awReady"),writes.ready);
   Value needRefill=wire("needRefill",1),needWriteback=wire("needWriteback",1);
-  Value refillAddr=wire("refillAddress",35),writebackAddr=wire("writebackAddress",35),blockLen=wire("blockLength",8);
-  Value mshrId=b.create<PadPrimOp>(loc,tp("nextIndex"),4);
+  Value refillAddr=wire("refillAddress",geometry.addrBits),writebackAddr=wire("writebackAddress",geometry.addrBits),blockLen=wire("blockLength",8);
+  Value mshrId=b.create<PadPrimOp>(loc,tp("nextIndex"),geometry.idBits);
   Queue memReads=queue("memReads",needRefill,mshrId,blockLen,refillAddr,arg("memArReady"));
   Queue memWrites=queue("memWrites",needWriteback,mshrId,blockLen,writebackAddr,arg("memAwReady"));
   for(auto [prefix,q]:{std::pair<const char*,Queue>{"memAr",memReads},{"memAw",memWrites}}) {
@@ -116,20 +131,38 @@ LogicalResult goldengate::materializeFASEDLLCModel(
   Value start=o(readStart,writeStart);
   auto maskSet=[&](Value addr)->Value {
     Value shifted=b.create<DShrPrimOp>(loc,addr,arg("blockBits"));
-    Value mask=trim(b.create<SubPrimOp>(loc,b.create<DShlPrimOp>(loc,c(1,1),arg("setBits")),c(16,1)),12);
-    return a(trim(shifted,12),mask);
+    Value mask=trim(b.create<SubPrimOp>(loc,b.create<DShlPrimOp>(loc,c(1,1),arg("setBits")),c(16,1)),setBits);
+    return a(geometry.addrBits < setBits ? resized(shifted,setBits) : trim(shifted,setBits),mask);
   };
-  Value readSet=maskSet(reads.addr),writeSet=maskSet(writes.addr);
+  auto bankLocal=[&](Value addr)->Value {
+    if(!options.bankBits)return addr;
+    unsigned width=std::max(1u,unsigned(llvm::Log2_32_Ceil(options.bankBits+1)));
+    Value shift=b.create<AddPrimOp>(loc,arg("blockBits"),c(width,options.bankBits));
+    Value lines=b.create<DShrPrimOp>(loc,addr,shift);
+    Value upper=resized(b.create<DShlPrimOp>(loc,lines,arg("blockBits")),geometry.addrBits);
+    Value mask=resized(b.create<SubPrimOp>(loc,b.create<DShlPrimOp>(loc,c(1,1),arg("blockBits")),c(1,1)),geometry.addrBits);
+    return o(upper,a(addr,mask));
+  };
+  Value localRead=bankLocal(reads.addr),localWrite=bankLocal(writes.addr);
+  Value readSet=maskSet(localRead),writeSet=maskSet(localWrite);
   Value tagShift=b.create<AddPrimOp>(loc,arg("blockBits"),arg("setBits"));
-  Value tag=b.create<DShrPrimOp>(loc,mux(writeStart,writes.addr,reads.addr),tagShift);
+  Value tag=b.create<DShrPrimOp>(loc,mux(writeStart,localWrite,localRead),tagShift);
   con(mp("lookupStart"),start);con(mp("lookupSet"),mux(writeStart,writeSet,readSet));con(mp("lookupTag"),tag);
   con(tp("readSet"),readSet);con(tp("writeSet"),writeSet);
   Value shift = trim(
       b.create<SubPrimOp>(loc, arg("blockBits"), c(3, geometry.byteBits())), 3);
   con(blockLen,trim(b.create<SubPrimOp>(loc,b.create<DShlPrimOp>(loc,c(1,1),shift),c(8,1)),8));
   auto physical=[&](Value set,Value tag)->Value {
-    Value setPart=resized(b.create<DShlPrimOp>(loc,set,arg("blockBits")),35);
-    Value tagPart=resized(b.create<DShlPrimOp>(loc,tag,tagShift),35);return o(setPart,tagPart);
+    Value setPart=resized(b.create<DShlPrimOp>(loc,set,arg("blockBits")),geometry.addrBits);
+    Value tagPart=resized(b.create<DShlPrimOp>(loc,tag,tagShift),geometry.addrBits);
+    Value physical=o(setPart,tagPart);
+    if(options.bankBits) {
+      Value restored=resized(b.create<ShlPrimOp>(loc,physical,options.bankBits),geometry.addrBits);
+      unsigned width=std::max(1u,unsigned(llvm::Log2_32_Ceil(options.bankIndex+1)));
+      Value select=resized(b.create<DShlPrimOp>(loc,c(width,options.bankIndex),arg("blockBits")),geometry.addrBits);
+      physical=o(restored,select);
+    }
+    return physical;
   };
   con(refillAddr,physical(mp("stage1Set"),mp("stage1Tag")));
   con(writebackAddr,physical(mp("stage1Set"),mp("evictTag")));

@@ -1,0 +1,36 @@
+{
+  "description": "Original complete CPUManagedStreamEngine with two source and two sink FIFOs of depths three and five; native transport boundaries observe the original FIFO handshake. Source and width adapters compiled from current source.",
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/core/StreamEngine.scala": "76327c60c3cdd63ec469cdd56d60e40a0eae12c1eeebee6a61584f9df8e8e8dd",
+    "sims/firesim/sim/midas/src/main/scala/midas/core/CPUManagedStreamEngine.scala": "e029f3267398fc6fde381c650cfbb48b5bf5d751466e79627911bd9bc78e1fd1",
+    "automation/config_matrix/reference/CPUManagedNarrowStreamsReference.scala": "4b6a25f27a1cbced64217570095e45528b9f2b3a7773dfc4d8465b6a553f891c",
+    "sims/firesim/sim/midas/targetutils/src/main/scala/midas/Utils.scala": "2b223643f978f29e749c453a5db405970135b27415df8775e318bcdd0d7b8064",
+    "sims/firesim/sim/midas/targetutils/src/main/scala/midas/xdc/RAMStyleHint.scala": "c9de47ac4ad9a6fb149232a3efefa5517d9bd72eb7137d61ac59847acf633321",
+    "sims/firesim/sim/midas/targetutils/src/main/scala/midas/xdc/XDCAnnotation.scala": "60dbf7c926ce125ff59906d670f69624463b4c4ba5403670969d114832d4caa9"
+  },
+  "rows": [
+    {
+      "width": 128,
+      "verilog_sha256": "e6563efdf5b63d32a8774445888e3526763ffa91ab547110d3300f1e7392dcf2",
+      "gzip_sha256": "b8b869d5d48cbc01868516315aaccc9d26425b6b2898d4db98f535595b50a46e"
+    },
+    {
+      "width": 256,
+      "verilog_sha256": "99e0ee50d465c27991a6c390e729a5bb8a12221e5a659744e36c2478ce79c02e",
+      "gzip_sha256": "8d3dac7b658466a0c6f44dd5e21bad2355c85de2f12777a9fd9af5fd0ae46581"
+    },
+    {
+      "width": 512,
+      "verilog_sha256": "20127dfa360a8df9bf73b91f59d50a23b557b4024c050ef18ffb1d0a8bd842cb",
+      "gzip_sha256": "958e1b7db075471478b517e03e3f53f32191bf7aec1e860715ad7c864f5ce4b8"
+    }
+  ],
+  "scalac_receipt_sha256": "3b8f981c2b1d18583dfb3008a3d360f80c94f2a3657c61bc3bb508666cb6f6dd",
+  "unsupported_smaller_width_evidence": {
+    "width": 8,
+    "reason": "CPUManagedStreamEngine advertises maxTransfer 4096, exceeding AXI maximum 256 bytes on an 8-bit bus",
+    "log_sha256": "9178f8f2c1c39b2c7a331e03fdc89e912d7f77932b648da7c5314c5102e27f73"
+  }
+}

@@ -11,6 +11,7 @@
 // copy ports and transfer targets. The combined API retains atomic preflight.
 // Output invariants: five registers, synchronous reset for four; all three
 // slots are ReadWrite, as Widget.attach defaults, regardless of genRO/WO name.
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "goldengate/SimulationMaster.h"
 #include "mlir/IR/Builders.h"
 #include <functional>
@@ -29,10 +30,10 @@ BundleType masterMCRType(MLIRContext *ctx) {
   return BundleType::get(ctx, {{b.getStringAttr("read"), false, words},
       {b.getStringAttr("write"), true, words}, {b.getStringAttr("wstrb"), true, uint(4)}});
 }
-LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
+LogicalResult attachmentTop(CircuitOp circuit, llvm::StringRef inputBoundary, FModuleOp &inner,
     std::optional<unsigned> &clock, std::optional<unsigned> &reset, std::string &error) {
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGControlWriteTrackerWrapper")
+  if (inputBoundary.empty() || circuit.getName() != inputBoundary)
     return reject("SimulationMaster bank requires the control write tracker wrapper");
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getName() == wrapperName)
@@ -124,9 +125,14 @@ LogicalResult goldengate::materializeSimulationMasterBank(CircuitOp circuit,
 
 LogicalResult goldengate::attachSimulationMasterBank(CircuitOp circuit,
     FModuleOp bank, std::string &error) {
+  return attachSimulationMasterBank(circuit, bank, "GGControlWriteTrackerWrapper", error);
+}
+
+LogicalResult goldengate::attachSimulationMasterBank(CircuitOp circuit,
+    FModuleOp bank, llvm::StringRef inputBoundary, std::string &error) {
   FModuleOp inner;
   std::optional<unsigned> clock, reset;
-  if (failed(attachmentTop(circuit, inner, clock, reset, error))) return failure();
+  if (failed(attachmentTop(circuit, inputBoundary, inner, clock, reset, error))) return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
   if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
     return reject("SimulationMaster attachment requires its materialized bank in this circuit");
@@ -179,7 +185,7 @@ LogicalResult goldengate::attachSimulationMasterBank(CircuitOp circuit,
       return b.getStringAttr(newPrefix + suffix);
     }
     if (auto arr = dyn_cast<ArrayAttr>(a)) { SmallVector<Attribute> vs; for (auto v : arr) vs.push_back(retarget(v)); return b.getArrayAttr(vs); }
-    if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), retarget(v.getValue())); return vs.getDictionary(ctx); }
+    if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), goldengate::isRetainedAnnotationLiteral(v.getName().getValue()) ? v.getValue() : retarget(v.getValue())); return vs.getDictionary(ctx); }
     return a;
   };
   circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(wrapperName);
@@ -192,7 +198,7 @@ LogicalResult goldengate::addSimulationMasterBank(CircuitOp circuit,
   std::optional<unsigned> clock, reset;
   // Preserve the combined API's atomic failure contract: validate the top
   // before materialization, whose only additional precondition is a free name.
-  if (failed(attachmentTop(circuit, inner, clock, reset, error)) ||
+  if (failed(attachmentTop(circuit, "GGControlWriteTrackerWrapper", inner, clock, reset, error)) ||
       failed(materializeSimulationMasterBank(circuit, bank, error))) return failure();
   return attachSimulationMasterBank(circuit, bank, error);
 }

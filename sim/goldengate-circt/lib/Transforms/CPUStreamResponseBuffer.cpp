@@ -15,6 +15,7 @@
 // MMIO binding and complete platform emission remain separate stages.
 #include "goldengate/TracerVTokenEngine.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -28,6 +29,9 @@ LogicalResult goldengate::addCPUStreamResponseBuffer(CircuitOp circuit,
 LogicalResult goldengate::attachCPUStreamResponseBuffer(
     CircuitOp circuit, llvm::StringRef inputBoundary, llvm::StringRef wrapperName,
     std::string &error) {
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
   if (circuit.getName() != inputBoundary)
     return reject("CPU R buffer requires the selected active boundary");
@@ -46,7 +50,7 @@ LogicalResult goldengate::attachCPUStreamResponseBuffer(
   auto bit = uint(1);
   const llvm::StringRef names[]{"hostClock", "hostReset", "cpu_stream_r_ready", "cpu_stream_r_valid",
       "cpu_stream_r_bits_id", "cpu_stream_r_bits_data", "cpu_stream_r_bits_resp", "cpu_stream_r_bits_last"};
-  const unsigned widths[]{0, 1, 1, 1, 16, 512, 2, 1};
+  const unsigned widths[]{0, 1, 1, 1, cpuIDBits, cpuDataBits, 2, 1};
   unsigned indices[8];
   for (unsigned j = 0; j < 8; ++j) {
     std::optional<unsigned> found;
@@ -106,8 +110,8 @@ LogicalResult goldengate::attachCPUStreamResponseBuffer(
     // RAM even during reset; no empty bypass or full-with-pop acceptance.
     return queue;
   };
-  auto payload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(16)},
-      {b.getStringAttr("data"), false, uint(512)}, {b.getStringAttr("resp"), false, uint(2)},
+  auto payload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(cpuIDBits)},
+      {b.getStringAttr("data"), false, uint(cpuDataBits)}, {b.getStringAttr("resp"), false, uint(2)},
       {b.getStringAttr("last"), false, bit}});
   auto queue = makeQueue(queueName, payload);
   b.setInsertionPointToEnd(circuit.getBodyBlock());

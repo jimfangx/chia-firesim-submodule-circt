@@ -2,16 +2,17 @@
 // Oracle: FASEDMemoryTimingModel.scala nastiToHostDRAM and
 // junctions/nasti.scala AXI4NastiAssigner.toAXI4Slave.
 // Requires: active control master, retained constructor/target metadata and
-// exact recorded Rocket 35/64/4-bit NASTI request and response boundaries.
-// Consumes: three split host bundles; creates one stateless AXI master wrapper.
+// exact constructor-sized NASTI request and response boundaries for every model.
+// Consumes: each model's three split host bundles; creates independent AXI masters.
 // Preserves: all inner state, clocks, response errors, accepted transactions,
 // and annotation classes. Mapped leaf targets follow the assembled boundary;
 // discarded NASTI metadata and whole split-bundle targets remain on inner sim.
 // Output: pre-translation AXI memory master. DRAM translation, deinterleaving,
 // width adaptation and LoadMem arbitration are separate subsequent transforms.
 #include "goldengate/FASEDHostMemory.h"
+#include "goldengate/RetainedAnnotationLiterals.h"
 #include "mlir/IR/Builders.h"
-#include "goldengate/FASEDGeometry.h"
+#include "goldengate/FASEDHostStages.h"
 #include "goldengate/FASEDHostWidthAdapter.h"
 #include <functional>
 #include <map>
@@ -19,20 +20,23 @@
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,
-                                             std::string &error) {
-  auto geometry = goldengate::getFASEDGeometry(circuit);
-  constexpr llvm::StringLiteral inputName = "GGControlMasterWrapper";
-  constexpr llvm::StringLiteral wrapperName = "GGFASEDHostMemoryWrapper";
+static LogicalResult bindHostModel(CircuitOp circuit,unsigned index,unsigned count,
+    bool validateOnly,StringRef inputBoundary,std::string &error) {
+  goldengate::FASEDModelStage stage(index,count,false,validateOnly,
+      "ControlMasterWrapper","FASEDHostMemoryWrapper");
+  if(!inputBoundary.empty())stage.predecessor=inputBoundary.str();
+  auto geometry=stage.geometry(circuit);
+  std::string inputStorage=circuit.getName().str();StringRef inputName(inputStorage);
+  StringRef wrapperName(stage.wrapper);
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != inputName)
+  if (!stage.accepts(circuit))
     return reject("FASED host memory requires the active control master");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == wrapperName)
       return reject("FASED host memory wrapper already exists");
     if (m.getModuleName() == inputName) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getModuleName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getModuleName() == stage.name("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !engine || !raw)
@@ -41,27 +45,27 @@ LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,
   auto widths = key ? key.getAs<DictionaryAttr>("axi4Widths") : DictionaryAttr();
   auto has = [&](llvm::StringRef n, int v) {
     auto a = widths ? widths.getAs<IntegerAttr>(n) : IntegerAttr();
-    return a && a.getInt() == v;
+    return a && !isa<BoolAttr>(a) && a.getValue().getBitWidth()<=64 && a.getInt() == v;
   };
-  if (!has("addrBits", 35) || !validFASEDGeometry(geometry) ||
-      !has("idBits", 4))
-    return reject("FASED host memory supports the recorded 35/64/4-bit profile");
+  if (!has("addrBits", geometry.addrBits) || !goldengate::validFASEDGeometry(geometry) ||
+      !has("idBits", geometry.idBits))
+    return reject("FASED host memory supports the constructor-sized NASTI profile");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx,w,false); };
   struct Field { const char *name; unsigned width; };
-  const Field address[]{{"user",1},{"id",4},{"region",4},{"qos",4},{"prot",3},
-    {"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",35}};
+  const Field address[]{{"user",1},{"id",geometry.idBits},{"region",4},{"qos",4},{"prot",3},
+    {"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}};
   const Field data[]{{"user", 1},
                      {"strb", geometry.dataBits / 8},
-                     {"id", 4},
+                     {"id", geometry.idBits},
                      {"last", 1},
                      {"data", geometry.dataBits}};
   const Field read[]{{"user", 1},
-                     {"id", 4},
+                     {"id", geometry.idBits},
                      {"last", 1},
                      {"data", geometry.dataBits},
                      {"resp", 2}};
-  const Field write[]{{"user",1},{"id",4},{"resp",2}};
+  const Field write[]{{"user",1},{"id",geometry.idBits},{"resp",2}};
   auto payload = [&](ArrayRef<Field> fs, bool axi) {
     SmallVector<BundleType::BundleElement> fields;
     for (auto f : fs) {
@@ -97,17 +101,18 @@ LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,
     return name == "data" ? uint(64) : name == "strb" ? uint(8) : type;
   };
   auto hostMaster = cast<BundleType>(narrow(master, {}));
-  const StringRef names[]{"fased_host_requests","fased_host_read_response","fased_host_write_response"};
+  const std::string names[]{stage.name("fased_host_requests"),stage.name("fased_host_read_response"),stage.name("fased_host_write_response")};
+  auto memoryName=stage.name("fased_host_mem");
   const Type types[]{requests,token(read,false),token(write,false)};
   std::map<std::string,unsigned> old, copied; std::set<std::string> consumed;
   for (auto [i,p] : llvm::enumerate(inner.getPorts())) old[p.name.getValue().str()] = i;
-  if (old.count("fased_host_mem")) return reject("FASED host memory boundary exists");
+  if (old.count(memoryName)) return reject("FASED host memory boundary exists");
   for (unsigned j=0;j<3;++j) {
-    auto i=old.find(names[j].str());
+    auto i=old.find(names[j]);
     if (i==old.end() || inner.getPortType(i->second)!=types[j] ||
         inner.getPortDirection(i->second)!=(j==0?Direction::Out:Direction::In))
       return reject("FASED host memory needs exact split request/response bundles");
-    consumed.insert(names[j].str());
+    consumed.insert(names[j]);
   }
   if (geometry.dataBits != 64 &&
       (!old.count("hostClock") || !old.count("hostReset") ||
@@ -116,19 +121,19 @@ LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,
     return reject("FASED width adaptation requires host clock and reset");
   bool used=false; circuit.walk([&](InstanceOp i){used |= i.getModuleName()==inputName;});
   if (used) return reject("FASED host memory requires an uninstantiated top");
-  // Every failure above leaves the circuit untouched.
+  FModuleOp widthAdapter;
+  if(geometry.dataBits!=64 && failed(goldengate::materializeFASEDHostWidthAdapter(
+      circuit,master,hostMaster,geometry,stage.name("GGFASEDHostWidthAdapter"),
+      widthAdapter,error,validateOnly)))return failure();
+  if(validateOnly)return success();
+  // All models have passed preflight before any boundary or helper is published.
   SmallVector<PortInfo> ports;
   for (auto p : inner.getPorts()) if (!consumed.count(p.name.getValue().str())) {
     copied[p.name.getValue().str()] = ports.size(); ports.push_back(p);
   }
   unsigned memoryIndex=ports.size();
-  FModuleOp widthAdapter;
-  if (geometry.dataBits != 64 &&
-      failed(materializeFASEDHostWidthAdapter(
-          circuit, master, hostMaster, widthAdapter, error)))
-    return failure();
   ports.push_back(
-      {b.getStringAttr("fased_host_mem"), hostMaster, Direction::Out});
+      {b.getStringAttr(memoryName), hostMaster, Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -155,13 +160,13 @@ LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,
   std::map<std::string,std::string> mapped;
   for (auto ch : {"aw","w","ar","r","b"}) {
     bool request=StringRef(ch)=="aw" || StringRef(ch)=="w" || StringRef(ch)=="ar";
-    std::string boundary=request?names[0].str():StringRef(ch)=="r"?names[1].str():names[2].str();
+    std::string boundary=request?names[0]:StringRef(ch)=="r"?names[1]:names[2];
     Value v=sim.getResult(old.at(boundary)); if(request) v=field(v,ch);
     Value a=field(mem,ch);
     auto connect=[&](StringRef leaf,Value inside,Value outside,bool outward) {
       b.create<StrictConnectOp>(loc,outward?outside:inside,outward?inside:outside);
       mapped[boundary+(request?"."+std::string(ch):"")+"."+leaf.str()]=
-          "fased_host_mem."+std::string(ch)+"."+leaf.str();
+          memoryName+"."+std::string(ch)+"."+leaf.str();
     };
     connect("valid",field(v,"valid"),field(a,"valid"),request);
     connect("ready",field(v,"ready"),field(a,"ready"),!request);
@@ -192,9 +197,27 @@ LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,
       return b.getStringAttr(np+suffix);
     }
     if(auto xs=dyn_cast<ArrayAttr>(a)){SmallVector<Attribute> out;for(auto x:xs)out.push_back(retarget(x));return b.getArrayAttr(out);}
-    if(auto xs=dyn_cast<DictionaryAttr>(a)){NamedAttrList out;for(auto x:xs)out.set(x.getName(),retarget(x.getValue()));return out.getDictionary(ctx);}
+    if(auto xs=dyn_cast<DictionaryAttr>(a)){NamedAttrList out;for(auto x:xs)out.set(x.getName(),goldengate::isRetainedAnnotationLiteral(x.getName().getValue())?x.getValue():retarget(x.getValue()));return out.getDictionary(ctx);}
     return a;
   };
   circuit->setAttr("rawAnnotations",retarget(raw)); circuit.setNameAttr(b.getStringAttr(wrapperName));
   return success();
+}
+
+static LogicalResult mapFASEDHostMemory(CircuitOp circuit,StringRef inputBoundary,std::string &error) {
+  return goldengate::runFASEDHostStage(circuit,error,[&](unsigned i,unsigned count,bool preflight){
+    return bindHostModel(circuit,i,count,preflight,inputBoundary,error);
+  });
+}
+
+LogicalResult goldengate::bindFASEDHostMemory(CircuitOp circuit,std::string &error) {
+  return mapFASEDHostMemory(circuit,{},error);
+}
+LogicalResult goldengate::attachFASEDHostMemory(CircuitOp circuit,
+    StringRef inputBoundary,std::string &error) {
+  if(inputBoundary.empty()||circuit.getName()!=inputBoundary) {
+    error="FASED host memory requires the explicitly selected active boundary";
+    return failure();
+  }
+  return mapFASEDHostMemory(circuit,inputBoundary,error);
 }

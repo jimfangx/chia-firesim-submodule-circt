@@ -1,0 +1,47 @@
+{
+  "scope": "Original SatUpDownCounter modules and verbatim FASED host-counter/token/reset cones; cut at timing and ingress/egress readiness. Not complete FASED hardware.",
+  "source_build": "Isolated cached Scala/Chisel build. Original Lib.scala and Widget.scala recompiled. FASED counter, token, wiring, reset and host-status statements extracted verbatim by the generator; explicit timing/ingress/egress cuts. Not a complete SBT assembly or full FASED model.",
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/models/dram/FASEDMemoryTimingModel.scala": "1591471d74974876ee1502ed20b1fa72ec92c4a6bd68e5b2f73dac0108cfe0ce",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "automation/config_matrix/reference/generate_fased_token_counter_reference.py": "14a73bdfde3719f32019028f4af7abb285bd32c155a2fe7ee9b9959f180e574d"
+  },
+  "extracted_blocks": {
+    "counters": "    val hOutstandingReads = SatUpDownCounter(cfg.maxReads)\n    hOutstandingReads.inc := toHostDRAM.ar.fire\n    hOutstandingReads.dec := toHostDRAM.r.fire && toHostDRAM.r.bits.last\n    hOutstandingReads.max := cfg.maxReads.U\n    val hOutstandingWrites = SatUpDownCounter(cfg.maxWrites)\n    hOutstandingWrites.inc := toHostDRAM.aw.fire\n    hOutstandingWrites.dec := toHostDRAM.b.fire\n    hOutstandingWrites.max := cfg.maxWrites.U\n\n    val host_mem_idle = hOutstandingReads.empty && hOutstandingWrites.empty\n",
+    "token_gate": "    val ingressReady = ingress.io.nastiInputs.hReady\n    // 3: Egress unit has produced the payloads for read response channel\n    val rReady       = readEgress.io.resp.hValid\n    // 4: Egress unit has produced the payloads for write response channel\n    val bReady       = writeEgress.io.resp.hValid\n    // 5: If targetReset is asserted the host-memory system must first settle\n    val tResetReady  = (!tReset || host_mem_idle)\n\n    // decoupled helper fire currently doesn't support directly passing true/false.B as exclude\n    val tFireHelper =\n      DecoupledHelper(hPort.toHost.hValid, hPort.fromHost.hReady, ingressReady, bReady, rReady, tResetReady)\n\n    val targetFire = tFireHelper.fire()\n\n",
+    "token_wiring": "    hPort.toHost.hReady           := tFireHelper.fire()\n    hPort.fromHost.hValid         := tFireHelper.fire()\n    ingress.io.nastiInputs.hValid := tFireHelper.fire(ingressReady)\n\n    model.tNasti                          <> tNasti\n    model.reset                           := tReset\n    // Connect up aw to ingress and model\n    ingress.io.nastiInputs.hBits.aw.valid := tNasti.aw.fire\n    ingress.io.nastiInputs.hBits.aw.bits  := tNasti.aw.bits\n\n    // Connect ar to ingress and model\n    ingress.io.nastiInputs.hBits.ar.valid := tNasti.ar.fire\n    ingress.io.nastiInputs.hBits.ar.bits  := tNasti.ar.bits\n\n    // Connect w to ingress and model\n    ingress.io.nastiInputs.hBits.w.valid := tNasti.w.fire\n    ingress.io.nastiInputs.hBits.w.bits  := tNasti.w.bits\n\n",
+    "resets": "    ingress.reset     := reset.asBool || tReset && tFireHelper.fire(ingressReady)\n    readEgress.reset  := reset.asBool || tReset && targetFire\n    writeEgress.reset := reset.asBool || tReset && targetFire\n\n",
+    "host_status": "    ingress.io.host_mem_idle      := host_mem_idle\n    ingress.io.host_read_inflight := !hOutstandingReads.empty\n"
+  },
+  "oracles": [
+    {
+      "count": 2,
+      "base": 16,
+      "file": "count2-base16.v.gz",
+      "sha256": "add1dcfa4f33a730ccb2ceaabfa9a7e86c84442d21f2b4d8297d6be2b6b39fa0",
+      "uncompressed_sha256": "7d107e482a38d460f1c3b48fe9a6420f36df9445561f4dbd3ef579b04840574d"
+    },
+    {
+      "count": 4,
+      "base": 32,
+      "file": "count4-base32.v.gz",
+      "sha256": "0db72c3121e0b32ee3843b0cf63cfc0246e9ec6b9b78e951031283176c74c44b",
+      "uncompressed_sha256": "cc6ebc08abe6dc1a9a3dd47e3fa963abf96110f9544906f30a155a7353bf2e8d"
+    },
+    {
+      "count": 8,
+      "base": 16,
+      "file": "count8-base16.v.gz",
+      "sha256": "c9f8cfbe0a521450068aa4e2bc5db17c9953c16e0dd24fd10d2542e4cb101b9f",
+      "uncompressed_sha256": "083e4fd4a8b372b1dbe42e656ac6c3c3a0cf1a6ea90b218633803a517aa8eeca"
+    },
+    {
+      "count": 8,
+      "base": 32,
+      "file": "count8-base32.v.gz",
+      "sha256": "34b91d52bf4c763e08d325c4aee52386f60eef4b280dba639dd9ad41043cb40b",
+      "uncompressed_sha256": "404d86c49f640fc88d622e9e715b8c5787dce6b6de8c882be9b9e5e3259d3ce2"
+    }
+  ]
+}

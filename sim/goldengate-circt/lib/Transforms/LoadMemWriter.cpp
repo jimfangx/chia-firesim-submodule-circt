@@ -13,6 +13,7 @@
 // and host memory interconnect are subsequent stages; no simulator RTL yet.
 #include "goldengate/LoadMemWriter.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -24,6 +25,8 @@ LogicalResult goldengate::addLoadMemWriter(CircuitOp circuit, std::string &error
 LogicalResult goldengate::attachLoadMemWriter(CircuitOp circuit,
                                             llvm::StringRef expectedTop,
                                             std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr llvm::StringLiteral helperName = "GGLoadMemWriter";
   constexpr llvm::StringLiteral wrapperName = "GGLoadMemWriterWrapper";
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
@@ -59,11 +62,11 @@ LogicalResult goldengate::attachLoadMemWriter(CircuitOp circuit,
     helperPorts.push_back({b.getStringAttr(n), uint(w), d});
   };
   append("req_ready", 1, Direction::Out); append("req_valid", 1, Direction::In);
-  append("req_bits_zero", 1, Direction::In); append("req_bits_addr", 34, Direction::In);
-  append("req_bits_len", 34, Direction::In); append("data_ready", 1, Direction::Out);
+  append("req_bits_zero", 1, Direction::In); append("req_bits_addr", hostAddrBits, Direction::In);
+  append("req_bits_len", hostAddrBits, Direction::In); append("data_ready", 1, Direction::Out);
   append("data_valid", 1, Direction::In); append("data_bits", 64, Direction::In);
   append("mem_aw_ready", 1, Direction::In); append("mem_aw_valid", 1, Direction::Out);
-  append("mem_aw_bits_addr", 34, Direction::Out); append("mem_aw_bits_len", 8, Direction::Out);
+  append("mem_aw_bits_addr", hostAddrBits, Direction::Out); append("mem_aw_bits_len", 8, Direction::Out);
   append("mem_w_ready", 1, Direction::In); append("mem_w_valid", 1, Direction::Out);
   append("mem_w_bits_data", 64, Direction::Out); append("mem_w_bits_last", 1, Direction::Out);
   append("mem_b_ready", 1, Direction::Out); append("mem_b_valid", 1, Direction::In);
@@ -71,7 +74,7 @@ LogicalResult goldengate::attachLoadMemWriter(CircuitOp circuit,
   auto helper = b.create<FModuleOp>(loc, b.getStringAttr(helperName),
       ConventionAttr::get(context, Convention::Internal), helperPorts);
   helper->setAttr("goldengate.maxBurst", b.getI32IntegerAttr(32));
-  helper->setAttr("goldengate.addressBits", b.getI32IntegerAttr(34));
+  helper->setAttr("goldengate.addressBits", b.getI32IntegerAttr(hostAddrBits));
   helper->setAttr("goldengate.dataBits", b.getI32IntegerAttr(64));
   b.setInsertionPointToStart(helper.getBodyBlock());
   auto arg = [&](unsigned i) { return helper.getBodyBlock()->getArgument(i); };
@@ -82,12 +85,12 @@ LogicalResult goldengate::attachLoadMemWriter(CircuitOp circuit,
   auto truncate = [&](Value v, unsigned w) -> Value { return b.create<BitsPrimOp>(loc, v, w - 1, 0); };
   auto payloadReg = [&](llvm::StringRef n, unsigned w) -> Value { return b.create<RegOp>(loc, uint(w), arg(0), n).getResult(); };
   auto resetReg = [&](llvm::StringRef n, unsigned w) -> Value { return b.create<RegResetOp>(loc, uint(w), arg(0), arg(1), constant(w, 0), n).getResult(); };
-  Value zero = payloadReg("wZero", 1), address = payloadReg("wAddr", 34), length = payloadReg("wLen", 34);
+  Value zero = payloadReg("wZero", 1), address = payloadReg("wAddr", hostAddrBits), length = payloadReg("wLen", hostAddrBits);
   Value beats = resetReg("wBeatsLeft", 5), state = resetReg("state", 2);
   auto isState = [&](unsigned n) -> Value { return b.create<EQPrimOp>(loc, state, constant(2, n)); };
   Value idle = isState(0), addr = isState(1), data = isState(2), resp = isState(3);
-  Value burst = mux(b.create<GTPrimOp>(loc, length, constant(34, 32)), constant(34, 32), length);
-  Value burstMinusOne = truncate(b.create<SubPrimOp>(loc, burst, constant(34, 1)), 34);
+  Value burst = mux(b.create<GTPrimOp>(loc, length, constant(hostAddrBits, 32)), constant(hostAddrBits, 32), length);
+  Value burstMinusOne = truncate(b.create<SubPrimOp>(loc, burst, constant(hostAddrBits, 1)), hostAddrBits);
   Value last = b.create<EQPrimOp>(loc, beats, constant(5, 0));
   Value writeValid = both(data, b.create<OrPrimOp>(loc, zero, arg(8)));
   Value reqFire = both(idle, arg(3)), awFire = both(addr, arg(10));
@@ -96,17 +99,17 @@ LogicalResult goldengate::attachLoadMemWriter(CircuitOp circuit,
   connect(arg(11), addr); connect(arg(12), address); connect(arg(13), truncate(burstMinusOne, 8));
   connect(arg(15), writeValid); connect(arg(16), mux(zero, constant(64, 0), arg(9)));
   connect(arg(17), last); connect(arg(18), resp);
-  // Width truncation implements both 34-bit address wrap and the 5-bit
+  // Width truncation implements both host-address wrap and the 5-bit
   // burst-counter underflow after the final beat. No payload reset mux.
-  Value nextAddr = truncate(b.create<AddPrimOp>(loc, address, b.create<ShlPrimOp>(loc, burst, 3)), 34);
+  Value nextAddr = truncate(b.create<AddPrimOp>(loc, address, b.create<ShlPrimOp>(loc, burst, 3)), hostAddrBits);
   connect(zero, mux(reqFire, arg(4), zero));
   connect(address, mux(awFire, nextAddr, mux(reqFire, arg(5), address)));
-  connect(length, mux(awFire, truncate(b.create<SubPrimOp>(loc, length, burst), 34), mux(reqFire, arg(6), length)));
+  connect(length, mux(awFire, truncate(b.create<SubPrimOp>(loc, length, burst), hostAddrBits), mux(reqFire, arg(6), length)));
   connect(beats, mux(wFire, truncate(b.create<SubPrimOp>(loc, beats, constant(5, 1)), 5), mux(awFire, truncate(burstMinusOne, 5), beats)));
   Value nextState = mux(reqFire, constant(2, 1), state);
   nextState = mux(awFire, constant(2, 2), nextState);
   nextState = mux(both(wFire, last), constant(2, 3), nextState);
-  nextState = mux(bFire, mux(b.create<EQPrimOp>(loc, length, constant(34, 0)), constant(2, 0), constant(2, 1)), nextState);
+  nextState = mux(bFire, mux(b.create<EQPrimOp>(loc, length, constant(hostAddrBits, 0)), constant(2, 0), constant(2, 1)), nextState);
   connect(state, nextState);
 
   SmallVector<PortInfo> ports(inner.getPorts()); SmallVector<unsigned> copied;

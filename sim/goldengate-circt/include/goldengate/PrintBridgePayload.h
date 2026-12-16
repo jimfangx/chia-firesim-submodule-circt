@@ -83,6 +83,14 @@ mlir::LogicalResult materializePrintBridgeHosts(
     unsigned addressBits, unsigned idBits,
     llvm::SmallVectorImpl<circt::firrtl::FModuleOp> &modules,
     std::string &error);
+// Compose the same local Print host before CPU queue insertion. FPGA-managed
+// engines own their outgoing queue, so they must consume this raw stream.
+mlir::LogicalResult materializeUnbufferedPrintBridgeHosts(
+    circt::firrtl::CircuitOp circuit,
+    llvm::ArrayRef<circt::firrtl::FModuleOp> controls,
+    unsigned addressBits, unsigned idBits,
+    llvm::SmallVectorImpl<circt::firrtl::FModuleOp> &modules,
+    std::string &error);
 // Buffer each local PrintBridge host using the shared CPUManagedStreamEngine
 // 6144x512 synchronous queue. Retain circuit/annotation identities and all host
 // ports; append streamCount UInt<13>. Stream index/address allocation is pending.
@@ -100,6 +108,11 @@ mlir::LogicalResult materializePrintBridgeHostQueues(
 // Global control/stream allocation and Print driver collateral are later stages.
 // Validate/stage the complete batch before committing; empty batches are no-ops.
 mlir::LogicalResult bindPrintBridgeHosts(
+    circt::firrtl::CircuitOp circuit,
+    llvm::ArrayRef<circt::firrtl::FModuleOp> hosts, std::string &error);
+// Bind raw local hosts with the same channel/constructor validation and token
+// predicates. Expose control and stream, without CPU queue/count hardware.
+mlir::LogicalResult bindUnbufferedPrintBridgeHosts(
     circt::firrtl::CircuitOp circuit,
     llvm::ArrayRef<circt::firrtl::FModuleOp> hosts, std::string &error);
 // Consume the live TracerV FAME tokens at the bound Print boundary. Preserve

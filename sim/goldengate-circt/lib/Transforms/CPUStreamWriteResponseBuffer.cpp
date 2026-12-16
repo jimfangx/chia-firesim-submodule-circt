@@ -15,6 +15,7 @@
 // the same external ports. Incoming CPU streams and simulator emission remain.
 #include "goldengate/TracerVTokenEngine.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
@@ -27,6 +28,8 @@ LogicalResult goldengate::addCPUStreamWriteResponseBuffer(CircuitOp circuit,
 
 LogicalResult goldengate::attachCPUStreamWriteResponseBuffer(CircuitOp circuit,
     llvm::StringRef inputBoundary, llvm::StringRef wrapperName, std::string &error) {
+  unsigned cpuIDBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error))) return failure();
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
   if (circuit.getName() != inputBoundary)
     return reject("CPU B buffer requires the selected active CPU R buffer boundary");
@@ -45,7 +48,7 @@ LogicalResult goldengate::attachCPUStreamWriteResponseBuffer(CircuitOp circuit,
   auto bit = uint(1);
   const llvm::StringRef names[]{"hostClock", "hostReset", "cpu_stream_b_ready", "cpu_stream_b_valid",
       "cpu_stream_b_bits_id", "cpu_stream_b_bits_resp"};
-  const unsigned widths[]{0, 1, 1, 1, 16, 2};
+  const unsigned widths[]{0, 1, 1, 1, cpuIDBits, 2};
   unsigned indices[6];
   for (unsigned j = 0; j < 6; ++j) {
     std::optional<unsigned> found;
@@ -105,7 +108,7 @@ LogicalResult goldengate::attachCPUStreamWriteResponseBuffer(CircuitOp circuit,
     // RAM even during reset; no empty bypass or full-with-pop acceptance.
     return queue;
   };
-  auto payload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(16)},
+  auto payload = BundleType::get(context, {{b.getStringAttr("id"), false, uint(cpuIDBits)},
       {b.getStringAttr("resp"), false, uint(2)}});
   auto queue = makeQueue(queueName, payload);
   b.setInsertionPointToEnd(circuit.getBodyBlock());

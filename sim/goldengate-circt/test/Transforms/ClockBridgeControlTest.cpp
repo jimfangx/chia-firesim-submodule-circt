@@ -24,9 +24,9 @@ FModuleOp named(CircuitOp c, llvm::StringRef name) {
 }
 OwningOpRef<ModuleOp> fixture(MLIRContext &ctx, unsigned bad = 0,
                                unsigned bridge = 0, unsigned tsiWords = 9) {
-  std::string top = bridge == 7 ? "GGTSIMMIOWrapper" : bridge == 6 ? "GGSimulationMasterWrapper" : bridge == 5 ? "GGLoadMemReadDataWrapper" : bridge == 4 ? "GGCPUStreamCountWrapper" : bridge == 1 ? "GGResetPulseBridgeWrapper" : bridge == 2 ? "GGPeekPokeMMIOWrapper" : bridge == 3 ? "GGTracerVTriggerWrapper" : "GGClockBridgeWrapper";
-  std::string bank = bridge == 7 ? "tsiBridge_mcr" : bridge == 6 ? "simulationMaster_mcr" : bridge == 5 ? "loadmemWrite_mcr" : bridge == 4 ? "cpuStream_mcr" : bridge == 1 ? "resetBridge_mcr" : bridge == 2 ? "peekPokeBridge_mcr" : bridge == 3 ? "tracerv_mcr" : "clockBridge_mcr";
-  unsigned words = bridge == 7 ? tsiWords : bridge == 6 ? 3 : bridge == 5 ? 9 : bridge == 4 ? 1 : bridge == 1 ? 2 : bridge == 2 ? 7 : bridge == 3 ? 15 : 6;
+  std::string top = bridge == 8 ? "GGGroundTestBridgeWrapper" : bridge == 7 ? "GGTSIMMIOWrapper" : bridge == 6 ? "GGSimulationMasterWrapper" : bridge == 5 ? "GGLoadMemReadDataWrapper" : bridge == 4 ? "GGCPUStreamCountWrapper" : bridge == 1 ? "GGResetPulseBridgeWrapper" : bridge == 2 ? "GGPeekPokeMMIOWrapper" : bridge == 3 ? "GGTracerVTriggerWrapper" : "GGClockBridgeWrapper";
+  std::string bank = bridge == 8 ? "groundTestBridge_mcr" : bridge == 7 ? "tsiBridge_mcr" : bridge == 6 ? "simulationMaster_mcr" : bridge == 5 ? "loadmemWrite_mcr" : bridge == 4 ? "cpuStream_mcr" : bridge == 1 ? "resetBridge_mcr" : bridge == 2 ? "peekPokeBridge_mcr" : bridge == 3 ? "tracerv_mcr" : "clockBridge_mcr";
+  unsigned words = bridge == 8 ? 1 : bridge == 7 ? tsiWords : bridge == 6 ? 3 : bridge == 5 ? 9 : bridge == 4 ? 1 : bridge == 1 ? 2 : bridge == 2 ? 7 : bridge == 3 ? 15 : 6;
   std::string token="bundle<ready flip: uint<1>, valid: uint<1>, bits: uint<32>>";
   std::string header="module { firrtl.circuit \""+top+"\" { firrtl.module @"+top+"(in %hostClock: !firrtl.clock, in %hostReset: !firrtl.uint<1>, out %data: !firrtl.uint<8>";
   if (bridge == 5) {
@@ -69,6 +69,7 @@ void addTracerBanks(CircuitOp c) {
 }
 LogicalResult mapControl(CircuitOp c, unsigned bridge, unsigned addressBits,
                          unsigned idBits, std::string &error) {
+  if (bridge == 8) return goldengate::mapGroundTestBridgeControl(c,addressBits,idBits,error);
   if (bridge == 7) return goldengate::mapTSIBridgeControl(c,addressBits,idBits,error);
   if (bridge == 6) return goldengate::mapSimulationMasterControl(c,addressBits,idBits,error);
   if (bridge == 5) return goldengate::mapLoadMemControl(c,addressBits,idBits,error);
@@ -127,16 +128,16 @@ struct Interpreter {
 };
 void behavior(MLIRContext &ctx, unsigned bridge, unsigned tsiWords = 9,
               bool multipleTracerBanks = false, unsigned tracerBank = 0) {
-  unsigned bankWords = bridge == 7 ? tsiWords : bridge == 6 ? 3 : bridge == 5 ? 9 : bridge == 4 ? 1 : bridge == 1 ? 2 : bridge == 2 ? 7 : bridge == 3 ? 15 : 6;
+  unsigned bankWords = bridge == 8 ? 1 : bridge == 7 ? tsiWords : bridge == 6 ? 3 : bridge == 5 ? 9 : bridge == 4 ? 1 : bridge == 1 ? 2 : bridge == 2 ? 7 : bridge == 3 ? 15 : 6;
   unsigned indexBits = llvm::Log2_64_Ceil(bankWords);
   unsigned indexMask = (1U << indexBits) - 1;
-  std::string prefix = bridge == 7 ? "GGTSI" : bridge == 6 ? "GGSimulationMaster" : bridge == 5 ? "GGLoadMem" : bridge == 4 ? "GGCPUStream" : bridge == 1 ? "GGResetPulseBridge" : bridge == 2 ? "GGPeekPoke" : bridge == 3 ? "GGTracerV" : "GGClockBridge";
+  std::string prefix = bridge == 8 ? "GGGroundTest" : bridge == 7 ? "GGTSI" : bridge == 6 ? "GGSimulationMaster" : bridge == 5 ? "GGLoadMem" : bridge == 4 ? "GGCPUStream" : bridge == 1 ? "GGResetPulseBridge" : bridge == 2 ? "GGPeekPoke" : bridge == 3 ? "GGTracerV" : "GGClockBridge";
   auto root=fixture(ctx,0,bridge,tsiWords); auto c=*root->getOps<CircuitOp>().begin(); std::string error;
   if (multipleTracerBanks) addTracerBanks(c);
   require(succeeded(mapControl(c,bridge,25,12,error)),error);
   require(succeeded(verify(*root)),"IR verification failed");
-  auto adapter=named(c,prefix+"MCRFile"+(multipleTracerBanks && tracerBank ? "_"+std::to_string(tracerBank) : "")), wrapper=named(c,prefix+(bridge == 2 || bridge == 3 || bridge == 7 ? "BridgeControlWrapper" : "ControlWrapper"));
-  require(wrapper.getPortName(3)==(bridge == 7 ? "tsiBridge_ctrl" : bridge == 6 ? "simulationMaster_ctrl" : bridge == 5 ? "loadmem_ctrl" : bridge == 4 ? "cpuStream_ctrl" : bridge == 1 ? "resetBridge_ctrl" : bridge == 2 ? "peekPokeBridge_ctrl" : bridge == 3 ? "tracerv_ctrl" : "clockBridge_ctrl") && wrapper.getPortDirection(3)==Direction::In,"slave boundary missing");
+  auto adapter=named(c,prefix+"MCRFile"+(multipleTracerBanks && tracerBank ? "_"+std::to_string(tracerBank) : "")), wrapper=named(c,prefix+(bridge == 2 || bridge == 3 || bridge == 7 || bridge == 8 ? "BridgeControlWrapper" : "ControlWrapper"));
+  require(wrapper.getPortName(3)==(bridge == 8 ? "groundTestBridge_ctrl" : bridge == 7 ? "tsiBridge_ctrl" : bridge == 6 ? "simulationMaster_ctrl" : bridge == 5 ? "loadmem_ctrl" : bridge == 4 ? "cpuStream_ctrl" : bridge == 1 ? "resetBridge_ctrl" : bridge == 2 ? "peekPokeBridge_ctrl" : bridge == 3 ? "tracerv_ctrl" : "clockBridge_ctrl") && wrapper.getPortDirection(3)==Direction::In,"slave boundary missing");
   auto annos=c->getAttrOfType<ArrayAttr>("rawAnnotations");
   require(cast<DictionaryAttr>(annos[0]).getAs<StringAttr>("target").getValue()=="~"+wrapper.getName().str()+"|"+wrapper.getName().str()+">data","copied target was not transferred");
   require(std::distance(adapter.getOps<RegResetOp>().begin(),adapter.getOps<RegResetOp>().end())==4,"transaction flag count");
@@ -482,7 +483,7 @@ void rejection(MLIRContext &ctx, unsigned bridge) {
   for(unsigned bad=0;bad<5;++bad){
     auto root=fixture(ctx,bad<3 ? bad : 0,bridge);auto c=*root->getOps<CircuitOp>().begin();
     std::string before,after,error;llvm::raw_string_ostream os(before);root->print(os);os.flush();
-    unsigned addr=bad==0 ? (bridge == 4 ? 1 : bridge == 1 ? 2 : bridge == 6 ? 3 : 4) : 25,id=bad==3 ? 0 : 12;
+    unsigned addr=bad==0 ? (bridge == 4 || bridge == 8 ? 1 : bridge == 1 ? 2 : bridge == 6 ? 3 : 4) : 25,id=bad==3 ? 0 : 12;
     if(bad==4)c.setNameAttr(StringAttr::get(&ctx,"WrongTop"));
     if(bad==4){before.clear();llvm::raw_string_ostream changed(before);root->print(changed);}
     require(failed(mapControl(c,bridge,addr,id,error)),"bad input accepted");
@@ -492,7 +493,7 @@ void rejection(MLIRContext &ctx, unsigned bridge) {
 }
 }
 int main(){
-  try {MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();tracerMultiplicity(ctx);for(unsigned bank=0;bank<4;++bank) behavior(ctx,3,0,true,bank);countBank(ctx);loadMemMapping(ctx);tsiMapping(ctx);for(unsigned bridge : {0U,1U,2U,3U,4U,5U,6U,7U}) {behavior(ctx,bridge);rejection(ctx,bridge);}
+  try {MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::hw::HWDialect>();tracerMultiplicity(ctx);for(unsigned bank=0;bank<4;++bank) behavior(ctx,3,0,true,bank);countBank(ctx);loadMemMapping(ctx);tsiMapping(ctx);for(unsigned bridge : {0U,1U,2U,3U,4U,5U,6U,7U,8U}) {behavior(ctx,bridge);rejection(ctx,bridge);}
     for(unsigned count : {1U,16U,17U}) behavior(ctx,7,count);}
   catch(const std::exception &e){llvm::errs()<<e.what()<<'\n';return 1;}return 0;
 }

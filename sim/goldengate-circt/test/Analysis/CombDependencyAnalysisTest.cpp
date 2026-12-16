@@ -72,6 +72,58 @@ void expectArbiter(FModuleOp model) {
     llvm::outs() << '\n';
   }
 }
+// Assertion payloads in the original AMBA/TileLink suites can contain tens of
+// thousands of inline operations. Dependency tracing must not consume native
+// stack proportional to expression or named-signal depth. The unequal named
+// depths also make an accidental change from electrical BFS to SSA DFS visible.
+void deepSignals(MLIRContext &context) {
+  constexpr unsigned depth = 20000;
+  std::string text;
+  llvm::raw_string_ostream out(text);
+  out << "module { firrtl.circuit \"Model\" { firrtl.module @Model("
+         "in %deep: !firrtl.uint<1>, in %direct: !firrtl.uint<1>, "
+         "out %expr: !firrtl.uint<1>, out %named: !firrtl.uint<1>, "
+         "out %cycle: !firrtl.uint<1>) {\n"
+         "%alias = firrtl.node %deep : !firrtl.uint<1>\n"
+         "%e0 = firrtl.not %alias : (!firrtl.uint<1>) -> !firrtl.uint<1>\n"
+         "%n0 = firrtl.node %deep : !firrtl.uint<1>\n"
+         "%w0 = firrtl.wire : !firrtl.uint<1>\n";
+  for (unsigned i = 1; i < depth; ++i) {
+    out << "%e" << i << " = firrtl.not %e" << i - 1
+        << " : (!firrtl.uint<1>) -> !firrtl.uint<1>\n"
+        << "%n" << i << " = firrtl.node %n" << i - 1
+        << " : !firrtl.uint<1>\n"
+        << "%w" << i << " = firrtl.wire : !firrtl.uint<1>\n"
+        << "firrtl.strictconnect %w" << i - 1 << ", %w" << i
+        << " : !firrtl.uint<1>\n";
+  }
+  out << "%sum = firrtl.and %e" << depth - 1
+      << ", %direct : (!firrtl.uint<1>, !firrtl.uint<1>) -> !firrtl.uint<1>\n"
+         "firrtl.strictconnect %expr, %sum : !firrtl.uint<1>\n"
+         "firrtl.strictconnect %named, %n" << depth - 1
+      << " : !firrtl.uint<1>\n"
+         "firrtl.strictconnect %w" << depth - 1
+      << ", %w0 : !firrtl.uint<1>\n"
+         "firrtl.strictconnect %cycle, %w0 : !firrtl.uint<1>\n"
+         "} } }\n";
+  auto root = parseSourceString<ModuleOp>(out.str(), &context);
+  require(bool(root) && succeeded(verify(*root)), "deep signal fixture invalid");
+  auto circuit = *root->getOps<CircuitOp>().begin();
+  auto model = *circuit.getOps<FModuleOp>().begin();
+  auto rows = analyze(model);
+  require(rows.size() == 3 && rows[0].outputChannel == "expr" &&
+              rows[0].inputChannels == std::vector<std::string>({"direct", "deep"}) &&
+              rows[0].unresolvedCauses.empty() && rows[0].unresolvedPorts.empty(),
+          "deep inline expression changed ordered dependencies");
+  require(rows[1].outputChannel == "named" &&
+              rows[1].inputChannels == std::vector<std::string>({"deep"}) &&
+              rows[1].unresolvedCauses.empty() && rows[1].unresolvedPorts.empty(),
+          "deep named chain changed dependencies");
+  require(rows[2].outputChannel == "cycle" && rows[2].inputChannels.empty() &&
+              llvm::is_contained(rows[2].unresolvedCauses,
+                                 "Model:combinational cycle"),
+          "deep combinational cycle was not rejected");
+}
 // Unequal named-signal depths distinguish electrical BFS from both DFS and
 // breadth-first traversal of every primitive SSA operation. Also check a
 // duplicate input first encountered on a deeper path and hierarchical edges.
@@ -779,16 +831,22 @@ void asynchronousReadWrite(MLIRContext &context) {
   auto circuit = *root->getOps<CircuitOp>().begin();
   auto model = *circuit.getOps<FModuleOp>().begin();
   auto dependencies = analyze(model);
-  require(dependencies.size() == 1 &&
+  require(dependencies.size() == 1 && dependencies.front().onlyOpaqueSources &&
       llvm::any_of(dependencies.front().unresolvedCauses, [](auto &cause) {
         return StringRef(cause).ends_with(":asynchronous readwrite memory");
       }), "asynchronous readwrite omitted write mode without a blocker");
+  (*model.getOps<MemOp>().begin()).setRuw(RUWAttr::New);
+  require(!analyze(model).front().onlyOpaqueSources,
+          "mixed readwrite and new read-under-write blockers were treated as opaque");
 }
 } // namespace
 int main(int argc, char **argv) {
   try {
     MLIRContext context;
     context.loadDialect<FIRRTLDialect, circt::hw::HWDialect>();
+    deepSignals(context);
+    if (argc == 2 && StringRef(argv[1]) == "--deep-only")
+      return 0;
     orderedSignals(context);
     constructedAggregates(context);
     conditionalDrivers(context);

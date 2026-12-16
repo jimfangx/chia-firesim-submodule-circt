@@ -75,6 +75,46 @@ std::string path(FModuleOp m,Value v) {
   auto i=v.getDefiningOp<InstanceOp>();require(bool(i),"unknown root");
   return i.getName().str()+"."+i.getPortName(cast<OpResult>(v).getResultNumber()).str();
 }
+// A no-CPU crossbar boundary retains one source child and a five-port memory
+// crossbar. Exercise short and malformed companions with otherwise valid IR;
+// the shell must validate their schemas before indexing instance results.
+OwningOpRef<ModuleOp> crossbarFixture(MLIRContext &ctx,unsigned bad=0) {
+  auto root=fixture(ctx,0,"",false,"ctrl_diagnostic",true);
+  auto c=*root->getOps<CircuitOp>().begin();auto owner=top(c,"GGHostMemoryPlatformWrapper");
+  OpBuilder b(&ctx);auto loc=c.getLoc();FIRRTLBaseType memory;
+  for(auto p:owner.getPorts())if(p.name=="mem_0")memory=cast<FIRRTLBaseType>(p.type);
+  auto u1=UIntType::get(&ctx,1);auto vector=FVectorType::get(memory,bad==8?2:1);
+  SmallVector<PortInfo> ports{{b.getStringAttr("clock"),bad==6?Type(u1):Type(ClockType::get(&ctx)),Direction::In},
+    {b.getStringAttr("reset"),bad==7?Type(UIntType::get(&ctx,2)):Type(u1),Direction::In},
+    {b.getStringAttr("loadmem"),memory,Direction::In},
+    {b.getStringAttr("target"),memory,Direction::In},
+    {b.getStringAttr(bad==10?"wrong":"mem"),bad==9?Type(u1):Type(vector),Direction::Out}};
+  if(bad>=1&&bad<=4)ports.erase(ports.begin()+unsigned(bad==1?0:bad==2?1:bad==3?2:4),ports.end());
+  if(bad==5)ports.push_back({b.getStringAttr("extra"),u1,Direction::In});
+  if(bad==11)ports[0].direction=Direction::Out;
+  b.setInsertionPointToEnd(c.getBodyBlock());
+  auto helper=b.create<FModuleOp>(loc,b.getStringAttr("GGHostMemoryCrossbar"),ConventionAttr::get(&ctx,Convention::Internal),ports);
+  InstanceOp prior;for(auto i:owner.getOps<InstanceOp>())if(i.getName()=="memory_port")prior=i;
+  b.setInsertionPoint(prior);auto next=b.create<InstanceOp>(loc,helper,"memory_crossbar");
+  Value replacement;
+  if(ports.size()==5&&bad!=8&&bad!=9)replacement=b.create<SubindexOp>(loc,next.getResult(4),0);
+  else replacement=b.create<InvalidValueOp>(loc,memory);
+  prior.getResult(0).replaceAllUsesWith(replacement);prior.erase();
+  b.setInsertionPointToEnd(owner.getBodyBlock());
+  for(unsigned i=0;i<2&&i<ports.size();++i) {
+    auto type=i==0?Type(ClockType::get(&ctx)):Type(u1);
+    if(ports[i].type!=type||ports[i].direction!=Direction::In)continue;
+    b.create<StrictConnectOp>(loc,next.getResult(i),owner.getArgument(i));
+  }
+  // Update symbol references and annotation circuit/module identities together.
+  auto text=dump(*root);
+  for(auto [from,to]:{std::pair<StringRef,StringRef>{"GGHostMemoryPlatformWrapper","GGHostMemoryCrossbarWrapper"},
+      {"GGHostMemoryReadResponseWrapper","GGFASEDAddressTranslationWrapper"}}) {
+    size_t pos=0;while((pos=text.find(from.str(),pos))!=std::string::npos){text.replace(pos,from.size(),to.str());pos+=to.size();}
+  }
+  root=parseSourceString<ModuleOp>(text,&ctx);require(bool(root),"crossbar fixture parse");
+  require(succeeded(verify(*root)),"malformed companion test must retain valid FIRRTL IR");return root;
+}
 void check(CircuitOp c,unsigned oldCount,StringRef boundary="GGCPUStreamPlatformWrapper") {
   auto m=top(c,"FPGATop"),old=top(c,boundary);
   require(c.getName()=="FPGATop"&&m.getNumPorts()==5,"public shell must have exactly five ports");
@@ -137,6 +177,12 @@ void writeStub(CircuitOp c,StringRef name) {
 int main(int argc,char **argv) {
   try {
     MLIRContext ctx;ctx.loadDialect<FIRRTLDialect,circt::chirrtl::CHIRRTLDialect,circt::hw::HWDialect>();std::string error;
+    for(unsigned bad=0;bad<12;++bad) {
+      auto test=crossbarFixture(ctx,bad);auto c=*test->getOps<CircuitOp>().begin();auto before=dump(*test);
+      auto result=goldengate::assembleFPGATopShell(c,error);
+      if(!bad)require(succeeded(result)&&succeeded(verify(*test)),error);
+      else require(failed(result)&&!error.empty()&&before==dump(*test),"malformed crossbar companion accepted or mutated IR: "+std::to_string(bad));
+    }
     for (bool isF2 : {false,true}) {
       auto test=fixture(ctx,0,"",isF2,"ctrl_diagnostic",true);
       auto nc=*test->getOps<CircuitOp>().begin();
@@ -287,6 +333,30 @@ int main(int argc,char **argv) {
     apply(ec,true);
     auto ea=ec->getAttrOfType<ArrayAttr>("rawAnnotations");
     require(cast<DictionaryAttr>(ea[5]).getAs<StringAttr>("target").getValue()=="~FPGATop|GGPrintCPUStreamPlatformWrapper>payload_probe","Print passive diagnostic target lost");
+    for(bool invalid:{false,true}) {
+      auto schema=fixture(ctx);auto source=*schema->getOps<CircuitOp>().begin();
+      OwningOpRef<ModuleOp> noMemory(ModuleOp::create(UnknownLoc::get(&ctx)));
+      OpBuilder b(&ctx);b.setInsertionPointToStart(noMemory->getBody());
+      auto nc=b.create<CircuitOp>(noMemory->getLoc(),b.getStringAttr("GGControlMasterWrapper"));
+      b.setInsertionPointToStart(nc.getBodyBlock());SmallVector<PortInfo> ports;
+      for(auto p:top(source,"GGCPUStreamPlatformWrapper").getPorts())
+        if(p.name=="hostClock"||p.name=="hostReset"||p.name=="ctrl")ports.push_back(p);
+      if(invalid)ports.push_back({b.getStringAttr("unconsumed"),UIntType::get(&ctx,1),Direction::In});
+      auto original=b.create<FModuleOp>(nc.getLoc(),b.getStringAttr("GGControlMasterWrapper"),
+          ConventionAttr::get(&ctx,Convention::Internal),ports);
+      auto originalBody=dump(original);
+      nc->setAttr("goldengate.hostMemoryEnabled",b.getBoolAttr(false));
+      SmallVector<Attribute> annotations;
+      for(bool clock:{false,true})annotations.push_back(b.getDictionaryAttr({
+          b.getNamedAttr("class",b.getStringAttr(clock?goldengate::AnnotationClasses::HostClock:goldengate::AnnotationClasses::HostReset)),
+          b.getNamedAttr("target",b.getStringAttr(std::string("~GGControlMasterWrapper|GGControlMasterWrapper>")+(clock?"hostClock":"hostReset")))}));
+      nc->setAttr("rawAnnotations",b.getArrayAttr(annotations));auto before=dump(*noMemory);
+      auto result=goldengate::assembleFPGATopShell(nc,error);
+      if(invalid)require(failed(result)&&dump(*noMemory)==before,"memoryless preflight rejected after mutating the caller");
+      else require(succeeded(result)&&succeeded(verify(*noMemory))&&
+          top(nc,"FPGATop").getNumPorts()==3&&dump(original)==originalBody,
+          "memoryless/no-stream shell changed the control master or created logical memory/CPU ports");
+    }
     auto s=dump(*root);require(failed(goldengate::assembleFPGATopShell(c,error)),"repeat accepted");require(s==dump(*root),"repeat mutated IR");
     llvm::outs()<<"Five public identity bindings, retained private scalar/bundle/vector/clock targets; HostClockSource added; 33 atomic rejections; U250/F2 passive vectors and expanded diagnostic profile\n";
     if(argc>=3) {

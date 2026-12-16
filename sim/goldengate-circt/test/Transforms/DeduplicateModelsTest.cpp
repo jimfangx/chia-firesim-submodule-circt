@@ -66,7 +66,14 @@ void run(MLIRContext &context, unsigned mode) {
  target(goldengate::AnnotationClasses::EnableModelMultiThreading,"~Top|Top/a:A");
  target(goldengate::AnnotationClasses::EnableModelMultiThreading,"~Top|Top/b:B");
  target("firrtl.transforms.DontTouchAnnotation",mode == 4 ? "~Top|B>different" : "~Top|B>x");
- if (mode == 5) {target("chisel3.experimental.EnumAnnotations$EnumVecAnnotation", "Top.A.aggregateA.part");target("chisel3.experimental.EnumAnnotations$EnumVecAnnotation", "Top.B.aggregateB.part");}
+ if (mode == 5) {
+  target("chisel3.experimental.EnumAnnotations$EnumVecAnnotation", "Top.A.aggregateA.part");
+  target("chisel3.experimental.EnumAnnotations$EnumVecAnnotation", "Top.B.aggregateB.part");
+  target("chisel3.experimental.EnumAnnotations$EnumComponentAnnotation", "~Top|A>x");
+  target("chisel3.experimental.EnumAnnotations$EnumComponentAnnotation", "~Top|B>x");
+  target("chisel3.experimental.EnumAnnotations$EnumVecAnnotation", "Top.A.MPORT.bits.lanes");
+  target("chisel3.experimental.EnumAnnotations$EnumVecAnnotation", "Top.B.MPORT.bits.lanes");
+ }
  if (mode == 3) {target("firrtl.transforms.DontTouchAnnotation", "~Top|A>value"); target("firrtl.transforms.DontTouchAnnotation", "~Top|B>value");}
  if (mode == 1) target("test.Unknown", "~Top|B>x");
  if (mode == 2) {target("firrtl.transforms.DedupGroupAnnotation","~Top|A","one");target("firrtl.transforms.DedupGroupAnnotation","~Top|B","two");}
@@ -82,6 +89,10 @@ void run(MLIRContext &context, unsigned mode) {
   require(cast<DictionaryAttr>(annotations[3]).getAs<StringAttr>("target") ==
               cast<DictionaryAttr>(annotations[4]).getAs<StringAttr>("target"),
           "legacy aggregate identity did not follow proved corresponding scalar descendants");
+  require(cast<DictionaryAttr>(annotations[5]).getAs<StringAttr>("target") ==
+              cast<DictionaryAttr>(annotations[6]).getAs<StringAttr>("target"),
+          "enum component targets did not follow the canonical port");
+  require(annotations.size() == 8, "retained enum metadata for a missing reference in a removed module");
  }
  if (mode == 3) {
   auto annotations=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");

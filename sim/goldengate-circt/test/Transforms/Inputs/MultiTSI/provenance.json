@@ -1,0 +1,34 @@
+{
+  "source_build": "Recompile the complete original TSIBridgeModule, Widget, Lib, Bridge and interface classes and instantiate multiple original widgets; no replacement scheduler, queue or register equations. Isolated Scala reference build; not a complete SBT assembly.",
+  "source_sha256": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Bridge.scala": "2edbe587e74fc1a7a3005913e61075f4192f81bd9bce7d5422bb04558923b3f3",
+    "generators/firechip/bridgeinterfaces/src/main/scala/TSI.scala": "db55de38545f9fc310deb1f4e2ff6b41945ed709a1aea43c227c2f4c33fdf659",
+    "generators/firechip/goldengateimplementations/src/main/scala/TSIBridge.scala": "eabe814e5e866c3eaa0cdfe71c16132b1be67561cdb61a5dbc17b552fc75bc9b",
+    "automation/config_matrix/reference/MultiTSIReference.scala": "87a0ef647f11de2a1c30d8c981e0fcc90deef17a34d179c7989efbab9d7eda4e"
+  },
+  "oracles": [
+    {
+      "count": 2,
+      "address_bits": 25,
+      "file": "count2-addr25.v.gz",
+      "sha256": "2a3450ddaa4e0e07bd8654b5c8f3e3f74add286d43b97827cdc34f982d417dc6",
+      "uncompressed_sha256": "2bcc7bbe6e425ec47a61dd05637cd3a2973f243826e95b3afe96072b7028150f"
+    },
+    {
+      "count": 4,
+      "address_bits": 32,
+      "file": "count4-addr32.v.gz",
+      "sha256": "c7eb4ba97b99b1666d5a70adb75ca853a74b7bd1cc2ea3d626e47a5a20d9ac14",
+      "uncompressed_sha256": "27463347c038395246515c92e9eda521a15dfdec2328ee13af586ccd60319bad"
+    },
+    {
+      "count": 8,
+      "address_bits": 25,
+      "file": "count8-addr25.v.gz",
+      "sha256": "e7d90f22267489d2ac39da111637772619bfbe19725b1098b36c345103ae6b64",
+      "uncompressed_sha256": "2536151ed295e9cbe52de3fb5acf957eb9aaac258ae388b793b7045928b65757"
+    }
+  ]
+}

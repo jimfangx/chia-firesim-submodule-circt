@@ -11,6 +11,8 @@
 #include "goldengate/F1Shim.h"
 #include "goldengate/AnnotationClasses.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/PlatformGeometry.h"
 #include <functional>
 #include <map>
 using namespace mlir;
@@ -28,10 +30,10 @@ bool flatten(Type t, std::string path, bool input, Contract &out) {
   auto u = dyn_cast<UIntType>(t);
   return u && u.getWidth() && out.emplace(path, std::make_pair(*u.getWidth(), input)).second;
 }
-Contract expected(StringRef root, bool isF2) {
+Contract expected(StringRef root, unsigned controlBits, unsigned hostAddrBits, unsigned cpuIDBits, unsigned cpuDataBits, unsigned memoryIDBits) {
   Contract out;
   using Fields = ArrayRef<std::pair<StringRef, unsigned>>;
-  bool master = root == "mem_0";
+  bool master = root.starts_with("mem_");
   auto channel = [&](StringRef n, Fields fields) {
     bool request = n == "aw" || n == "w" || n == "ar";
     bool input = request != master;
@@ -41,22 +43,41 @@ Contract expected(StringRef root, bool isF2) {
     for (auto [f,w] : fields) out[prefix + ".bits." + f.str()] = {w,input};
   };
   if (root == "ctrl") {
-    const std::pair<StringRef,unsigned> address[]{{"addr",isF2?32u:25u},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4},{"region",4},{"id",12},{"user",1}};
+    const std::pair<StringRef,unsigned> address[]{{"addr",controlBits},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4},{"region",4},{"id",12},{"user",1}};
     channel("aw",address); channel("ar",address);
     channel("w",{{"data",32},{"last",1},{"id",12},{"strb",4},{"user",1}});
     channel("b",{{"resp",2},{"id",12},{"user",1}});
     channel("r",{{"resp",2},{"data",32},{"last",1},{"id",12},{"user",1}});
   } else {
-    const std::pair<StringRef,unsigned> address[]{{"id",16},{"addr",master?34u:64u},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4}};
+    const std::pair<StringRef,unsigned> address[]{{"id",master?memoryIDBits:cpuIDBits},{"addr",master?hostAddrBits:64u},{"len",8},{"size",3},{"burst",2},{"lock",1},{"cache",4},{"prot",3},{"qos",4}};
     channel("aw",address); channel("ar",address);
-    channel("w",{{"data",master?64u:512u},{"strb",master?8u:64u},{"last",1}});
-    channel("b",{{"id",16},{"resp",2}});
-    channel("r",{{"id",16},{"data",master?64u:512u},{"resp",2},{"last",1}});
+    channel("w",{{"data",master?64u:cpuDataBits},{"strb",master?8u:cpuDataBits / 8},{"last",1}});
+    channel("b",{{"id",master?memoryIDBits:cpuIDBits},{"resp",2}});
+    channel("r",{{"id",master?memoryIDBits:cpuIDBits},{"data",master?64u:cpuDataBits},{"resp",2},{"last",1}});
   }
   return out;
 }
 } // namespace
-LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, bool isF2) {
+LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, bool isF2,
+                                       StringRef preLinkPath, StringRef postLinkPath,
+                                       unsigned controlAddressBits) {
+  // Zero retains the source platform default for existing component callers.
+  // A requested override must match both channels of the actual typed bus.
+  unsigned controlBits=controlAddressBits?controlAddressBits:(isF2?32u:25u);
+  if(controlBits<3||controlBits>63){error="platform control address width must be from3 through63";return failure();}
+  HostMemoryPlatformGeometry memoryGeometry;
+  if(failed(getHostMemoryPlatformGeometry(circuit,memoryGeometry,error)))return failure();
+  bool hasMemory;
+  if(failed(getHostMemoryEnabled(circuit,hasMemory,error)))return failure();
+  unsigned logicalChannels=hasMemory?memoryGeometry.channels:0;
+  unsigned hostAddrBits=memoryGeometry.addressBits;
+  bool hasQSFP;
+  if (failed(getPlatformHasQSFP(circuit, isF2, hasQSFP, error))) return failure();
+  bool hasPCIM;
+  if (failed(getPlatformHasPCIM(circuit, isF2, hasPCIM, error))) return failure();
+  unsigned cpuIDBits, cpuDataBits;
+  if (failed(getCPUManagedIDBits(circuit, cpuIDBits, error)) ||
+      failed(getCPUManagedDataBits(circuit, cpuDataBits, error))) return failure();
   auto reject=[&](StringRef s){error=s.str();return failure();};
   FModuleOp inner;
   for(auto m:circuit.getOps<FModuleLike>()) {
@@ -64,7 +85,8 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
     if(m.getModuleName()=="FPGATop") inner=dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
-  if(circuit.getName()!="FPGATop"||!inner||!raw||(inner.getNumPorts()!=5 && inner.getNumPorts()!=4))
+  if(circuit.getName()!="FPGATop"||!inner||!raw||
+      (inner.getNumPorts()!=logicalChannels+4 && inner.getNumPorts()!=logicalChannels+3))
     return reject("F1Shim requires the four- or five-port FPGATop and annotations");
   std::map<std::string,unsigned> indices;
   for(auto [i,p]:llvm::enumerate(inner.getPorts())) {
@@ -75,14 +97,22 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
     } else if(n=="reset") {
       auto u=dyn_cast<UIntType>(p.type);
       if(!u||u.getWidth()!=1||p.direction!=Direction::In) return reject("invalid FPGATop reset");
-    } else if(n=="ctrl"||n=="mem_0"||n=="cpu_managed_axi4") {
+    } else if(n=="ctrl"||n.starts_with("mem_")||n=="cpu_managed_axi4") {
+      if(n.starts_with("mem_")) {
+        unsigned index;if(n.drop_front(4).getAsInteger(10,index)||index>=logicalChannels||n!="mem_"+std::to_string(index))
+          return reject("unsupported physical memory channel index");
+      }
       Contract actual;
-      if(!flatten(p.type,n.str(),p.direction==Direction::In,actual)||actual!=expected(n, isF2))
+      if(!flatten(p.type,n.str(),p.direction==Direction::In,actual)||actual!=expected(n, controlBits, hostAddrBits, cpuIDBits, cpuDataBits, memoryGeometry.idBits))
         return reject("unsupported platform FPGATop AXI4 contract");
     } else return reject("unsupported FPGATop port (QSFP/PCIM/additional memory)");
   }
-  for(auto n:{"clock","reset","ctrl","mem_0"})
+  for(auto n:{"clock","reset","ctrl"})
     if(!indices.count(n)) return reject("missing FPGATop port");
+  for(unsigned i=0;i<logicalChannels;++i)
+    if(!indices.count("mem_"+std::to_string(i)))return reject("missing physical FPGATop memory channel");
+  if(inner.getNumPorts()!=logicalChannels+3+indices.count("cpu_managed_axi4"))
+    return reject("unexpected FPGATop physical memory or CPU port count");
   bool used=false; circuit.walk([&](InstanceOp i){used|=i.getModuleName()=="FPGATop";});
   if(used) return reject("FPGATop must be the unique uninstantiated circuit top");
   unsigned sourceCount=0;
@@ -116,11 +146,11 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
       for(auto x:xs.getElements()) es.push_back({x.name,x.isFlip,cast<FIRRTLBaseType>(pcisType(x.type,x.name.getValue()))});
       return BundleType::get(ctx,es);
     }
-    return n=="addr"?u(64):n=="id"?u(16):n=="data"?u(512):n=="strb"?u(64):t;
+    return n=="addr"?u(64):n=="id"?u(cpuIDBits):n=="data"?u(cpuDataBits):n=="strb"?u(cpuDataBits / 8):t;
   };
   SmallVector<PortInfo> ports{{b.getStringAttr("clock"),type("clock"),Direction::In},
     {b.getStringAttr("reset"),type("reset"),Direction::In}};
-  if (!isF2) {
+  if (hasQSFP) {
     auto decoupled=BundleType::get(ctx,{{b.getStringAttr("ready"),true,u(1)},
       {b.getStringAttr("valid"),false,u(1)},{b.getStringAttr("bits"),false,u(256)}});
     ports.push_back({b.getStringAttr("io_qsfp_channel_up"),FVectorType::get(u(1),2),Direction::In});
@@ -130,10 +160,10 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
   unsigned masterIndex=ports.size(), pcisIndex=masterIndex+1, slaveIndex=masterIndex+2;
   ports.push_back({b.getStringAttr("io_master"),type("ctrl"),Direction::In});
   ports.push_back({b.getStringAttr("io_pcis"),pcisType(type("ctrl"),""),Direction::In});
-  ports.push_back({b.getStringAttr("io_slave"),FVectorType::get(cast<FIRRTLBaseType>(type("mem_0")),1),Direction::Out});
-  // EC2F2Config includes WithPCIMPorts even when there are no peer streams.
+  ports.push_back({b.getStringAttr("io_slave"),FVectorType::get(hasMemory?cast<FIRRTLBaseType>(type("mem_0")):getHostMemoryChannelType(ctx,memoryGeometry),memoryGeometry.channels),Direction::Out});
+  // EC2F1Config/EC2F2Config include PCIM even with no peer streams.
   // CreateNastiParameters uses the 64/512/6 physical FPGA-managed geometry.
-  if (isF2 && hasF2PCIM(circuit)) {
+  if (hasPCIM) {
     std::function<Type(Type,StringRef)> pcimType=[&](Type t,StringRef n)->Type {
       if(auto xs=dyn_cast<BundleType>(t)) {
         SmallVector<BundleType::BundleElement> es;
@@ -190,13 +220,20 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
   }
   // SFC DontCare response user bits lower to zero in the recorded RTL.
   if (indices.count("cpu_managed_axi4")) for(auto ch:{"b","r"}) connect(f(f(f(arg(pcisIndex),ch),"bits"),"user"),k(1,0));
-  Value memory=b.create<SubindexOp>(loc,arg(slaveIndex),0);
-  b.create<ConnectOp>(loc,memory,child("mem_0"));
-  if (!isF2) for(unsigned i=0;i<2;++i) {
+  for(unsigned i=0;i<memoryGeometry.channels;++i) {
+    Value memory=b.create<SubindexOp>(loc,arg(slaveIndex),i);
+    if(hasMemory)b.create<ConnectOp>(loc,memory,child("mem_"+std::to_string(i)));
+    else for(auto ch:{"aw","w","ar","b","r"}) {
+      auto channel=f(memory,ch);bool response=StringRef(ch)=="b"||StringRef(ch)=="r";
+      connect(f(channel,response?"ready":"valid"),k(1,0));
+      if(!response)b.create<ConnectOp>(loc,f(channel,"bits"),b.create<InvalidValueOp>(loc,f(channel,"bits").getType()));
+    }
+  }
+  if (hasQSFP) for(unsigned i=0;i<2;++i) {
     Value tx=b.create<SubindexOp>(loc,arg(3),i),rx=b.create<SubindexOp>(loc,arg(4),i);
     connect(f(tx,"valid"),k(1,0)); connect(f(tx,"bits"),k(256,0)); connect(f(rx,"ready"),k(1,0));
   }
-  if (isF2 && hasF2PCIM(circuit)) {
+  if (hasPCIM) {
     Value pcim=arg(slaveIndex+1);
     for (auto ch : {"aw", "ar", "w"}) {
       auto request=f(pcim,ch);
@@ -218,9 +255,9 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
     if(auto xs=dyn_cast<DictionaryAttr>(a)) {NamedAttrList out;for(auto x:xs)out.set(x.getName(),retarget(x.getValue()));return out.getDictionary(ctx);}
     return a;
   };
-  // Scala F1Shim.channelInUse uses FPGATop.dramChannelsRequired. The
-  // corresponding CIRCT boundary is the validated io_slave vector length.
-  unsigned channels=cast<FVectorType>(ports[slaveIndex].type).getNumElements();
+  // Scala F1Shim.channelInUse uses dramChannelsRequired, independently of
+  // the physical io_slave vector (which also includes unused tied-off nodes).
+  unsigned channels=memoryGeometry.connectedChannels;
   std::string defines="// Optionally instantiate additional memory channels if required.\n"
                       "// The first channel (C) is provided by the shell and is not optional.\n";
   for(auto [index,name]:{std::pair<unsigned,StringRef>{1,"A"},{2,"B"},{3,"D"}})
@@ -234,8 +271,9 @@ LogicalResult goldengate::assembleF1Shim(CircuitOp circuit, std::string &error, 
   // PlatformShim supplies these paths from the exact selected platform.
   updated.push_back(b.getDictionaryAttr({
     b.getNamedAttr("class",b.getStringAttr(AnnotationClasses::XDCPaths)),
-    b.getNamedAttr("preLinkPath",b.getStringAttr("firesim_top")),
-    b.getNamedAttr("postLinkPath",b.getStringAttr(isF2?"WRAPPER/CL/firesim_top":"firesim_top"))}));
+    b.getNamedAttr("preLinkPath",b.getStringAttr(preLinkPath)),
+    b.getNamedAttr("postLinkPath",b.getStringAttr(postLinkPath.empty() ?
+        (isF2?"WRAPPER/CL/firesim_top":"firesim_top") : postLinkPath))}));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(updated)); circuit.setNameAttr(b.getStringAttr("F1Shim"));
   return success();
 }

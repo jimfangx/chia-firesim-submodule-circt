@@ -260,13 +260,13 @@ void composition(MLIRContext &ctx,
                  unsigned reuse = 0) {
   auto root = fixture(ctx, flight, dataBits, beats, reuse);
   auto c = *root->getOps<CircuitOp>().begin();
-  bool fcfs = profile == "fcfs",
-       llc = profile.empty() || profile == "frfcfs-llc";
+  bool fcfs = profile == "fcfs" || profile == "fcfs-llc",
+       llc = profile.empty() || profile == "frfcfs-llc" || profile == "fcfs-llc";
   if (!reuse)
     reuse = flight == 10 ? 1 : 2;
   unsigned capacity = fcfs ? 16 : 32,
            limitExpected = std::min(flight, capacity);
-  unsigned words = llc ? 68 : fcfs ? 58 : 60;
+  unsigned words = llc ? (fcfs ? 66 : 68) : fcfs ? 58 : 60;
   OpBuilder builder(&ctx);
   c->setAttr("goldengate.fasedBaseCapacity",
              builder.getI64IntegerAttr(capacity));
@@ -422,10 +422,11 @@ int main(int argc, char **argv) {
               "usage: test [--fixture maxFlight output.mlir [profile [dataBits "
               "beats idReuse]]]");
       for (unsigned flight : {10u, 20u})
-        for (StringRef profile : {"", "fcfs", "frfcfs"})
+        for (StringRef profile : {"", "fcfs", "fcfs-llc", "frfcfs"})
           composition(ctx, flight, {}, profile);
       composition(ctx, 232, {}, "frfcfs-llc", 256, 2, 15);
       composition(ctx, 232, {}, "fcfs", 256, 2, 15);
+      composition(ctx, 232, {}, "fcfs-llc", 256, 2, 15);
       composition(ctx, 232, {}, "frfcfs", 256, 2, 15);
       llvm::outs() << "PASS real FRFCFS no-Print functional pipeline: token "
                       "engine through "

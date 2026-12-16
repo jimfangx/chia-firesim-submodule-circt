@@ -22,6 +22,12 @@ struct AutoCounterEvent {
   unsigned annotationIndex;
 };
 
+// Bind a pathless event reference in its clock/reset scope. A direct child
+// output is unambiguous only when exactly one instance supplies that port.
+mlir::Value resolveAutoCounterSource(circt::firrtl::CircuitOp circuit,
+                                     circt::firrtl::FModuleOp scope,
+                                     llvm::StringRef target, std::string &error);
+
 // Resolve retained public and internal AutoCounter targets to FIRRTL SSA values. The values are
 // the operands needed by the later reset gating and counter synthesis passes.
 mlir::LogicalResult analyzeAutoCounterEvents(

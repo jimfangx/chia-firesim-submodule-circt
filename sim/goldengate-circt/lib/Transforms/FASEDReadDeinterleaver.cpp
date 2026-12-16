@@ -1,68 +1,70 @@
 // See LICENSE for license details.
 // Oracle: AXI4Deinterleaver.scala / Queue_34 in the immutable SFC RTL.
-// Recorded 35/64/4 memory master, sixteen used IDs, eight beats per FIFO.
+// Constructor-sized IDs and physical host-beat burst capacities for each model.
 // Insert between FASED and translation, preserving the existing top/targets.
 // Wait for complete bursts, choose the lowest pending ID, then hold that burst
 // through stalls until accepted RLAST. Pending arbitration uses next counts.
 // RAM is asynchronous read, synchronous write; reset flushes pointers only.
 #include "goldengate/FASEDReadDeinterleaver.h"
 #include "mlir/IR/Builders.h"
-#include "goldengate/FASEDGeometry.h"
+#include "goldengate/FASEDHostStages.h"
 #include <map>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
-                                                  std::string &error) {
-  constexpr StringLiteral topName="GGFASEDAddressTranslationWrapper";
-  constexpr StringLiteral helperName="GGFASEDReadDeinterleaver";
-  auto geometry = getFASEDGeometry(circuit);
-  if (!validFASEDGeometry(geometry)) {
-    error = "invalid FASED deinterleaver geometry";
+static LogicalResult deinterleaveHostModel(CircuitOp circuit,unsigned index,unsigned count,
+    bool validateOnly,std::string &error) {
+  goldengate::FASEDModelStage stage(index,count,false,validateOnly,"","FASEDAddressTranslationWrapper");
+  auto topName=stage.modelWrapper("FASEDAddressTranslationWrapper");
+  auto helperName=stage.name("GGFASEDReadDeinterleaver");
+  auto innerName=index?"GGFASEDAddressTranslationWrapper_"+std::to_string(index-1):std::string("GGFASEDHostMemoryWrapper");
+  auto memoryName=stage.name("fased_host_mem");
+  auto geometry=stage.geometry(circuit);
+  if(!goldengate::validFASEDGeometry(geometry) ||
+      !llvm::isPowerOf2_64(uint64_t(geometry.readBeats)*geometry.dataBits/8)) {
+    error="FASED deinterleaver requires valid geometry and a power-of-two maximum read transfer";
     return failure();
   }
-  unsigned queueDepth = llvm::PowerOf2Ceil(
-      uint64_t(geometry.readBeats) * std::max(1u, geometry.dataBits / 64));
-  unsigned queueBits = std::max(1u, llvm::Log2_64(queueDepth));
-  unsigned pendingBits = llvm::Log2_64_Ceil(queueDepth + 1);
-  std::string queueName =
-      "GGFASEDDeinterleaveQueue" + std::to_string(queueDepth);
+  unsigned beats=(uint64_t(geometry.readBeats)*geometry.dataBits+63)/64;
+  bool singleBeat=beats<=1;
+  // AXI4Deinterleaver uses the default two-entry R buffer for single-beat reads.
+  unsigned queueDepth=singleBeat?2:beats;
+  unsigned queueBits=std::max(1u,llvm::Log2_64(queueDepth));
+  unsigned pendingBits=llvm::Log2_64_Ceil(queueDepth+1);
+  auto queueName=stage.name("GGFASEDDeinterleaveQueue"+std::to_string(queueDepth));
   auto reject=[&](StringRef s){error=s.str();return failure();};
   FModuleOp top,inner,translation,engine;
-  unsigned engines=0;
   for(auto m:circuit.getOps<FModuleLike>()) {
     auto n=m.getModuleName();
     if(n==helperName || n==queueName)return reject("FASED deinterleaver already exists");
     auto f=dyn_cast<FModuleOp>(m.getOperation());if(!f)continue;
     if(n==topName)top=f;
-    if(n=="GGFASEDHostMemoryWrapper")inner=f;
-    if(n=="GGFASEDAddressTranslation")translation=f;
-    if(auto k=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(k.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+    if(n==innerName)inner=f;
+    if(n==stage.name("GGFASEDAddressTranslation"))translation=f;
+    if(n==stage.name("GGFASEDTokenEngine"))engine=f;
   }
-  if(circuit.getName()!=topName || !top || !inner || !translation ||
-     !engine || engines!=1 || engine.getName()!="GGFASEDTokenEngine" ||
-     !circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
-    return reject("FASED deinterleaver requires the active translation boundary and annotations");
+  if(circuit.getName()!="GGFASEDAddressTranslationWrapper" || !top || !inner || !translation ||
+     !engine || !circuit->getAttrOfType<ArrayAttr>("rawAnnotations"))
+    return reject("FASED deinterleaver requires the active per-model translation boundary and annotations");
+  if(failed(goldengate::checkFASEDHostOwner(circuit,topName,error)))return failure();
   auto key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
-  // These host stages retain the same hardware for selected idReuse 1/2.
-  // The deinterleaver uses eight beats per ID, independent of per-ID flight;
-  // buffers and source arbitration retain their fixed depths. Validate every
-  // integer before extraction so malformed/wide annotations reject atomically.
+  if(!key)return reject("FASED deinterleaver lacks its constructor");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
+  // Queue depth follows the maximum host-beat burst, independent of per-ID
+  // flight. Validate integers before extraction and before any mutation.
   auto has=[](DictionaryAttr d,StringRef n,int v){
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
-    return a&&a.getValue().getBitWidth()<=64&&a.getInt()==v;
+    return a&&!isa<BoolAttr>(a)&&a.getValue().getBitWidth()<=64&&a.getInt()==v;
   };
   auto positive=[](DictionaryAttr d,StringRef n){
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
-    return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
+    return a&&!isa<BoolAttr>(a)&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  if (!has(widths, "addrBits", 35) ||
-      !validFASEDGeometry(getFASEDGeometry(circuit)) ||
-      !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
+  if (!has(widths, "addrBits", geometry.addrBits) ||
+      !goldengate::validFASEDGeometry(geometry) ||
+      !has(widths, "idBits", geometry.idBits) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
-    return reject("FASED deinterleaver supports the recorded sixteen-ID eight-beat profile");
+    return reject("FASED deinterleaver supports the constructor-sized ID and transfer profile");
   auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
   auto uint=[&](unsigned w){return UIntType::get(ctx,w,false);};
   auto token=[&](ArrayRef<std::pair<StringRef,unsigned>> fs){
@@ -72,19 +74,19 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
       {b.getStringAttr("valid"),false,uint(1)},
       {b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
-  auto address=token({{"id",4},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
-      {"burst",2},{"size",3},{"len",8},{"addr",35}});
+  auto address=token({{"id",geometry.idBits},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
+      {"burst",2},{"size",3},{"len",8},{"addr",geometry.addrBits}});
   auto master=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},
     {b.getStringAttr("w"),false,token({{"strb",8},{"last",1},{"data",64}})},
-    {b.getStringAttr("b"),true,token({{"id",4},{"resp",2}})},
+    {b.getStringAttr("b"),true,token({{"id",geometry.idBits},{"resp",2}})},
     {b.getStringAttr("ar"),false,address},
-    {b.getStringAttr("r"),true,token({{"id",4},{"last",1},{"data",64},{"resp",2}})}});
+    {b.getStringAttr("r"),true,token({{"id",geometry.idBits},{"last",1},{"data",64},{"resp",2}})}});
   auto port=[&](FModuleOp m,StringRef n,Type t,Direction d)->std::optional<unsigned>{
     for(auto [i,p]:llvm::enumerate(m.getPorts()))
       if(p.name==n&&p.type==t&&p.direction==d)return i;
     return std::nullopt;
   };
-  auto mem=port(inner,"fased_host_mem",master,Direction::Out);
+  auto mem=port(inner,memoryName,master,Direction::Out);
   auto clock=port(top,"hostClock",ClockType::get(ctx),Direction::In);
   auto reset=port(top,"hostReset",uint(1),Direction::In);
   if(!mem || !clock || !reset || translation.getNumPorts()!=4 ||
@@ -92,14 +94,13 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
      port(translation,"reset",uint(1),Direction::In)!=std::optional<unsigned>(1) ||
      port(translation,"in",master,Direction::In)!=std::optional<unsigned>(2))
     return reject("FASED deinterleaver requires exact host clock/reset and pre-translation master");
-  bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==topName;});
   InstanceOp sim,trans;unsigned instances=0;
   for(auto i:top.getOps<InstanceOp>()) {
     ++instances;
     if(i.getName()=="sim"&&i.getModuleName()==inner.getName())sim=i;
     if(i.getName()=="translation"&&i.getModuleName()==translation.getName())trans=i;
   }
-  if(used || instances!=2 || !sim || !trans)
+  if(instances!=2 || !sim || !trans)
     return reject("FASED deinterleaver requires the uninstantiated two-instance translation top");
   ConnectOp boundary;
   for(auto c:top.getOps<ConnectOp>())
@@ -112,10 +113,11 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
   if(!boundary || !trans.getResult(2).hasOneUse() || !sim.getResult(*mem).hasOneUse() || clk!=1 || rst!=1)
     return reject("FASED deinterleaver needs the unique direct memory connection and host clock/reset binding");
 
-  // All rejection checks precede mutation. Existing annotations/top ports stay
+  if(validateOnly)return success();
+  // All model boundaries have passed preflight before mutation. Existing annotations/top ports stay
   // unchanged; only the unique internal master connection is replaced.
   b.setInsertionPointToEnd(circuit.getBodyBlock());
-  auto response=token({{"id",4},{"data",64},{"resp",2},{"last",1}});
+  auto response=token({{"id",geometry.idBits},{"data",64},{"resp",2},{"last",1}});
   auto payload=cast<BundleType>(response.getElements()[2].type);
   SmallVector<PortInfo> qp{{b.getStringAttr("clock"),ClockType::get(ctx),Direction::In},
     {b.getStringAttr("reset"),uint(1),Direction::In},
@@ -150,8 +152,8 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
   c(ep,mux(push,incPtr(ep),ep));c(dp,mux(pop,incPtr(dp),dp));
   c(mf,mux(b.create<XorPrimOp>(loc,push,pop),push,mf));
   SmallVector<Type> mt{
-      MemOp::getTypeForPort(queueDepth, uint(71), MemOp::PortKind::Read),
-      MemOp::getTypeForPort(queueDepth, uint(71), MemOp::PortKind::Write)};
+      MemOp::getTypeForPort(queueDepth, uint(geometry.idBits+67), MemOp::PortKind::Read),
+      MemOp::getTypeForPort(queueDepth, uint(geometry.idBits+67), MemOp::PortKind::Write)};
   SmallVector<Attribute> mn{b.getStringAttr("read"),b.getStringAttr("write")};
   auto ram =
       b.create<MemOp>(loc, mt, 0, 1, queueDepth, RUWAttr::Undefined, mn, "ram");
@@ -187,16 +189,26 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
     auto bits=cast<BundleType>(cast<BundleType>(a.getType()).getElements()[2].type);
     for(auto e:bits.getElements())c(f(f(request?z:a,"bits"),e.name),f(f(request?a:z,"bits"),e.name));
   }
-  Value locked=reg(helper,1,"locked"),id=b.create<RegOp>(loc,uint(4),arg(helper,0),"deq_id").getResult();
+  if(singleBeat) {
+    auto q=b.create<InstanceOp>(loc,queue,"queue");
+    c(q.getResult(0),arg(helper,0));c(q.getResult(1),arg(helper,1));
+    c(f(q.getResult(2),"valid"),f(orr,"valid"));c(f(orr,"ready"),f(q.getResult(2),"ready"));
+    c(f(ir,"valid"),f(q.getResult(3),"valid"));c(f(q.getResult(3),"ready"),f(ir,"ready"));
+    for(auto e:payload.getElements()) {
+      c(f(f(q.getResult(2),"bits"),e.name),f(f(orr,"bits"),e.name));
+      c(f(f(ir,"bits"),e.name),f(f(q.getResult(3),"bits"),e.name));
+    }
+  } else {
+  Value locked=reg(helper,1,"locked"),id=b.create<RegOp>(loc,uint(geometry.idBits),arg(helper,0),"deq_id").getResult();
   Value eid=f(f(orr,"bits"),"id");
   SmallVector<InstanceOp> qs;SmallVector<Value> selected;
   Value enqReady=k(1,0);
   std::map<std::string,Value> chosen;
   for(auto e:payload.getElements())chosen[e.name.getValue().str()]=k(*cast<UIntType>(e.type).getWidth(),0);
-  for(unsigned j=0;j<16;++j) {
+  for(unsigned j=0;j<(1u<<geometry.idBits);++j) {
     auto q=b.create<InstanceOp>(loc,queue,"qs_queue_"+std::to_string(j));qs.push_back(q);
     c(q.getResult(0),arg(helper,0));c(q.getResult(1),arg(helper,1));
-    Value es=b.create<EQPrimOp>(loc,eid,k(4,j)),ds=b.create<EQPrimOp>(loc,id,k(4,j));selected.push_back(ds);
+    Value es=b.create<EQPrimOp>(loc,eid,k(geometry.idBits,j)),ds=b.create<EQPrimOp>(loc,id,k(geometry.idBits,j));selected.push_back(ds);
     c(f(q.getResult(2),"valid"),both(es,f(orr,"valid")));
     for(auto e:payload.getElements())c(f(f(q.getResult(2),"bits"),e.name),f(f(orr,"bits"),e.name));
     enqReady=mux(es,f(q.getResult(2),"ready"),enqReady);
@@ -209,11 +221,11 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
   Value inFire=both(locked,f(ir,"ready")),outFire=both(enqReady,f(orr,"valid"));
   Value done=both(inFire,chosen.at("last")),incomingLast=both(outFire,f(f(orr,"bits"),"last"));
   Value enabled=inv(arg(helper,1));SmallVector<Value> pending;
-  for(unsigned j=0;j<16;++j) {
+  for(unsigned j=0;j<(1u<<geometry.idBits);++j) {
     c(f(qs[j].getResult(3),"ready"),both(selected[j],inFire));
     Value count =
         reg(helper, pendingBits, "pending_count_" + std::to_string(j));
-    Value inc=both(b.create<EQPrimOp>(loc,eid,k(4,j)),incomingLast),dec=both(selected[j],done);
+    Value inc=both(b.create<EQPrimOp>(loc,eid,k(geometry.idBits,j)),incomingLast),dec=both(selected[j],done);
     Value sum=b.create<AddPrimOp>(loc,count,inc),diff=b.create<SubPrimOp>(loc,sum,dec);
     Value next = b.create<BitsPrimOp>(loc, diff, pendingBits - 1, 0);
     c(count, next);
@@ -225,11 +237,12 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
     b.create<AssertOp>(loc,arg(helper,0),b.create<OrPrimOp>(loc,inv(inc),nonfull),enabled,
       "deinterleaver pending burst count overflow",ValueRange{},"");
   }
-  Value winner=k(4,0),any=k(1,0);
-  for(int j=15;j>=0;--j) {winner=mux(pending[j],k(4,j),winner);any=b.create<OrPrimOp>(loc,any,pending[j]);}
+  Value winner=k(geometry.idBits,0),any=k(1,0);
+  for(int j=int((1u<<geometry.idBits)-1);j>=0;--j) {winner=mux(pending[j],k(geometry.idBits,j),winner);any=b.create<OrPrimOp>(loc,any,pending[j]);}
   Value select=b.create<OrPrimOp>(loc,inv(locked),done);
   c(locked,mux(select,any,locked));c(id,mux(select,winner,id));
 
+  }
   b.setInsertionPoint(boundary);
   auto deinterleaver=b.create<InstanceOp>(loc,helper,"deinterleaver");
   c(deinterleaver.getResult(0),top.getBodyBlock()->getArgument(*clock));
@@ -237,4 +250,10 @@ LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,
   b.create<ConnectOp>(loc,deinterleaver.getResult(2),sim.getResult(*mem));
   b.create<ConnectOp>(loc,trans.getResult(2),deinterleaver.getResult(3));
   boundary.erase();return success();
+}
+
+LogicalResult goldengate::addFASEDReadDeinterleaver(CircuitOp circuit,std::string &error) {
+  return runFASEDHostStage(circuit,error,[&](unsigned i,unsigned count,bool preflight){
+    return deinterleaveHostModel(circuit,i,count,preflight,error);
+  });
 }

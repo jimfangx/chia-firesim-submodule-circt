@@ -14,6 +14,7 @@
 //   gating; data/status/last stay stable if the host holds them during stalls.
 #include "goldengate/HostMemoryReadResponses.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/HostMemoryGeometry.h"
 #include "goldengate/FASEDGeometry.h"
 #include <functional>
 #include <map>
@@ -23,6 +24,8 @@ using namespace mlir;
 using namespace circt::firrtl;
 LogicalResult goldengate::routeHostMemoryReadResponses(CircuitOp circuit,
                                                       std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
   constexpr StringLiteral oldName="GGHostMemoryReadWrapper";
   constexpr StringLiteral newName="GGHostMemoryReadResponseWrapper";
   constexpr StringLiteral helperName="GGHostMemoryReadResponseRouter";
@@ -35,7 +38,7 @@ LogicalResult goldengate::routeHostMemoryReadResponses(CircuitOp circuit,
     if(n==oldName)inner=f;
     if(n=="GGHostMemoryReadArbiter")arbiter=f;
     if(auto key=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-      if(key.getAs<DictionaryAttr>("axi4Edge")){engine=f;++engines;}
+      if(goldengate::getFASEDEffectiveEdge(circuit, key)){engine=f;++engines;}
   }
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if(circuit.getName()!=oldName||!inner||!arbiter||!engine||engines!=1||!raw)
@@ -53,9 +56,9 @@ LogicalResult goldengate::routeHostMemoryReadResponses(CircuitOp circuit,
     auto a=d?d.getAs<IntegerAttr>(n):IntegerAttr();
     return a&&a.getValue().getBitWidth()<=64&&!a.getValue().isNegative()&&!a.getValue().isZero();
   };
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=key.getAs<DictionaryAttr>("axi4Edge");
+  auto widths=key.getAs<DictionaryAttr>("axi4Widths"),edge=goldengate::getFASEDEffectiveEdge(circuit, key);
   if (engine.getName() != "GGFASEDTokenEngine" ||
-      !has(widths, "addrBits", 35) ||
+      !has(widths, "addrBits", goldengate::getFASEDGeometry(circuit).addrBits) ||
       !validFASEDGeometry(getFASEDGeometry(circuit)) ||
       !has(widths, "idBits", 4) || !positive(edge, "maxReadTransfer") ||
       !positive(edge, "idReuse") || !positive(edge, "maxFlight"))
@@ -67,7 +70,7 @@ LogicalResult goldengate::routeHostMemoryReadResponses(CircuitOp circuit,
     return BundleType::get(ctx,{{b.getStringAttr("ready"),true,uint(1)},
       {b.getStringAttr("valid"),false,uint(1)},{b.getStringAttr("bits"),false,BundleType::get(ctx,es)}});
   };
-  auto address=token({{"id",5},{"qos",4},{"prot",3},{"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",34}});
+  auto address=token({{"id",5},{"qos",4},{"prot",3},{"cache",4},{"lock",1},{"burst",2},{"size",3},{"len",8},{"addr",hostAddrBits}});
   auto read=[&](unsigned id){return token({{"id",id},{"last",1},{"data",64},{"resp",2}});};
   auto remaining=BundleType::get(ctx,{{b.getStringAttr("r"),true,read(4)}});
   auto partial=BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},

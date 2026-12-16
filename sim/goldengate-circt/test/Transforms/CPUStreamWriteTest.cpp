@@ -1,3 +1,4 @@
+#include "CPUStreamGeometryFixture.h"
 // See LICENSE for license details.
 #include "goldengate/CPUStreamWrite.h"
 #include "circt/Dialect/HW/HWDialect.h"
@@ -96,13 +97,14 @@ struct Interpreter {
     state = std::move(next);
   }
 };
-void behavior(CircuitOp c) {
+void behavior(CircuitOp c, unsigned idBits=16) {
   Interpreter sim(named(c, "GGCPUStreamWrite")); std::mt19937_64 rng(0x173);
   struct Model { unsigned beats = 0; uint64_t mask = 0, line = 0; APInt data{512, 0}; bool error = false; };
   Model models[2]; unsigned cycles=0, outputs=0, partials=0, errors=0, stalls=0;
   auto cycle = [&](bool reset, unsigned len, uint64_t addr, bool aw, bool w,
                    bool b, bool ready0, bool ready1, unsigned size, uint64_t strb) {
-    sim.memo.clear(); sim.put(1,reset); sim.put(5,aw);sim.put(6,0x731);sim.put(7,addr);
+    unsigned id=rng()&((1u<<idBits)-1);
+    sim.memo.clear(); sim.put(1,reset); sim.put(5,aw);sim.put(6,id);sim.put(7,addr);
     sim.put(8,len);sim.put(9,size);sim.put(11,w);sim.put(13,strb);sim.put(14,b);
     APInt data(512,0);for(unsigned word=0;word<8;++word)data|=APInt(512,rng()).shl(64*word);
     sim.memo[sim.key(sim.arg(12))]=data;
@@ -123,7 +125,7 @@ void behavior(CircuitOp c) {
     require(sim.output(4).getBoolValue()==expectedAW,"AW completion predicate differs");
     require(sim.output(10).getBoolValue()==expectedW,"physical W readiness differs");
     require(sim.output(15).getBoolValue()==expectedB,"physical B completion differs");
-    require(sim.output(16).getZExtValue()==0x731&&sim.output(17).getZExtValue()==(errorNow?2:0),"physical response ID/error differs");
+    require(sim.output(16).getZExtValue()==id&&sim.output(17).getZExtValue()==(errorNow?2:0),"physical response ID/error differs");
     for(unsigned i=0;i<2;++i){bool valid=selected&&selector==i&&aw&&w&&b&&complete&&!errorNow;
       require(sim.eval(sim.drivers.at(sim.key(sim.arg(2+i))+".valid")).getBoolValue()==valid,"logical stream word duplicated/lost");
       if(valid){require(sim.eval(sim.drivers.at(sim.key(sim.arg(2+i))+".bits"))==merged,"assembled live bytes differ");outputs+=ready[i]&&!reset;}
@@ -215,6 +217,14 @@ void reject(MLIRContext &ctx, ArrayRef<Spec> sources, std::function<void(Circuit
   require(failed(goldengate::addCPUStreamWrite(c, sources, error)) && !error.empty() && dump(*root) == before, "bad sink list accepted or rejected with mutation");
 }
 void invalid(MLIRContext &ctx) {
+  for (int64_t width : {-1, 0, 1, 7, 8, 12, 16, 32, 64, 127, 129, 513, 1024})
+    reject(ctx, specs, [=](CircuitOp c) {
+      c->setAttr("goldengate.cpuManagedDataBits", IntegerAttr::get(
+          IntegerType::get(c.getContext(), 64), width));
+    });
+  reject(ctx, specs, [](CircuitOp c) {
+    c->setAttr("goldengate.cpuManagedDataBits", StringAttr::get(c.getContext(), "128"));
+  });
   reject(ctx, {});
   for (SmallVector<Spec> sources : {SmallVector<Spec>{{"", "sinkA", 1}}, {{"a", "", 1}}, {{"a", "missing", 1}},
       {{"a", "sinkA", 0}}, {{"a", "sinkA", ~0U}}, {{"a", "sinkA", 1U << 25}},
@@ -240,8 +250,22 @@ int main(int argc, char **argv) {
   try {
     MLIRContext ctx; ctx.loadDialect<FIRRTLDialect, circt::hw::HWDialect>(); auto root = fixture(ctx);
     auto c = *root->getOps<CircuitOp>().begin(); std::string error;
-    require(succeeded(goldengate::addCPUStreamWrite(c, specs, error)), error); require(succeeded(verify(*root)), "generated multistream IR invalid");
-    mapping(c); behavior(c);
+    bool narrowFixture = argc == 4 && StringRef(argv[1]) == "--narrow-fixture";
+    if (narrowFixture) {
+      unsigned width;
+      require(!StringRef(argv[3]).getAsInteger(10, width), "bad CPU data width");
+      c->setAttr("goldengate.cpuManagedDataBits", IntegerAttr::get(IntegerType::get(&ctx, 64), width));
+      c->setAttr("goldengate.cpuManagedIDBits", IntegerAttr::get(IntegerType::get(&ctx, 64), 4));
+    }
+    SmallVector<Spec> narrowSpecs{{"sink0", "sinkB", 3}, {"sink1", "sinkA", 5}};
+    require(succeeded(goldengate::addCPUStreamWrite(c, narrowFixture ? narrowSpecs : specs, error)), error); require(succeeded(verify(*root)), "generated multistream IR invalid");
+    if (!narrowFixture) { mapping(c); behavior(c); }
+    if (!narrowFixture) for(unsigned idBits:{4u,6u}) {
+      auto narrow=fixture(ctx);setCPUStreamTestIDBits(narrow,idBits);
+      auto nc=*narrow->getOps<CircuitOp>().begin();
+      require(succeeded(goldengate::addCPUStreamWrite(nc,specs,error)) && succeeded(verify(*narrow)),error);
+      behavior(nc,idBits);
+    }
     if (argc > 1) {
       // Reachable helper-only IR permits direct RTL comparison without any
       // synthetic fixture annotation or sink consumer behavior in the way.
@@ -249,8 +273,9 @@ int main(int argc, char **argv) {
       b.setInsertionPointToEnd(projected->getBody()); auto circuit = b.create<CircuitOp>(c.getLoc(), b.getStringAttr("GGCPUStreamWrite"));
       b.setInsertionPointToEnd(circuit.getBodyBlock()); IRMapping map; b.clone(*named(c, "GGCPUStreamWrite"), map);
       require(succeeded(verify(*projected)), "projected helper IR invalid");
-      std::error_code ec; llvm::raw_fd_ostream out(argv[1], ec); require(!ec, "cannot write fixture"); projected->print(out); out << '\n';
+      std::error_code ec; llvm::raw_fd_ostream out(argv[narrowFixture ? 2 : 1], ec); require(!ec, "cannot write fixture"); projected->print(out); out << '\n';
     }
+    if (narrowFixture) return 0;
     auto before = dump(*root); require(failed(goldengate::addCPUStreamWrite(c, specs, error)) && dump(*root) == before, "repeated API call mutated circuit");
     auto single = fixture(ctx); auto one = *single->getOps<CircuitOp>().begin();
     require(succeeded(goldengate::addCPUStreamWrite(one, {{"single", "sinkA", 1}}, error)), error);

@@ -5,63 +5,40 @@
 // response releaser, exact one-bit retirement input and Decoupled B response.
 // Consumes/produces annotations: none. Copied targets move to the new top;
 // the consumed retirement target stays on the inner module's connected input.
-// Mutations: append six internal observation outputs and clone their instances;
+// Mutations: append internal observation outputs along the selected sim path and clone their instances;
 // wrap the top to feed the observed B handshake into both pending counters.
 // Analyses required/preserved: no cached analyses; hierarchy uses are checked
-// before mutation. Existing module and port identities are preserved; five
+// before mutation. Existing module and port identities are preserved; all
 // chain instances are replaced to append results, preserving attributes/users.
 // Output: retirement is valid && ready, independent of reset and targetFire.
 // The pending counters already gate state updates/reset on targetFire. Host B
 // acknowledgements and egress request acceptance are separate transactions.
 #include "goldengate/FASEDWriteRetirement.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::bindFASEDWriteRetirement(CircuitOp circuit,
-                                                 std::string &error) {
-  const bool selected =
-      circuit.getName() == "GGSelectedPrintFASEDWritePairingWrapper";
-  const llvm::StringRef wrapperName = selected
-      ? "GGSelectedPrintFASEDWriteRetirementWrapper"
-      : "GGFASEDWriteRetirementWrapper";
-  constexpr llvm::StringLiteral observationName = "fased_accepted_b_fire";
+static LogicalResult bindFASEDWriteRetirementOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selectedModel,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selectedModel,validateOnly,"FASEDWritePairingWrapper","FASEDWriteRetirementWrapper");
+  llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  const std::string observationName = modelName("fased_accepted_b_fire");
+  auto geometry=stage.geometry(circuit);
+  if(!validFASEDGeometry(geometry)){error="invalid FASED target geometry";return failure();}
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
-  if ((!selected && circuit.getName() != "GGFASEDWritePairingWrapper") || !raw)
+  if ((!stage.accepts(circuit)) || !raw)
     return reject("FASED write retirement requires the active pairing wrapper and annotations");
-  const llvm::StringRef names[]{
-      selected ? "GGSelectedPrintFASEDWritePairingWrapper" : "GGFASEDWritePairingWrapper",
-      selected ? "GGSelectedPrintFASEDTimingAWQueueWrapper" : "GGFASEDTimingAWQueueWrapper",
-      selected ? "GGSelectedPrintFASEDWriteLatencyWrapper" : "GGFASEDWriteLatencyWrapper",
-      selected ? "GGSelectedPrintFASEDReadLatencyWrapper" : "GGFASEDReadLatencyWrapper",
-      selected ? "GGSelectedPrintFASEDTimingCycleWrapper" : "GGFASEDTimingCycleWrapper",
-      selected ? "GGSelectedPrintFASEDResponseReleaserWrapper" : "GGFASEDResponseReleaserWrapper"};
   SmallVector<FModuleOp> modules;
-  for (auto name : names) {
-    FModuleOp found;
-    for (auto m : circuit.getOps<FModuleLike>()) {
-      if (m.getModuleName() == wrapperName)
-        return reject("FASED write retirement wrapper already exists");
-      if (m.getModuleName() == name) found = dyn_cast<FModuleOp>(m.getOperation());
-    }
-    if (!found) return reject("FASED write retirement needs the recorded response hierarchy");
-    for (auto p : found.getPorts()) if (p.name == observationName)
-      return reject("FASED write retirement observation already exists");
-    modules.push_back(found);
-  }
   SmallVector<InstanceOp> chain;
-  for (unsigned j = 0; j < modules.size(); ++j) {
-    SmallVector<InstanceOp> uses;
-    circuit.walk([&](InstanceOp i) { if (i.getModuleName() == names[j]) uses.push_back(i); });
-    if (j == 0 ? !uses.empty() : uses.size() != 1)
-      return reject("FASED write retirement needs unique response instances and an uninstantiated top");
-    if (j && (uses[0]->getParentOfType<FModuleOp>() != modules[j-1] ||
-              uses[0].getInstanceName() != "sim"))
-      return reject("FASED write retirement needs the recorded sim chain");
-    if (j) chain.push_back(uses[0]);
-  }
+  for(auto m:circuit.getOps<FModuleLike>())if(m.getModuleName()==wrapperName)
+    return reject("FASED timing wrapper already exists");
+  if(failed(getFASEDResponsePath(circuit,stage.modelWrapper("FASEDResponseReleaserWrapper"),
+      observationName,modules,chain,error)))return failure();
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto uint = [&](unsigned w) { return UIntType::get(ctx, w, false); }; auto bit = uint(1);
   auto port = [&](FModuleOp m, llvm::StringRef n, Type t, Direction d)->std::optional<unsigned> {
@@ -69,12 +46,12 @@ LogicalResult goldengate::bindFASEDWriteRetirement(CircuitOp circuit,
       if (p.name == n && p.type == t && p.direction == d) return i;
     return std::nullopt;
   };
-  auto retirement = port(modules[0], "fased_target_b_fire", bit, Direction::In);
+  auto retirement = port(modules[0], modelName("fased_target_b_fire"), bit, Direction::In);
   InstanceOp releaser;
   for (auto i : modules.back().getOps<InstanceOp>())
-    if (i.getInstanceName() == "releaser" && i.getModuleName() == "GGFASEDResponseReleaser") releaser = i;
+    if (i.getInstanceName() == "releaser" && i.getModuleName() == modelName("GGFASEDResponseReleaser")) releaser = i;
   auto bits = BundleType::get(ctx, {{b.getStringAttr("user"),false,bit},
-      {b.getStringAttr("id"),false,uint(4)}, {b.getStringAttr("resp"),false,uint(2)}});
+      {b.getStringAttr("id"),false,uint(geometry.idBits)}, {b.getStringAttr("resp"),false,uint(2)}});
   auto response = BundleType::get(ctx, {{b.getStringAttr("ready"),true,bit},
       {b.getStringAttr("valid"),false,bit}, {b.getStringAttr("bits"),false,bits}});
   std::optional<unsigned> responseIndex;
@@ -87,6 +64,7 @@ LogicalResult goldengate::bindFASEDWriteRetirement(CircuitOp circuit,
   for (auto [i,p] : llvm::enumerate(modules[0].getPorts()))
     if (i != *retirement) { copied.push_back(i); ports.push_back(p); }
 
+  if(validateOnly)return success();
   // Append from the bottom up so old result indices and all existing uses stay
   // intact. Only the final wrapper closes the feedback into the old top input.
   for (unsigned j=modules.size(); j-- > 0;) {
@@ -147,4 +125,8 @@ LogicalResult goldengate::bindFASEDWriteRetirement(CircuitOp circuit,
   SmallVector<Attribute> annotations;for(auto a:raw)annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations));circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::bindFASEDWriteRetirement(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,bindFASEDWriteRetirementOne,true);
 }

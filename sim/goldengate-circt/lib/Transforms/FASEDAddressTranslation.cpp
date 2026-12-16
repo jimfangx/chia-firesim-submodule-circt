@@ -1,66 +1,52 @@
 // See LICENSE for license details.
 // Oracle: AXI4AddressTranslation.scala and FPGATop.scala region allocation.
-// Requires the recorded single MainMemory_0 region and 35/64/4 AXI master.
-// Maps two addresses into the 34-bit host region; checks valid requests on the
+// Uses the common FPGATop allocator for each constructor-sized guest AXI master.
+// Maps two addresses into the platform host region; checks valid requests on the
 // host clock independently of ready. All other AXI leaves pass through.
 // Preserves inner state and pre-translation annotation identities. This is a
 // stateless boundary; deinterleaving, buffering and LoadMem arbitration remain
 // separate transforms. Reject unsupported allocation profiles before mutation.
 #include "goldengate/FASEDAddressTranslation.h"
 #include "mlir/IR/Builders.h"
-#include "goldengate/FASEDGeometry.h"
+#include "goldengate/HostMemoryGeometry.h"
+#include "goldengate/FASEDHostStages.h"
 #include <functional>
 #include <map>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
-                                                   std::string &error) {
-  constexpr StringLiteral inputName="GGFASEDHostMemoryWrapper";
-  constexpr StringLiteral wrapperName="GGFASEDAddressTranslationWrapper";
-  constexpr StringLiteral helperName="GGFASEDAddressTranslation";
+static LogicalResult translateHostModel(CircuitOp circuit,unsigned index,unsigned count,
+    bool validateOnly,std::string &error) {
+  unsigned hostAddrBits;
+  if(failed(goldengate::getHostMemoryAddressBits(circuit,hostAddrBits,error)))return failure();
+  goldengate::FASEDModelStage stage(index,count,false,validateOnly,
+      "FASEDHostMemoryWrapper","FASEDAddressTranslationWrapper");
+  std::string inputStorage=circuit.getName().str();StringRef inputName(inputStorage);
+  StringRef wrapperName(stage.wrapper);auto helperName=stage.name("GGFASEDAddressTranslation");
+  auto memoryName=stage.name("fased_host_mem");
   auto reject=[&](StringRef s){error=s.str();return failure();};
   auto raw=circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
-  if(circuit.getName()!=inputName || !raw)
+  if(!stage.accepts(circuit) || !raw)
     return reject("FASED translation requires active host memory and annotations");
-  FModuleOp inner, engine; unsigned engines=0;
+  FModuleOp inner, engine;
   for(auto m:circuit.getOps<FModuleLike>()) {
     if(m.getModuleName()==wrapperName || m.getModuleName()==helperName)
       return reject("FASED translation module already exists");
     if(m.getModuleName()==inputName) inner=dyn_cast<FModuleOp>(m.getOperation());
-    if(auto f=dyn_cast<FModuleOp>(m.getOperation()))
-      if(auto k=f->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"))
-        if(k.getAs<DictionaryAttr>("axi4Edge")){++engines;engine=f;}
+    if(m.getModuleName()==stage.name("GGFASEDTokenEngine"))engine=dyn_cast<FModuleOp>(m.getOperation());
   }
-  if(!inner || !engine || engines!=1 || engine.getName()!="GGFASEDTokenEngine")
-    return reject("FASED translation requires the single recorded memory region");
+  if(!inner || !engine)return reject("FASED translation requires the selected memory engine");
   auto key=engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor");
-  auto region=key.getAs<StringAttr>("memoryRegionName");
-  auto widths=key.getAs<DictionaryAttr>("axi4Widths");
-  auto edge=key.getAs<DictionaryAttr>("axi4Edge");
-  auto addresses=edge.getAs<ArrayAttr>("address");
-  auto has=[&](StringRef n,int v){auto a=widths?widths.getAs<IntegerAttr>(n):IntegerAttr();return a&&a.getInt()==v;};
-  if (!region || region.getValue() != "MainMemory_0" || !has("addrBits", 35) ||
-      !validFASEDGeometry(getFASEDGeometry(circuit)) || !has("idBits", 4) ||
-      !addresses || addresses.size() != 4)
-    return reject("FASED translation supports the recorded MainMemory_0 profile");
-  const uint64_t bases[]{0x80000000ULL,0x100000000ULL,0x200000000ULL,0x400000000ULL};
-  const uint64_t masks[]{0x7fffffffULL,0xffffffffULL,0x1ffffffffULL,0x7fffffffULL};
-  uint64_t base=UINT64_MAX,bound=0;
-  for(auto [j,a]:llvm::enumerate(addresses)) {
-    auto d=dyn_cast<DictionaryAttr>(a);
-    auto x=d?d.getAs<IntegerAttr>("base"):IntegerAttr();
-    auto y=d?d.getAs<IntegerAttr>("mask"):IntegerAttr();
-    if(!x || !y || x.getInt()!=int64_t(bases[j]) || y.getInt()!=int64_t(masks[j]))
-      return reject("FASED translation needs the recorded four address sets");
-    base=std::min(base,uint64_t(x.getInt()));
-    bound=std::max(bound,uint64_t(x.getInt())|uint64_t(y.getInt()));
-  }
-  // FPGATop places the only region at host base zero. BytesOfDRAMRequired
-  // spans its virtual bounds; this recorded allocation occupies exactly 16 GiB.
-  constexpr uint64_t hostCapacity=uint64_t(1)<<34;
-  if(bound-base+1!=hostCapacity)
-    return reject("FASED translation allocation is not the recorded 16 GiB");
+  auto geometry=stage.geometry(circuit);
+  if(!key || !goldengate::validFASEDGeometry(geometry))
+    return reject("FASED translation requires a valid constructor-sized memory allocation");
+  goldengate::HostMemoryAllocation allocation;
+  if(failed(goldengate::getHostMemoryAllocation(circuit,hostAddrBits,allocation,error)))return failure();
+  if(allocation.constructors.size()!=count || allocation.constructors[index]!=key)
+    return reject("FASED translation allocation differs from retained constructor order");
+  auto &allocated=allocation.regions[allocation.constructorRegions[index]];
+  auto region=allocated.name;uint64_t base=allocated.virtualBase,bound=allocated.virtualBound;
+  const uint64_t hostCapacity=uint64_t(1)<<hostAddrBits;
   auto *ctx=circuit.getContext();OpBuilder b(ctx);auto loc=circuit.getLoc();
   auto uint=[&](unsigned w){return UIntType::get(ctx,w,false);};
   auto master=[&](unsigned addrBits){
@@ -71,26 +57,27 @@ LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
         {b.getStringAttr("valid"),false,uint(1)},
         {b.getStringAttr("bits"),false,BundleType::get(ctx,payload)}});
     };
-    auto address=token({{"id",4},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
+    auto address=token({{"id",geometry.idBits},{"qos",4},{"prot",3},{"cache",4},{"lock",1},
       {"burst",2},{"size",3},{"len",8},{"addr",addrBits}});
     return BundleType::get(ctx,{{b.getStringAttr("aw"),false,address},
       {b.getStringAttr("w"),false,token({{"strb",8},{"last",1},{"data",64}})},
-      {b.getStringAttr("b"),true,token({{"id",4},{"resp",2}})},
+      {b.getStringAttr("b"),true,token({{"id",geometry.idBits},{"resp",2}})},
       {b.getStringAttr("ar"),false,address},
-      {b.getStringAttr("r"),true,token({{"id",4},{"last",1},{"data",64},{"resp",2}})}});
+      {b.getStringAttr("r"),true,token({{"id",geometry.idBits},{"last",1},{"data",64},{"resp",2}})}});
   };
-  auto inType=master(35),outType=master(34);
+  auto inType=master(geometry.addrBits),outType=master(hostAddrBits);
   std::map<std::string,unsigned> old,copied;
   for(auto [i,p]:llvm::enumerate(inner.getPorts()))old[p.name.getValue().str()]=i;
   auto port=[&](StringRef n,Type t,Direction d){auto i=old.find(n.str());return i!=old.end()&&inner.getPortType(i->second)==t&&inner.getPortDirection(i->second)==d;};
-  if(!port("fased_host_mem",inType,Direction::Out) ||
+  if(!port(memoryName,inType,Direction::Out) ||
       !port("hostClock",ClockType::get(ctx),Direction::In) ||
       !port("hostReset",uint(1),Direction::In))
     return reject("FASED translation needs exact memory, host clock and reset ports");
   bool used=false;circuit.walk([&](InstanceOp i){used|=i.getModuleName()==inputName;});
   if(used)return reject("FASED translation requires an uninstantiated top");
 
-  // All failure paths precede creating or changing operations.
+  if(validateOnly)return success();
+  // Every model and shared allocation passed preflight before any mutation.
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   SmallVector<PortInfo> hp{{b.getStringAttr("clock"),ClockType::get(ctx),Direction::In},
     {b.getStringAttr("reset"),uint(1),Direction::In},
@@ -100,14 +87,20 @@ LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
   helper->setAttr("goldengate.memoryRegion",b.getDictionaryAttr({
     b.getNamedAttr("name",region),b.getNamedAttr("virtualBase",b.getI64IntegerAttr(base)),
     b.getNamedAttr("virtualBound",b.getI64IntegerAttr(bound)),
-    b.getNamedAttr("hostBase",b.getI64IntegerAttr(0)),
-    b.getNamedAttr("offset",b.getI64IntegerAttr(-int64_t(base)))}));
+    b.getNamedAttr("hostBase",b.getI64IntegerAttr(allocated.hostBase)),
+    b.getNamedAttr("offset",b.getI64IntegerAttr(allocated.offset()))}));
   b.setInsertionPointToStart(helper.getBodyBlock());
   auto arg=[&](unsigned i){return helper.getBodyBlock()->getArgument(i);};
   auto field=[&](Value v,StringRef n)->Value{return b.create<SubfieldOp>(loc,v,n);};
   auto connect=[&](Value d,Value s){b.create<StrictConnectOp>(loc,d,s);};
-  auto constant=[&](uint64_t v)->Value{return b.create<ConstantOp>(loc,uint(35),APInt(35,v));};
-  auto shift=constant(hostCapacity-base),lower=constant(base),upper=constant(bound);
+  unsigned arithmeticBits=std::max(geometry.addrBits,hostAddrBits+1);
+  auto constant=[&](uint64_t v)->Value{return b.create<ConstantOp>(loc,uint(arithmeticBits),APInt(arithmeticBits,v));};
+  // Match maxHostAddr + (offset % maxHostAddr), including bases above the
+  // physical address space and base zero. The final slice applies the wrap.
+  int64_t offset=allocated.offset();
+  uint64_t wrappedOffset=offset>=0?hostCapacity+uint64_t(offset)%hostCapacity:
+      hostCapacity-uint64_t(-offset)%hostCapacity;
+  auto shift=constant(wrappedOffset),lower=constant(base),upper=constant(bound);
   Value enabled=b.create<NotPrimOp>(loc,arg(1));
   SmallVector<std::pair<Value,Value>> bounds;
   for(auto ch:{"aw","w","b","ar","r"}) {
@@ -121,7 +114,7 @@ LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
       Value y=field(field(out,"bits"),f.name.getValue());
       if(f.name=="addr") {
         Value sum=b.create<AddPrimOp>(loc,x,shift);
-        connect(y,b.create<BitsPrimOp>(loc,sum,33,0));
+        connect(y,b.create<BitsPrimOp>(loc,sum,hostAddrBits-1,0));
         Value inactive=b.create<NotPrimOp>(loc,field(in,"valid"));
         bounds.push_back({b.create<OrPrimOp>(loc,inactive,b.create<LEQPrimOp>(loc,x,upper)),
                           b.create<OrPrimOp>(loc,inactive,b.create<GEQPrimOp>(loc,x,lower))});
@@ -129,16 +122,22 @@ LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
     }
   }
   // Preserve the oracle's AW bound, AR bound, AW base, AR base ordering.
+  // The region name is literal diagnostic text, not a printf format argument.
+  std::string diagnosticRegion;
+  for (char c : region.getValue()) {
+    diagnosticRegion += c;
+    if (c == '%') diagnosticRegion += '%';
+  }
   for(unsigned j=0;j<4;++j) {
-    std::string msg=std::string(j%2?"AR":"AW")+" request address in memory region "+region.getValue().str()+
+    std::string msg=std::string(j%2?"AR":"AW")+" request address in memory region "+diagnosticRegion+
       (j<2?" exceeds region bound.":" is less than region base.");
     b.create<AssertOp>(loc,arg(0),j<2?bounds[j].first:bounds[j-2].second,enabled,msg,ValueRange{},"");
   }
   SmallVector<PortInfo> ports;
-  for(auto p:inner.getPorts())if(p.name!="fased_host_mem") {
+  for(auto p:inner.getPorts())if(p.name!=memoryName) {
     copied[p.name.getValue().str()]=ports.size();ports.push_back(p);
   }
-  unsigned memoryIndex=ports.size();ports.push_back({b.getStringAttr("fased_host_mem"),outType,Direction::Out});
+  unsigned memoryIndex=ports.size();ports.push_back({b.getStringAttr(memoryName),outType,Direction::Out});
   b.setInsertionPointToEnd(circuit.getBodyBlock());
   auto wrapper=b.create<FModuleOp>(loc,b.getStringAttr(wrapperName),inner.getConventionAttr(),ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
@@ -151,7 +150,7 @@ LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
   }
   connect(translation.getResult(0),wrapper.getBodyBlock()->getArgument(copied.at("hostClock")));
   connect(translation.getResult(1),wrapper.getBodyBlock()->getArgument(copied.at("hostReset")));
-  b.create<ConnectOp>(loc,translation.getResult(2),sim.getResult(old.at("fased_host_mem")));
+  b.create<ConnectOp>(loc,translation.getResult(2),sim.getResult(old.at(memoryName)));
   b.create<ConnectOp>(loc,wrapper.getBodyBlock()->getArgument(memoryIndex),translation.getResult(3));
   std::string op="~"+inputName.str(),np="~"+wrapperName.str(),mp="|"+inputName.str()+">";
   std::function<Attribute(Attribute)> retarget=[&](Attribute a)->Attribute {
@@ -169,4 +168,10 @@ LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,
   };
   circuit->setAttr("rawAnnotations",retarget(raw));circuit.setNameAttr(b.getStringAttr(wrapperName));
   return success();
+}
+
+LogicalResult goldengate::addFASEDAddressTranslation(CircuitOp circuit,std::string &error) {
+  return runFASEDHostStage(circuit,error,[&](unsigned i,unsigned count,bool preflight){
+    return translateHostModel(circuit,i,count,preflight,error);
+  });
 }

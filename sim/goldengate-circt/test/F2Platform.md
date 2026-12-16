@@ -1,12 +1,14 @@
 # Native F2 platform boundary
 
-`BaseF2Config` selects the Scala `midas.EC2F2Config` interface. The native
+`BaseF2Config` selects the Scala `midas.F2Config` interface. The native
 compiler carries its 32-bit control address through every default widget,
 decoder, dispatch, master and shell adapter. U250 retains 25-bit addresses.
 Mixed or unsupported widths fail before changing IR.
 
-Both profiles use one 16 GiB host-memory channel (34-bit address, 64-bit data,
-16-bit ID) and a CPU-managed interface (64-bit address, 512-bit data, 16-bit ID).
+Current F2 profiles use one 64 GiB host-memory channel (36-bit address,
+64-bit data, 16-bit ID) and a CPU-managed interface (64-bit address,
+512-bit data, 16-bit ID). Earlier 16 GiB results remain separate compiler
+checkpoints. U250 retains its 16 GiB channel.
 F2 exposes no physical QSFP ports. Its physical PCIM interface uses 64-bit
 addresses, 512-bit data and 6-bit IDs. With no peer streams, Scala leaves its
 AW/AR/W payloads DontCare, drives their valid signals low and holds R/B ready
@@ -16,8 +18,10 @@ F2 XDC uses `firesim_top` before linking and `WRAPPER/CL/firesim_top` afterward.
 The no-peer-stream driver interface still reports no FPGA-managed endpoint.
 
 Oracle sources are `midas/Config.scala`, `configs/CompilerConfigs.scala`,
-`midas/platform/F1Shim.scala`, and `midas/core/FPGATop.scala`. No Scala source
-or immutable SFC output is changed by this port.
+`midas/platform/F1Shim.scala`, and `midas/core/FPGATop.scala`. The F2 source
+configuration follows upstream revision `9db588176c19e7252ed3027b2028bc21095f863a`
+for channel capacity and physical PCIM selection. Immutable SFC output is
+unchanged.
 
 Focused validation (from a configured native build directory):
 
@@ -38,6 +42,34 @@ payload forwarding and regions ending at `2^32`, alongside U250 cases.
 fixture with a passive typed FPGA-top stand-in for FIRRTL/HDL syntax checking.
 That fixture is a focused platform test, not an acceptance simulator.
 
+`BaseNitefuryConfig` also uses the F1Shim, with its original one-GiB host
+channel (30-bit address, 64-bit data, 16-bit ID), 64/128/4 CPU interface and
+25/32/12 control interface. It exposes no QSFP or PCIM ports. Constraint paths
+are `firesim_top` before linking and
+`Top_i/firesim_wrapper_0/inst/firesim_top` afterward. Stream FIFO words and
+driver counts retain their 512-bit/64-byte geometry.
+
+Each narrow CPU stream has independent conversion state. Reads resume at the
+next 128-bit slice across partial AXI transactions and consume a FIFO word
+after its fourth slice. Writes assemble four full-strobe beats into one FIFO
+word, retaining partial words across transactions and applying FIFO
+backpressure on the last slice. The separate source burst counters retain
+their original handshake/reset rules. All AXI buffers and shell ports carry
+the platform width. Driver-header validation checks the live slice state,
+reset, payload routing and complete-word handshakes before emitting counts.
+
+`goldengate-cpu-managed-narrow-streams-source-rtl` compares native transport
+against the original complete Scala CPUManagedStreamEngine, width adapters
+and FIFO helper at 128, 256 and 512 bits. These are the source-supported
+widths: the advertised four-KiB transfer must fit AXI's 256-beat limit. The
+replay uses the original FIFO interfaces as boundaries and independent
+complete-word traffic scoreboards. It covers partial transactions, concurrent
+streams, backpressure, resets and long bursts. Optional `--production-read`
+and `--production-write` arguments replay helpers extracted from complete
+native simulators, with explicit FIFO address-window translation. These are
+finite transport checks; full platform compilation, generated C++ header
+checks and FPGA execution remain separate evidence.
+
 The compiler supports the following DDR3 fragments with either `BaseF2Config`
 or `DefaultF2Config`. All use four ranks, eight banks, 16 GiB DRAM, and an
 eight-entry transaction FIFO. Functional capacity is capped by constructor
@@ -57,32 +89,79 @@ beats into F2's 64-bit memory port. It preserves IDs, byte strobes, response
 errors, last-beat boundaries, and same-ID ordering under backpressure. Read
 metadata and assembly state are maintained per ID. Converted bursts must fit
 AXI's 256-beat limit. Constructors for which Scala selects read-ID translation
-still reject explicitly; the Chia constructor does not require translation.
+use physical read queues and a per-virtual-ID translation table; the Chia
+constructor does not require translation.
 
 | Memory fragment | Base reads/writes | Command scheduler | LLC | MMIO words |
 | --- | --- | --- | --- | --- |
 | `FCFS16GBQuadRank` | 16/16 | One pipelined FIFO head | None | 58 |
+| `FCFS16GBQuadRankLLC4MB` | 16/16 | One pipelined FIFO head | 4096 sets, eight ways | 66 |
 | `FRFCFS16GBQuadRank` | 32/32 | Eight-entry first-ready window | None | 60 |
 | `FRFCFS16GBQuadRankLLC4MB` | 32/32 | Eight-entry first-ready window | 4096 sets, eight ways | 68 |
+
+The corresponding 8 GiB FCFS/FRFCFS fragments, with or without LLC, and
+`FRFCFS64GBQuadRank`/`FRFCFS64GBQuadRankLLC4MB` select their actual DRAM
+organizations. Four ranks and eight banks remain fixed; row fields in the
+decoder, scheduling window, command path and bank state have 25, 26 or 28 bits
+for 8, 16 or 64 GiB respectively. The row mask defaults are 32767, 65535 and
+262143 at offset 18. These timing settings do not resize target memory or
+change a board's physical channel capacity. All MMIO words retain full 32-bit
+readback; narrower model inputs truncate exactly as the Scala registers do.
+The unused first-ready transaction-depth setting has a three-bit consumer
+and full-width host storage, matching `FirstReadyFCFSMMRegIO`.
+
+`DefaultF2FRFCFS16GBQuadRankConfig`,
+`DefaultF2FRFCFS64GBQuadRankConfig` and `DefaultF2LLCConfig` select the
+corresponding upstream non-banked recipes. The LLC alias selects the 64 GiB
+timing layout. Banked LLC and FPGA-managed stream recipes remain separate.
+
+The three `goldengate-dram-organization-*-source-rtl` tests compare native
+bank state, original Widget/MCRFile programming, and complete no-LLC timing
+models against current Scala RTL. They cover all three organizations; the
+programming tests cover FCFS/FRFCFS with and without LLC. Timing tests use
+causal one-beat requests, response stalls, independent target-clock enables,
+resets and addresses differing in high row bits. Programming probes hold
+read-only observations at zero; they do not establish timing behavior.
+
+UART bridges retain constructor order, baud divisors and token channels. Each
+UART has its own serial engine, two 128-byte queues, six programming words and
+MCRFile AXI slave. Additional UARTs use indexed symbols; singleton names remain
+stable. All constructors and boundaries are checked before mapping any UART.
+Driver indices and addresses come from the live per-UART control allocations.
+`goldengate-multi-uart-source-rtl` compares complete 2-, 4- and 8-UART paths with
+the original Scala bridges, including independent AXI stalls, target resets,
+FIFO backpressure and local address aliasing. Global decoder routing and
+generated production headers are checked separately from this local RTL test.
 
 The no-LLC paths connect target requests directly to the DDR3 controller and
 controller completions directly to the AXI releaser. Their MMIO catalogs omit
 all LLC words. FCFS also omits the first-ready window and transaction-depth
 registers, which are declared only by Scala's `FirstReadyFCFSMMRegIO`.
 The generated driver maps use 256-byte regions for the no-LLC profiles and
-512 bytes for the LLC profile. Duplicate or conflicting memory fragments fail.
+512 bytes for the LLC profiles. Duplicate or conflicting memory fragments fail.
 
-`DefaultF2Config` follows `midasexamples.BaseMidasExamplesConfig`: assertion and
-print synthesis, multicycle RAM models, model multithreading, AutoILA,
-AutoCounter CSV, and host token irrevocability assertions. It uses `F2Config`
-directly, so its physical shell omits PCIM. `BaseF2Config` retains the EC2F2
-PCIM interface described above.
+FCFS with LLC retains the FCFS capacity and FIFO scheduler. Its 66-word map
+omits the two first-ready scheduler controls and includes all eight LLC words.
+`goldengate-fcfs-llc-programming-source-rtl` compares names, addresses, widths,
+defaults and permissions against the actual Scala configuration, programming
+bundles, Widget and MCRFile. The RTL replay checks all read words, full-word
+writes, consumer truncation, zero byte strobes and reset priority. Its source
+probe holds counter observations at zero; pipeline tests cover timing behavior
+separately. `FCFSLLCProgrammingRTLTest.py --production-sv` also checks the bank
+extracted from a complete native simulator.
+
+`DefaultF2Config` follows `firesim.configs.DefaultF2Config`: the default bridge
+memory model and `midas.F2Config`, including physical PCIM. Debug features are
+selected with their explicit fragments. The separately named
+`midasexamples.DefaultF2Config` example recipe is not selected by this
+unqualified platform configuration. FPGA-managed bridge streams remain a
+separate configuration requiring their own engine implementation.
 
 `goldengate-f2-compiler-config`, `goldengate-fased-header`, and
 `goldengate-fased-frfcfs-pipeline` cover configuration handoff, register maps,
-functional capacities, and native composition for all three memory profiles.
+functional capacities, and native composition for all four DDR memory profiles.
 `goldengate-fased-dram-profiles-rtl` lowers and lints both no-LLC pipelines and
-also lowers the Chia geometry for all three memory profiles. It simulates
+also lowers the Chia geometry for all four DDR memory profiles. It simulates
 FIFO ordering, pipe replacement, refresh, open/closed page policy,
 backend backpressure, and target-fire stalls with hardware assertions enabled.
 `goldengate-fased-host-width-adapter-rtl` compares converted payloads,

@@ -1,3 +1,4 @@
+#include "AllocatedWidgetHeaderControl.h"
 // See LICENSE for license details.
 // Requires: retained annotations, a unique live BlockDev bank/engine/binding and
 // an allocated control region. Oracle: BlockDevBridgeModule.genHeader/Widget.
@@ -9,6 +10,7 @@
 // Output: 26 addresses from live slots, instance index from allocation, tracker
 // count from the retained constructor, latency width from actual FIRRTL state.
 #include "goldengate/BlockDevHeader.h"
+#include "goldengate/BlockDevInstances.h"
 #include "goldengate/AnnotationClasses.h"
 #include "circt/Dialect/FIRRTL/FIRRTLInstanceGraph.h"
 #include "mlir/IR/Builders.h"
@@ -21,8 +23,10 @@
 
 using namespace mlir;
 using namespace circt::firrtl;
-LogicalResult goldengate::prepareBlockDevHeader(
-    CircuitOp circuit, std::string &error) {
+static LogicalResult prepareBlockDevHeaderImpl(
+    CircuitOp circuit, const goldengate::detail::AllocatedWidgetHeaderControl *allocated,
+    std::string &error, unsigned device = 0, unsigned count = 1) {
+  using namespace goldengate;
   auto reject = [&](StringRef why) { error = why.str(); return failure(); };
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!raw) return reject("BlockDevBridge header needs retained annotations");
@@ -65,13 +69,14 @@ LogicalResult goldengate::prepareBlockDevHeader(
     if (count(top) != 1 || recursive) return {};
     return dyn_cast<FModuleOp>(target->getModule().getOperation());
   };
-  auto bank = liveModule("GGBlockDevMMIOBank");
+  auto bank = liveModule(blockDevBankName(device));
   auto decoder = liveModule("GGControlAddressDecode");
-  auto binding = liveModule("GGBlockDevBridgeBoundWrapper");
-  if (!bank || !decoder || !binding)
+  auto binding = liveModule(blockDevStageName("GGBlockDevBridgeBoundWrapper", device, count));
+  if (!bank || (!allocated && (!decoder || !binding)))
     return reject("BlockDev bank, decoder and control binding need unique live instance paths");
-  auto slave = binding->getAttrOfType<IntegerAttr>("goldengate.blockdevSlave");
-  auto regions = decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
+  auto allocationBinding = allocated ? allocated->binding("blockdevBridge_ctrl") : DictionaryAttr{};
+  auto slave = allocated ? (allocationBinding ? allocationBinding.getAs<IntegerAttr>("slave") : IntegerAttr{}) : binding->getAttrOfType<IntegerAttr>("goldengate.blockdevSlave");
+  auto regions = allocated ? allocated->regions : decoder->getAttrOfType<ArrayAttr>("goldengate.controlRegions");
   if (!slave || slave.getInt() < 0 || !regions || uint64_t(slave.getInt()) >= regions.size())
     return reject("missing BlockDevBridge control allocation");
   auto row = dyn_cast<DictionaryAttr>(regions[slave.getInt()]);
@@ -82,10 +87,10 @@ LogicalResult goldengate::prepareBlockDevHeader(
   unsigned widgetIndex = 0;
   StringRef identity = name ? name.getValue() : StringRef();
   if (!identity.consume_front("BlockDevBridgeModule_") || identity.empty() ||
-      identity.getAsInteger(10, widgetIndex) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
+      identity.getAsInteger(10, widgetIndex) || (count > 1 && widgetIndex != device) || !regionSlave || regionSlave.getInt() != slave.getInt() ||
       !start || start.getInt() < 0 || start.getInt() % 4 || !size || size.getInt() < 104)
     return reject("invalid BlockDevBridge widget identity or MMIO region");
-  auto address = decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType();
+  auto address = allocated ? UIntType::get(circuit.getContext(), allocated->addressBits) : (decoder.getNumPorts() ? dyn_cast<UIntType>(decoder.getPortType(0)) : UIntType());
   if (!address || !address.getWidth() || *address.getWidth() < 1 || *address.getWidth() > 63 ||
       uint64_t(start.getInt()) >= (uint64_t(1) << *address.getWidth()) ||
       uint64_t(size.getInt()) > (uint64_t(1) << *address.getWidth()) - start.getInt())
@@ -104,7 +109,7 @@ LogicalResult goldengate::prepareBlockDevHeader(
          uint64_t(start.getInt()) < uint64_t(otherStart.getInt()) + otherSize.getInt()))
       return reject("ambiguous BlockDevBridge MMIO allocation");
   }
-  auto engine = liveModule("GGBlockDevTokenEngine");
+  auto engine = liveModule(blockDevStageName("GGBlockDevTokenEngine", device, count));
   auto key = engine ? engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor") : DictionaryAttr();
   auto cls = key ? key.getAs<StringAttr>("class") : StringAttr();
   auto trackers = key ? key.getAs<IntegerAttr>("nTrackers") : IntegerAttr();
@@ -287,8 +292,28 @@ LogicalResult goldengate::prepareBlockDevHeader(
       << "\n));\n#endif // GET_BRIDGE_CONSTRUCTOR\n";
   out.flush(); OpBuilder b(circuit.getContext()); NamedAttrList updated(output);
   updated.set("body",b.getStringAttr(previous.getValue().str() + snippet));
-  updated.set("goldengate.blockDevHeader",b.getBoolAttr(true));
+  if (device + 1 == count) updated.set("goldengate.blockDevHeader",b.getBoolAttr(true));
   SmallVector<Attribute> annotations(raw.begin(),raw.end());
   annotations[outputIndex] = updated.getDictionary(circuit.getContext());
   circuit->setAttr("rawAnnotations",b.getArrayAttr(annotations)); return success();
+}
+
+LogicalResult goldengate::prepareBlockDevHeader(CircuitOp circuit, std::string &error) {
+  auto count = circuit->getAttrOfType<IntegerAttr>("goldengate.blockDevCount");
+  if (count && (count.getInt() < 1 || count.getInt() > 4096)) {
+    error = "Invalid BlockDev count for driver generation";
+    return failure();
+  }
+  unsigned devices = count ? count.getInt() : 1;
+  auto original = circuit->getAttr("rawAnnotations");
+  for (unsigned device = 0; device < devices; ++device)
+    if (failed(prepareBlockDevHeaderImpl(circuit, nullptr, error, device, devices))) {
+      circuit->setAttr("rawAnnotations", original);
+      return failure();
+    }
+  return success();
+}
+LogicalResult goldengate::detail::prepareAllocatedBlockDevHeader(CircuitOp circuit,
+    const AllocatedWidgetHeaderControl &control,std::string &error) {
+  return prepareBlockDevHeaderImpl(circuit,&control,error);
 }

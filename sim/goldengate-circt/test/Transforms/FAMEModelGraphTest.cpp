@@ -407,7 +407,35 @@ void runRepeatedAliases(MLIRContext &ctx, StringRef fir, StringRef anno, StringR
   { // The standalone transfer touches only the selected definition instances.
     auto root=fixture(ctx,fir,anno);auto c=*root->getOps<CircuitOp>().begin();auto top=named(c,"Top");auto memory=named(c,"Memory");
     auto unrelated=dump(named(c,"Combinational"));std::string error;SmallVector<StringRef> names{"m_","m1_"};
+    OpBuilder b(&ctx); auto raw=c->getAttrOfType<ArrayAttr>("rawAnnotations");
+    SmallVector<Attribute> rows(raw.begin(),raw.end());
+    for(auto instance:top.getOps<InstanceOp>()) if(instance.getModuleName()=="Memory") {
+      for(unsigned i=0;i<instance.getNumResults();++i) if(isa<ClockType>(instance.getResult(i).getType())&&instance.getPortDirection(i)==Direction::Out) {
+        for(auto *user:instance.getResult(i).getUsers()) {
+          Value dest;
+          if(auto x=dyn_cast<ConnectOp>(user))dest=x.getDest();
+          if(auto x=dyn_cast<StrictConnectOp>(user))dest=x.getDest();
+          auto port=dyn_cast_or_null<BlockArgument>(dest); if(!port)continue;
+          rows.push_back(b.getDictionaryAttr({
+            b.getNamedAttr("class",b.getStringAttr(AnnotationClasses::ChannelConnection)),
+            b.getNamedAttr("globalName",b.getStringAttr("clock-retarget-"+instance.getName().str())),
+            b.getNamedAttr("clock",b.getStringAttr("~Top|Top>"+top.getPortName(port.getArgNumber()).str()))}));
+        }
+      }
+    }
+    c->setAttr("rawAnnotations",b.getArrayAttr(rows));
     require(succeeded(internalizeFAMEOutputClocks(top,memory,names,error)),error);
+    unsigned retargeted=0;
+    for(auto attr:c->getAttrOfType<ArrayAttr>("rawAnnotations")) {
+      auto row=cast<DictionaryAttr>(attr);auto global=row.getAs<StringAttr>("globalName");
+      if(!global||!global.getValue().starts_with("clock-retarget-"))continue;
+      auto clock=row.getAs<StringAttr>("clock");
+      auto expected="~Top|Top/"+global.getValue().drop_front(15).str()+":Memory>aliasClock";
+      require(clock&&clock.getValue()==expected&&isScalarClockAnnotationTarget(c,clock.getValue()),
+              "internalized clock lost its exact instance path or declaration");
+      ++retargeted;
+    }
+    require(retargeted==2,"shared output clocks were not both retargeted");
     require(succeeded(verify(*root)),"all-instance clock helper produced invalid IR");
     require(dump(named(c,"Combinational"))==unrelated,"unrelated definition changed");
     unsigned wires=0;memory.walk([&](WireOp w){wires+=w.getName()=="aliasClock";});require(wires==1,"shared definition has duplicate alias wires");

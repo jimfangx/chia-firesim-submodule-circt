@@ -2,7 +2,7 @@
 // Requires: active uninstantiated GGFASEDHostOutstandingWrapper and retained
 // annotations, a positive constructor maxFlight and exact request/reset ports.
 // Consumes: fased_ingress; copies its qualified reset and every other port.
-// Produces: a platform/constructor-sized AW FIFO with 69-bit payload; W/AR enqueue boundaries and
+// Produces: a platform/constructor-sized AW FIFO; W/AR enqueue boundaries and
 // raw AW dequeue before host ordering/credit policy. Host-clocked async RAM.
 // Enqueue predicates exclude their own queue ready. Reset flushes pointer state
 // but does not clear memory or suppress a pre-edge accepted memory write.
@@ -12,29 +12,36 @@
 #include "goldengate/FASEDIngressAWQueue.h"
 #include "goldengate/FASEDRequestLimits.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDModelStage.h"
 #include "goldengate/FASEDGeometry.h"
 #include "llvm/Support/MathExtras.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
-LogicalResult goldengate::addFASEDIngressAWQueue(CircuitOp circuit, std::string &error) {
-  auto geometry = goldengate::getFASEDGeometry(circuit);
-  constexpr llvm::StringLiteral gateName = "GGFASEDIngressAW";
-  const bool selected = circuit.getName() == "GGSelectedPrintFASEDHostOutstandingWrapper";
-  const llvm::StringRef wrapperName = selected ? "GGSelectedPrintFASEDIngressAWWrapper" : "GGFASEDIngressAWWrapper";
+static LogicalResult addFASEDIngressAWQueueOne(CircuitOp circuit,unsigned modelIndex,unsigned modelCount,
+    bool selected,bool validateOnly,std::string &error) {
+  using namespace goldengate;
+  FASEDModelStage stage(modelIndex,modelCount,selected,validateOnly,"FASEDHostOutstandingWrapper","FASEDIngressAWWrapper");
+  const llvm::StringRef wrapperName=stage.wrapper;
+  auto modelName=[&](llvm::StringRef base){return stage.name(base);};
+  auto geometry = stage.geometry(circuit);
+  if (!goldengate::validFASEDGeometry(geometry)) {
+    error = "invalid FASED target geometry"; return failure();
+  }
+  const std::string gateName=modelName("GGFASEDIngressAW");
   auto reject = [&](llvm::StringRef reason) { error = reason.str(); return failure(); };
-  if (!selected && circuit.getName() != "GGFASEDHostOutstandingWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED AW ingress requires the active host outstanding wrapper");
   FModuleOp inner, engine;
   for (auto m : circuit.getOps<FModuleOp>())
-    if (m.getName() == "GGFASEDTokenEngine") engine = m;
+    if (m.getName() == modelName("GGFASEDTokenEngine")) engine = m;
   if (!engine) return reject("FASED ingress requires the mapped token engine");
   unsigned depth, countWidth;
-  if (failed(getFASEDRequestLimitProfile(circuit, depth, countWidth, error)))
+  if (failed(getFASEDRequestLimitProfile(circuit, engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor"), depth, countWidth, error)))
     return failure();
   const unsigned pointerWidth = std::max(1u, llvm::Log2_64_Ceil(depth));
-  const std::string queueName = "GGFASEDIngressAWQueue" + std::to_string(depth);
+  const std::string queueName=modelName("GGFASEDIngressAWQueue"+std::to_string(depth));
   for (auto m : circuit.getOps<FModuleLike>()) {
     if (m.getModuleName() == queueName || m.getModuleName() == gateName || m.getModuleName() == wrapperName)
       return reject("FASED AW ingress helper or wrapper already exists");
@@ -49,11 +56,11 @@ LogicalResult goldengate::addFASEDIngressAWQueue(CircuitOp circuit, std::string 
     for (auto [name, width] : fields) elements.push_back({b.getStringAttr(name), false, uint(width)});
     return BundleType::get(ctx, elements);
   };
-  auto address = payload({{"user",1}, {"id",4}, {"region",4}, {"qos",4}, {"prot",3}, {"cache",4},
-      {"lock",1}, {"burst",2}, {"size",3}, {"len",8}, {"addr",35}});
+  auto address = payload({{"user",1}, {"id",geometry.idBits}, {"region",4}, {"qos",4}, {"prot",3}, {"cache",4},
+      {"lock",1}, {"burst",2}, {"size",3}, {"len",8}, {"addr",geometry.addrBits}});
   auto data = payload({{"user", 1},
                        {"strb", geometry.dataBits / 8},
-                       {"id", 4},
+                       {"id", geometry.idBits},
                        {"last", 1},
                        {"data", geometry.dataBits}});
   auto validToken = [&](FIRRTLBaseType bits) { return BundleType::get(ctx, {{b.getStringAttr("valid"), false, bit}, {b.getStringAttr("bits"), false, bits}}); };
@@ -68,13 +75,14 @@ LogicalResult goldengate::addFASEDIngressAWQueue(CircuitOp circuit, std::string 
     return std::nullopt;
   };
   auto clock = port("hostClock", ClockType::get(ctx), Direction::In);
-  auto input = port("fased_ingress", ingress, Direction::Out);
-  auto reset = port("fased_ingress_reset", bit, Direction::Out);
+  auto input = port(modelName("fased_ingress"), ingress, Direction::Out);
+  auto reset = port(modelName("fased_ingress_reset"), bit, Direction::Out);
   if (!clock || !input || !reset) return reject("FASED AW ingress needs exact host clock, request and qualified reset boundaries");
-  const llvm::StringRef addedNames[]{"fased_ingress_aw_deq", "fased_ingress_w_enq", "fased_ingress_ar_enq", "fased_ingress_aw_enq_fire"};
-  for (auto p : inner.getPorts()) if (llvm::is_contained(addedNames, p.name.getValue())) return reject("FASED AW ingress boundary already exists");
+  const std::string addedNames[]{modelName("fased_ingress_aw_deq"), modelName("fased_ingress_w_enq"), modelName("fased_ingress_ar_enq"), modelName("fased_ingress_aw_enq_fire")};
+  for (auto p : inner.getPorts()) if (llvm::any_of(addedNames,[&](const auto &name){return p.name==name;})) return reject("FASED AW ingress boundary already exists");
   bool used = false; circuit.walk([&](InstanceOp i) { used |= i.getModuleName() == inner.getName(); });
   if (used) return reject("FASED AW ingress needs an uninstantiated top");
+  if(validateOnly)return success();
   Location loc = circuit.getLoc(); b.setInsertionPointToEnd(circuit.getBodyBlock());
   SmallVector<PortInfo> queuePorts{{b.getStringAttr("clock"), ClockType::get(ctx), Direction::In},
       {b.getStringAttr("reset"), bit, Direction::In},
@@ -107,8 +115,9 @@ LogicalResult goldengate::addFASEDIngressAWQueue(CircuitOp circuit, std::string 
   connect(deqPtr, mux(pop, increment(deqPtr), deqPtr));
   connect(maybeFull, mux(b.create<XorPrimOp>(loc, push, pop), push, maybeFull));
 
-  SmallVector<Type> memoryTypes{MemOp::getTypeForPort(depth, UIntType::get(ctx, 69, false), MemOp::PortKind::Read),
-      MemOp::getTypeForPort(depth, UIntType::get(ctx, 69, false), MemOp::PortKind::Write)};
+  unsigned packedWidth = geometry.addrBits + 30 + geometry.idBits;
+  SmallVector<Type> memoryTypes{MemOp::getTypeForPort(depth, UIntType::get(ctx, packedWidth, false), MemOp::PortKind::Read),
+      MemOp::getTypeForPort(depth, UIntType::get(ctx, packedWidth, false), MemOp::PortKind::Write)};
   SmallVector<Attribute> memoryNames{b.getStringAttr("read"), b.getStringAttr("write")};
   auto ram = b.create<MemOp>(loc, memoryTypes, 0, 1, depth,
       RUWAttr::Undefined, memoryNames, "ram");
@@ -205,4 +214,8 @@ LogicalResult goldengate::addFASEDIngressAWQueue(CircuitOp circuit, std::string 
   SmallVector<Attribute> annotations; for (auto a : raw) annotations.push_back(retarget(a));
   circuit->setAttr("rawAnnotations", b.getArrayAttr(annotations)); circuit.setName(wrapperName);
   return success();
+}
+
+LogicalResult goldengate::addFASEDIngressAWQueue(CircuitOp circuit,std::string &error) {
+  return runFASEDModelStage(circuit,error,addFASEDIngressAWQueueOne);
 }

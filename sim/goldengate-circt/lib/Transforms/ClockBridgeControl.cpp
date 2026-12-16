@@ -9,6 +9,15 @@
 // and metadata are deliberately ignored as in the executable Scala oracle.
 // Output: local Nasti slave; global widget allocation/crossbar remain pending.
 #include "goldengate/ClockBridgeControl.h"
+#include "goldengate/CTCBridge.h"
+#include "goldengate/BlockDevInstances.h"
+#include "goldengate/RegisterBankAXI.h"
+#include "goldengate/RegisterBankAXIAdapter.h"
+#include "goldengate/PeekPokeMultiPortBank.h"
+#include "goldengate/RetainedAnnotationLiterals.h"
+#include "goldengate/FASEDModelStage.h"
+#include "goldengate/UARTSerialEngine.h"
+#include "goldengate/TSITokenEngine.h"
 #include "goldengate/AutoCounterBridge.h"
 #include "goldengate/CPUStreamCountBank.h"
 #include "goldengate/NICMMIOBank.h"
@@ -124,105 +133,11 @@ LogicalResult mapBridgeControl(CircuitOp circuit, unsigned addressBits,
 
   if (validateOnly) return success();
 
-  // Nasti.scala field widths and flips, including unused request metadata.
-  auto address = bundle({{b.getStringAttr("addr"), false, uint(addressBits)},
-      {b.getStringAttr("len"), false, uint(8)}, {b.getStringAttr("size"), false, uint(3)},
-      {b.getStringAttr("burst"), false, uint(2)}, {b.getStringAttr("lock"), false, bit},
-      {b.getStringAttr("cache"), false, uint(4)}, {b.getStringAttr("prot"), false, uint(3)},
-      {b.getStringAttr("qos"), false, uint(4)}, {b.getStringAttr("region"), false, uint(4)},
-      {b.getStringAttr("id"), false, uint(idBits)}, {b.getStringAttr("user"), false, bit}});
-  auto writeData = bundle({{b.getStringAttr("data"), false, uint(32)},
-      {b.getStringAttr("last"), false, bit}, {b.getStringAttr("id"), false, uint(idBits)},
-      {b.getStringAttr("strb"), false, uint(4)}, {b.getStringAttr("user"), false, bit}});
-  auto response = bundle({{b.getStringAttr("resp"), false, uint(2)},
-      {b.getStringAttr("id"), false, uint(idBits)}, {b.getStringAttr("user"), false, bit}});
-  auto readData = bundle({{b.getStringAttr("resp"), false, uint(2)},
-      {b.getStringAttr("data"), false, uint(32)}, {b.getStringAttr("last"), false, bit},
-      {b.getStringAttr("id"), false, uint(idBits)}, {b.getStringAttr("user"), false, bit}});
-  auto nastiType = bundle({{b.getStringAttr("aw"), false, token(address)},
-      {b.getStringAttr("w"), false, token(writeData)}, {b.getStringAttr("b"), true, token(response)},
-      {b.getStringAttr("ar"), false, token(address)}, {b.getStringAttr("r"), true, token(readData)}});
-  b.setInsertionPointToEnd(circuit.getBodyBlock());
-  SmallVector<PortInfo> adapterPorts{
-      {b.getStringAttr("clock"), ClockType::get(ctx), Direction::In},
-      {b.getStringAttr("reset"), bit, Direction::In},
-      {b.getStringAttr("nasti"), nastiType, Direction::In},
-      {b.getStringAttr("mcr"), mcrType, Direction::In}};
-  auto adapter = b.create<FModuleOp>(loc, b.getStringAttr(adapterName),
-      ConventionAttr::get(ctx, Convention::Internal), adapterPorts);
-  b.setInsertionPointToStart(adapter.getBodyBlock());
-  auto arg = [&](unsigned i) { return adapter.getBodyBlock()->getArgument(i); };
+  auto adapter = goldengate::detail::buildRegisterBankAXIAdapter(
+      circuit, bankWords, addressBits, idBits, adapterName);
+  auto nastiType = cast<BundleType>(adapter.getPortType(2));
   auto field = [&](Value v, llvm::StringRef n) -> Value { return b.create<SubfieldOp>(loc, v, n); };
-  auto constant = [&](unsigned w, uint64_t n) -> Value { return b.create<ConstantOp>(loc, uint(w), APInt(w, n)); };
-  auto and2 = [&](Value a, Value c) -> Value { return b.create<AndPrimOp>(loc, a, c); };
-  auto not1 = [&](Value a) -> Value { return b.create<NotPrimOp>(loc, a); };
-  auto mux = [&](Value s, Value a, Value c) -> Value { return b.create<MuxPrimOp>(loc, s, a, c); };
   auto connect = [&](Value dest, Value src) { b.create<StrictConnectOp>(loc, dest, src); };
-  Value zero = constant(1, 0), one = constant(1, 1);
-  auto flag = [&](llvm::StringRef name) -> Value { return b.create<RegResetOp>(loc, bit, arg(0), arg(1), zero, name).getResult(); };
-  Value arFired = flag("arFired"), awFired = flag("awFired"), wFired = flag("wFired"), committed = flag("wCommited");
-  auto reg = [&](unsigned w, llvm::StringRef n) -> Value { return b.create<RegOp>(loc, uint(w), arg(0), n).getResult(); };
-  Value bId = reg(idBits, "bId"), rId = reg(idBits, "rId"), data = reg(32, "wData");
-  // A singleton Vec has no address decode. Avoid UInt<0> registers and
-  // backwards slices; every address aliases its sole word as in MCRFile_10.
-  Value wIndex, rIndex;
-  if (indexBits) {
-    wIndex = reg(indexBits, "wIndex"); rIndex = reg(indexBits, "rIndex");
-  }
-  Value aw = field(arg(2), "aw"), w = field(arg(2), "w"), ar = field(arg(2), "ar"),
-        responseB = field(arg(2), "b"), responseR = field(arg(2), "r");
-  connect(field(aw, "ready"), not1(awFired));
-  connect(field(w, "ready"), not1(wFired));
-  connect(field(ar, "ready"), not1(arFired));
-  auto fire = [&](Value v) { return and2(field(v, "ready"), field(v, "valid")); };
-  Value awFire = fire(aw), wFire = fire(w), arFire = fire(ar);
-  auto capture = [&](Value r, Value enable, Value next) { connect(r, mux(enable, next, r)); };
-  auto payload = [&](Value v, llvm::StringRef n) { return field(field(v, "bits"), n); };
-  capture(bId, awFire, payload(aw, "id")); capture(rId, arFire, payload(ar, "id"));
-  capture(data, wFire, payload(w, "data"));
-  // Local register decode deliberately aliases high address bits, as MCRFile.
-  if (indexBits) {
-    capture(wIndex, awFire, b.create<BitsPrimOp>(loc, payload(aw, "addr"), indexBits + 1, 2));
-    capture(rIndex, arFire, b.create<BitsPrimOp>(loc, payload(ar, "addr"), indexBits + 1, 2));
-  }
-  for (Value request : {aw, ar}) {
-    Value equalZero = b.create<EQPrimOp>(loc, payload(request, "len"), constant(8, 0));
-    b.create<AssertOp>(loc, arg(0), equalZero, and2(fire(request), not1(arg(1))),
-        "MCRFile only supports single beat transactions", ValueRange{}, "");
-  }
-  Value writeValid = and2(and2(awFired, wFired), not1(committed));
-  Value readBits, readValid, writeFire = zero;
-  auto slot = [&](llvm::StringRef group, unsigned i) -> Value { return b.create<SubindexOp>(loc, field(arg(3), group), i); };
-  for (unsigned i = 0; i < bankWords; ++i) {
-    Value selectedW = one, selectedR = one;
-    if (indexBits) {
-      selectedW = b.create<EQPrimOp>(loc, wIndex, constant(indexBits, i));
-      selectedR = b.create<EQPrimOp>(loc, rIndex, constant(indexBits, i));
-    }
-    Value wr = slot("write", i), rd = slot("read", i);
-    Value valid = and2(selectedW, writeValid);
-    connect(field(wr, "valid"), valid); connect(field(wr, "bits"), data);
-    writeFire = b.create<OrPrimOp>(loc, writeFire, and2(valid, field(wr, "ready")));
-    connect(field(rd, "ready"), and2(and2(selectedR, arFired), field(responseR, "ready")));
-    // SFC dynamic Vec read lowering defaults to lane zero for out-of-range
-    // indices in non-power-of-two banks (e.g. six-word ClockBridge).
-    readBits = i ? mux(selectedR, field(rd, "bits"), readBits) : field(rd, "bits");
-    readValid = i ? mux(selectedR, field(rd, "valid"), readValid) : field(rd, "valid");
-  }
-  connect(field(arg(3), "wstrb"), constant(4, 0));
-  connect(field(responseR, "valid"), and2(arFired, readValid));
-  connect(payload(responseR, "data"), readBits); connect(payload(responseR, "id"), rId);
-  connect(payload(responseR, "resp"), constant(2, 0)); connect(payload(responseR, "last"), one);
-  connect(payload(responseR, "user"), zero);
-  connect(field(responseB, "valid"), and2(and2(awFired, wFired), committed));
-  connect(payload(responseB, "id"), bId); connect(payload(responseB, "resp"), constant(2, 0));
-  connect(payload(responseB, "user"), zero);
-  Value bFire = fire(responseB), rFire = fire(responseR);
-  auto setThenClear = [&](Value state, Value set, Value clear) { connect(state, mux(clear, zero, mux(set, one, state))); };
-  setThenClear(arFired, arFire, rFire); setThenClear(awFired, awFire, bFire);
-  setThenClear(wFired, wFire, bFire);
-  // Scala connects commit after clearing on B.fire: preserve that priority.
-  connect(committed, mux(writeFire, one, mux(bFire, zero, committed)));
 
   SmallVector<PortInfo> ports; SmallVector<unsigned> copied;
   unsigned controlIndex = 0;
@@ -278,7 +193,8 @@ LogicalResult mapBridgeControl(CircuitOp circuit, unsigned addressBits,
       return b.getStringAttr(newPrefix + suffix);
     }
     if (auto arr = dyn_cast<ArrayAttr>(a)) { SmallVector<Attribute> vs; for (auto v : arr) vs.push_back(retarget(v)); return b.getArrayAttr(vs); }
-    if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), retarget(v.getValue())); return vs.getDictionary(ctx); }
+    if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(),
+        goldengate::isRetainedAnnotationLiteral(v.getName().getValue()) ? v.getValue() : retarget(v.getValue())); return vs.getDictionary(ctx); }
     return a;
   };
   circuit->setAttr("rawAnnotations", retarget(raw));
@@ -374,14 +290,52 @@ LogicalResult goldengate::mapResetPulseBridgeControl(CircuitOp circuit,
 
 LogicalResult goldengate::mapUARTBridgeControl(CircuitOp circuit,
     unsigned addressBits, unsigned idBits, std::string &error) {
-  return mapBridgeControl(circuit, addressBits, idBits, 6,
-      "GGUARTMMIOWrapper", "GGUARTBridgeControlWrapper",
-      "GGUARTMCRFile", "uartBridge_mcr", "uartBridge_ctrl", error);
+  unsigned count;
+  if (failed(getUARTBridgeCount(circuit, count, error))) return failure();
+  FModuleOp top;
+  for (auto m : circuit.getOps<FModuleOp>()) if (m.getName() == circuit.getName()) top = m;
+  if (!count || !top || circuit.getName() != "GGUARTMMIOWrapper") {
+    error = "UART MCRFile control needs the active decoded UART wrapper"; return failure();
+  }
+  struct Plan { std::string bank, control, adapter, wrapper; };
+  SmallVector<Plan> plans;
+  for (unsigned i = 0; i < count; ++i)
+    plans.push_back({indexedUARTName("uartBridge_mcr", i), indexedUARTName("uartBridge_ctrl", i),
+        indexedUARTName("GGUARTMCRFile", i),
+        i + 1 == count ? std::string("GGUARTBridgeControlWrapper") : "GGUARTBridgeControlWrapper_" + std::to_string(i)});
+  for (auto &p : plans)
+    if (failed(mapBridgeControl(circuit, addressBits, idBits, 6,
+        "", p.wrapper, p.adapter, p.bank, p.control, error, {}, top, true))) return failure();
+  for (auto &p : plans) {
+    auto input = circuit.getName().str();
+    if (failed(mapBridgeControl(circuit, addressBits, idBits, 6,
+        input, p.wrapper, p.adapter, p.bank, p.control, error))) return failure();
+  }
+  return success();
+}
+
+LogicalResult goldengate::mapGroundTestBridgeControl(CircuitOp circuit,
+    unsigned addressBits, unsigned idBits, std::string &error) {
+  return mapBridgeControl(circuit, addressBits, idBits, 1,
+      "GGGroundTestBridgeWrapper", "GGGroundTestBridgeControlWrapper",
+      "GGGroundTestMCRFile", "groundTestBridge_mcr", "groundTestBridge_ctrl", error);
 }
 
 LogicalResult goldengate::mapPeekPokeBridgeControl(CircuitOp circuit,
     unsigned addressBits, unsigned idBits, std::string &error) {
-  return mapBridgeControl(circuit, addressBits, idBits, 7,
+  unsigned words = 7;
+  FModuleOp bank, engine, queue;
+  for (auto module : circuit.getOps<FModuleOp>()) {
+    if (module.getName() == "GGPeekPokeMMIOBank") bank = module;
+    if (module.getName() == "GGPeekPokeCycleEngine") engine = module;
+    if (module.getName() == "GGPeekPokeStepQueue") queue = module;
+  }
+  if (bank && bank->hasAttr("goldengate.peekPokeMultiPort")) {
+    detail::PeekPokeLayout layout;
+    if (failed(detail::validateMultiPortPeekPoke(circuit, engine, bank, queue, layout, error))) return failure();
+    words = layout.words;
+  }
+  return mapBridgeControl(circuit, addressBits, idBits, words,
       "GGPeekPokeMMIOWrapper", "GGPeekPokeBridgeControlWrapper",
       "GGPeekPokeMCRFile", "peekPokeBridge_mcr", "peekPokeBridge_ctrl", error);
 }
@@ -521,19 +475,36 @@ LogicalResult goldengate::mapSimulationMasterControl(CircuitOp circuit,
 // The platform control slave binding remains a separate transformation.
 LogicalResult goldengate::mapTSIBridgeControl(CircuitOp circuit,
     unsigned addressBits, unsigned idBits, std::string &error) {
+  unsigned count;if(failed(getTSIBridgeCount(circuit,count,error)))return failure();
+  if(!count){error="TSI control requires an enabled bridge";return failure();}
+  if(circuit.getName()!="GGTSIMMIOWrapper"){error="TSI control requires its MMIO wrapper";return failure();}
+  FModuleOp top;for(auto m:circuit.getOps<FModuleOp>())if(m.getName()==circuit.getName())top=m;
+  struct Plan {std::string bank,control,adapter,wrapper;unsigned words;};SmallVector<Plan> plans;
+  for(unsigned i=0;i<count;++i) {
+    auto bank=indexedTSIName("GGTSIMMIOBank",i);ControlMMIOWidget registry;
+    auto widget=StringAttr::get(circuit.getContext(),"TSIBridgeModule_"+std::to_string(i));
+    if(failed(deriveControlMMIOWidget(circuit,widget.getValue(),bank,{bank},registry,error,Direction::Out)))return failure();
+    if(registry.registerCount>std::numeric_limits<unsigned>::max()) {error="TSI register count exceeds the supported MCR lane count";return failure();}
+    plans.push_back({indexedTSIName("tsiBridge_mcr",i),indexedTSIName("tsiBridge_ctrl",i),
+      indexedTSIName("GGTSIMCRFile",i),i+1==count?std::string("GGTSIBridgeControlWrapper"):"GGTSIBridgeControlWrapper_"+std::to_string(i),unsigned(registry.registerCount)});
+  }
+  for(auto &p:plans)if(failed(mapBridgeControl(circuit,addressBits,idBits,p.words,"",p.wrapper,p.adapter,p.bank,p.control,error,{},top,true)))return failure();
+  for(auto &p:plans)if(failed(mapBridgeControl(circuit,addressBits,idBits,p.words,circuit.getName(),p.wrapper,p.adapter,p.bank,p.control,error)))return failure();
+  return success();
+}
+
+LogicalResult goldengate::mapCTCBridgeControl(CircuitOp circuit,
+    unsigned addressBits, unsigned idBits, std::string &error) {
   ControlMMIOWidget registry;
-  const llvm::StringRef modules[]{"GGTSIMMIOBank"};
-  if (failed(deriveControlMMIOWidget(circuit, "TSIBridgeModule_0",
-          modules[0], modules, registry, error, Direction::Out)))
+  if (failed(deriveControlMMIOWidget(circuit, "CTCBridgeModule_0",
+          "GGCTCMMIOBank", {"GGCTCMMIOBank"}, registry, error, Direction::Out)))
     return failure();
-  if (registry.registerCount > std::numeric_limits<unsigned>::max()) {
-    error = "TSI register count exceeds the supported MCR lane count";
+  if (registry.registerCount != 1) {
+    error = "CTC requires its one-word done register";
     return failure();
   }
-  return mapBridgeControl(circuit, addressBits, idBits,
-      static_cast<unsigned>(registry.registerCount),
-      "GGTSIMMIOWrapper", "GGTSIBridgeControlWrapper",
-      "GGTSIMCRFile", "tsiBridge_mcr", "tsiBridge_ctrl", error);
+  return mapBridgeControl(circuit, addressBits, idBits, 1, circuit.getName(),
+      "GGCTCBridgeControlWrapper", "GGCTCMCRFile", "ctc_mcr", "ctc_ctrl", error);
 }
 
 // Requires: uninstantiated GGBlockDevMMIOWrapper, a validated MMIO registry
@@ -547,10 +518,11 @@ LogicalResult goldengate::mapTSIBridgeControl(CircuitOp circuit,
 // without a lane read handshake and cannot commit writes.
 // Platform slave binding and BlockDev timing remain separate transformations.
 LogicalResult goldengate::mapBlockDevBridgeControl(CircuitOp circuit,
-    unsigned addressBits, unsigned idBits, std::string &error) {
+    unsigned addressBits, unsigned idBits, std::string &error, unsigned index) {
   ControlMMIOWidget registry;
-  const llvm::StringRef modules[]{"GGBlockDevMMIOBank"};
-  if (failed(deriveControlMMIOWidget(circuit, "BlockDevBridgeModule_0",
+  auto bankName = blockDevBankName(index);
+  const llvm::StringRef modules[]{bankName};
+  if (failed(deriveControlMMIOWidget(circuit, "BlockDevBridgeModule_" + std::to_string(index),
           modules[0], modules, registry, error, Direction::Out)))
     return failure();
   if (registry.registerCount > std::numeric_limits<unsigned>::max()) {
@@ -578,25 +550,17 @@ LogicalResult goldengate::mapBlockDevBridgeControl(CircuitOp circuit,
 // reset clears flags only; the legacy zero MCR strobe and burst checks remain.
 // Platform control slave binding and simulator emission are separate steps.
 LogicalResult goldengate::mapFASEDBridgeControl(CircuitOp circuit,
-    unsigned addressBits, unsigned idBits, std::string &error) {
-  bool selected = circuit.getName() == "GGSelectedPrintFASEDMMIOWrapper";
-  StringRef input = selected ? "GGSelectedPrintFASEDMMIOWrapper" : "GGFASEDMMIOWrapper";
-  StringRef output = selected ? "GGSelectedPrintFASEDBridgeControlWrapper" : "GGFASEDBridgeControlWrapper";
-  ControlMMIOWidget registry;
-  const llvm::StringRef modules[]{input};
-  if (failed(deriveControlMMIORegistry(circuit, "FASEDMemoryTimingModel_0",
-          modules, registry, error)))
-    return failure();
-  if (registry.registerCount > std::numeric_limits<unsigned>::max()) {
-    error = "FASED register count exceeds the supported MCR lane count";
-    return failure();
-  }
-  // Widget.genCRFile passes crRegistry.numRegs to Lib.scala MCRFile. Validate
-  // the assembled registry first, then let the shared transport check its
-  // exact typed bank before any operation or annotation is changed.
-  return mapBridgeControl(circuit, addressBits, idBits,
-      static_cast<unsigned>(registry.registerCount), input, output,
-      "GGFASEDMCRFile", "fasedBridge_mcr", "fasedBridge_ctrl", error);
+    unsigned addressBits,unsigned idBits,std::string &error) {
+ return runFASEDModelStage(circuit,error,[&](CircuitOp c,unsigned index,unsigned count,bool selected,bool validateOnly,std::string &e){
+  FASEDModelStage stage(index,count,selected,validateOnly,"FASEDMMIOWrapper","FASEDBridgeControlWrapper");
+  if(!stage.accepts(c)){e="FASED MCRFile needs the active MMIO wrapper";return failure();}
+  auto source=stage.modelWrapper("FASEDMMIOWrapper");ControlMMIOWidget registry;
+  const llvm::StringRef modules[]{source};
+  if(failed(deriveControlMMIORegistry(c,"FASEDMemoryTimingModel_"+std::to_string(index),modules,registry,e)))return failure();
+  if(registry.registerCount>std::numeric_limits<unsigned>::max()){e="FASED register count exceeds supported MCR lane count";return failure();}
+  return mapBridgeControl(c,addressBits,idBits,static_cast<unsigned>(registry.registerCount),c.getName(),stage.wrapper,
+      stage.name("GGFASEDMCRFile"),stage.name("fasedBridge_mcr"),stage.name("fasedBridge_ctrl"),e,{},FModuleOp(),validateOnly);
+ },true);
 }
 
 // Requires: freshly materialized PrintBridge configuration banks and retained
@@ -699,6 +663,20 @@ LogicalResult goldengate::materializeAutoCounterBridgeAXI(CircuitOp circuit,
                    : ArrayAttr();
   if (!rows || rows.empty() || rows.size() > std::numeric_limits<unsigned>::max()) {
     error = "AutoCounter AXI requires a nonempty decoded register catalog";
+    return failure();
+  }
+  return mapBridgeControl(circuit, addressBits, idBits, rows.size(), "",
+      wrapperName, adapterName, "mcr", "ctrl", error, {}, bank, false, &host);
+}
+
+LogicalResult goldengate::materializeRegisterBankAXI(CircuitOp circuit,
+    FModuleOp bank, unsigned addressBits, unsigned idBits,
+    StringRef wrapperName, StringRef adapterName, FModuleOp &host,
+    std::string &error) {
+  auto rows = bank ? bank->getAttrOfType<ArrayAttr>("goldengate.mmioRegisters")
+                   : ArrayAttr();
+  if (!rows || rows.empty() || rows.size() > std::numeric_limits<unsigned>::max()) {
+    error = "Register bank AXI needs a nonempty decoded register catalog";
     return failure();
   }
   return mapBridgeControl(circuit, addressBits, idBits, rows.size(), "",

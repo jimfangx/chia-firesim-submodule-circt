@@ -13,16 +13,13 @@
 // wstrb and targetFire; remaining top ports keep their types/directions.
 #include "goldengate/FASEDLatencyRegisters.h"
 #include "mlir/IR/Builders.h"
+#include "goldengate/FASEDBankStage.h"
 #include <functional>
 using namespace mlir;
 using namespace circt::firrtl;
 
 namespace {
 constexpr llvm::StringLiteral bankName = "GGFASEDLatencyRegisters";
-StringRef wrapperName(CircuitOp circuit) {
-  return circuit.getName() == "GGSelectedPrintFASEDRequestLimitsWrapper"
-      ? "GGSelectedPrintFASEDLatencyRegistersWrapper" : "GGFASEDLatencyRegistersWrapper";
-}
 constexpr llvm::StringLiteral controlName = "fased_latency_mcr";
 SmallVector<PortInfo> latencyPorts(MLIRContext *ctx) {
   OpBuilder b(ctx);
@@ -39,39 +36,39 @@ SmallVector<PortInfo> latencyPorts(MLIRContext *ctx) {
       {b.getStringAttr("latencies"), latencies, Direction::Out},
       {b.getStringAttr("mcr"), mcr, Direction::Out}};
 }
-LogicalResult attachmentTop(CircuitOp circuit, FModuleOp &inner,
+LogicalResult attachmentTop(CircuitOp circuit,const goldengate::FASEDModelStage &stage, FModuleOp &inner,
     unsigned (&indices)[4], std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   auto reject = [&](llvm::StringRef s) { error = s.str(); return failure(); };
-  if (circuit.getName() != "GGFASEDRequestLimitsWrapper" &&
-      circuit.getName() != "GGSelectedPrintFASEDRequestLimitsWrapper")
+  if(!stage.accepts(circuit))
     return reject("FASED latency registers require the active request limit wrapper");
   FModuleOp engine;
   for (auto m : circuit.getOps<FModuleLike>()) {
-    if (m.getName() == wrapperName(circuit))
+    if (m.getName() == stage.wrapper)
       return reject("FASED latency register wrapper already exists");
     if (m.getName() == circuit.getName()) inner = dyn_cast<FModuleOp>(m.getOperation());
-    if (m.getName() == "GGFASEDTokenEngine") engine = dyn_cast<FModuleOp>(m.getOperation());
+    if (m.getName() == modelName("GGFASEDTokenEngine")) engine = dyn_cast<FModuleOp>(m.getOperation());
   }
   auto raw = circuit->getAttrOfType<ArrayAttr>("rawAnnotations");
   if (!inner || !raw) return reject("FASED latency registers need a top and retained annotations");
   auto key = engine ? engine->getAttrOfType<DictionaryAttr>("goldengate.bridgeConstructor") : DictionaryAttr();
-  auto edge = key ? key.getAs<DictionaryAttr>("axi4Edge") : DictionaryAttr();
+  auto edge = goldengate::getFASEDEffectiveEdge(circuit, key);
   auto flight = edge ? edge.getAs<IntegerAttr>("maxFlight") : IntegerAttr();
   // LatencyPipeMMRegIO declares both latencies as UInt(32.W), independently
   // of BaseConfig.maxReads/maxWrites. maxFlight sizes the request machinery,
   // not these host registers or their full-width timing-model bindings.
-  if (!flight || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0)
+  if (!flight || isa<BoolAttr>(flight) || flight.getValue().getBitWidth() > 64 || flight.getInt() <= 0)
     return reject("FASED latency registers require a positive 64-bit maxFlight constructor");
   auto *ctx = circuit.getContext();
   auto uint = [&](unsigned width) { return UIntType::get(ctx, width, false); };
   auto bit = uint(1);
   std::optional<unsigned> clock, reset, writeLatency, readLatency;
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) {
-    if (port.name == controlName) return reject("FASED latency register MCR port already exists");
+    if (port.name == modelName(controlName)) return reject("FASED latency register MCR port already exists");
     if (port.name == "hostClock" && isa<ClockType>(port.type) && port.direction == Direction::In) clock = i;
     if (port.name == "hostReset" && port.type == bit && port.direction == Direction::In) reset = i;
-    if (port.name == "fased_write_latency" && port.type == uint(32) && port.direction == Direction::In) writeLatency = i;
-    if (port.name == "fased_read_latency" && port.type == uint(32) && port.direction == Direction::In) readLatency = i;
+    if (port.name == modelName("fased_write_latency") && port.type == uint(32) && port.direction == Direction::In) writeLatency = i;
+    if (port.name == modelName("fased_read_latency") && port.type == uint(32) && port.direction == Direction::In) readLatency = i;
   }
   if (!clock || !reset || !writeLatency || !readLatency)
     return reject("FASED latency registers need host clock/reset and 32-bit runtime latencies");
@@ -128,12 +125,13 @@ LogicalResult goldengate::materializeFASEDLatencyRegisters(CircuitOp circuit,
   return success();
 }
 
-LogicalResult goldengate::attachFASEDLatencyRegisters(CircuitOp circuit,
-    FModuleOp bank, std::string &error) {
+static LogicalResult attachFASEDLatencyRegistersOne(CircuitOp circuit,
+    FModuleOp bank,const goldengate::FASEDModelStage &stage,std::string &error) {
+  auto modelName=[&](llvm::StringRef name){return stage.name(name);};
   FModuleOp inner; unsigned indices[4];
-  if (failed(attachmentTop(circuit, inner, indices, error))) return failure();
+  if (failed(attachmentTop(circuit,stage,inner,indices,error))) return failure();
   auto reject = [&](llvm::StringRef why) { error = why.str(); return failure(); };
-  if (!bank || bank->getParentOp() != circuit.getOperation() || bank.getName() != bankName)
+  if (!bank || (bank->getParentOp()!=circuit.getOperation() && !stage.validateOnly) || bank.getName() != modelName(bankName))
     return reject("FASED latency attachment requires its materialized bank in this circuit");
   auto *ctx = circuit.getContext(); OpBuilder b(ctx); auto loc = circuit.getLoc();
   auto expected = latencyPorts(ctx); auto actual = bank.getPorts();
@@ -156,9 +154,10 @@ LogicalResult goldengate::attachFASEDLatencyRegisters(CircuitOp circuit,
   for (auto [i, port] : llvm::enumerate(inner.getPorts())) if (i != *writeLatency && i != *readLatency) {
     copied.push_back(i); ports.push_back(port);
   }
-  ports.push_back({b.getStringAttr(controlName), mcr, Direction::Out});
+  ports.push_back({b.getStringAttr(modelName(controlName)), mcr, Direction::Out});
+  if(stage.validateOnly)return success();
   b.setInsertionPointToEnd(circuit.getBodyBlock());
-  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(wrapperName(circuit)), inner.getConventionAttr(), ports);
+  auto wrapper = b.create<FModuleOp>(loc, b.getStringAttr(llvm::StringRef(stage.wrapper)), inner.getConventionAttr(), ports);
   b.setInsertionPointToStart(wrapper.getBodyBlock());
   auto sim = b.create<InstanceOp>(loc, inner, "sim"), mmio = b.create<InstanceOp>(loc, bank, "latencyRegisters");
   auto outer = [&](unsigned i) { return wrapper.getBodyBlock()->getArgument(llvm::find(copied, i) - copied.begin()); };
@@ -172,7 +171,7 @@ LogicalResult goldengate::attachFASEDLatencyRegisters(CircuitOp circuit,
   connect(sim.getResult(*readLatency), field(mmio.getResult(2), "read"));
   b.create<ConnectOp>(loc, wrapper.getBodyBlock()->getArguments().back(), mmio.getResult(3));
 
-  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + wrapperName(circuit).str();
+  std::string oldPrefix = "~" + circuit.getName().str(), newPrefix = "~" + llvm::StringRef(stage.wrapper).str();
   std::string modulePrefix = "|" + inner.getName().str() + ">";
   std::function<Attribute(Attribute)> retarget = [&](Attribute a) -> Attribute {
     if (auto s = dyn_cast<StringAttr>(a)) {
@@ -183,7 +182,7 @@ LogicalResult goldengate::attachFASEDLatencyRegisters(CircuitOp circuit,
       if (ref.consume_front(modulePrefix)) {
         auto local = ref.take_front(ref.find_first_of(".["));
         for (auto i : copied) if (local == inner.getPortName(i)) {
-          suffix.replace(0, modulePrefix.size(), "|" + wrapperName(circuit).str() + ">"); break;
+          suffix.replace(0, modulePrefix.size(), "|" + llvm::StringRef(stage.wrapper).str() + ">"); break;
         }
       }
       return b.getStringAttr(newPrefix + suffix);
@@ -192,13 +191,13 @@ LogicalResult goldengate::attachFASEDLatencyRegisters(CircuitOp circuit,
     if (auto d = dyn_cast<DictionaryAttr>(a)) { NamedAttrList vs; for (auto v : d) vs.set(v.getName(), retarget(v.getValue())); return vs.getDictionary(ctx); }
     return a;
   };
-  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(wrapperName(circuit));
+  circuit->setAttr("rawAnnotations", retarget(raw)); circuit.setName(llvm::StringRef(stage.wrapper));
   return success();
 }
 
-LogicalResult goldengate::addFASEDLatencyRegisters(CircuitOp circuit, std::string &error) {
-  FModuleOp inner, bank; unsigned indices[4];
-  if (failed(attachmentTop(circuit, inner, indices, error)) ||
-      failed(materializeFASEDLatencyRegisters(circuit, bank, error))) return failure();
-  return attachFASEDLatencyRegisters(circuit, bank, error);
+LogicalResult goldengate::attachFASEDLatencyRegisters(CircuitOp circuit,FModuleOp bank,std::string &error) {
+  return runFASEDBankStage(circuit,bank,bankName,"FASEDRequestLimitsWrapper","FASEDLatencyRegistersWrapper",attachFASEDLatencyRegistersOne,error);
+}
+LogicalResult goldengate::addFASEDLatencyRegisters(CircuitOp circuit,std::string &error) {
+  return runFASEDBankStage(circuit,FModuleOp(),bankName,"FASEDRequestLimitsWrapper","FASEDLatencyRegistersWrapper",attachFASEDLatencyRegistersOne,error,materializeFASEDLatencyRegisters);
 }
