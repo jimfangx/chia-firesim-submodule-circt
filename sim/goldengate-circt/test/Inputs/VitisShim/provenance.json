@@ -1,0 +1,70 @@
+{
+  "scope": "Physical Vitis shim boundary. Original Chisel shim/helper bodies; FPGATop replaced with an opaque boundary to vary every bridge/memory response independently. No vendor CDC behavior is modeled.",
+  "source_sha256": {
+    "/scratch/jfx/fsim-circt/.local/config-matrix/upstream-fpga-streams/FPGATop.scala": "e76fdfd94982d41d778d4e3cdf1428cd9a625e0ce30308bb36b356434850fe75",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/Config.scala": "165b62cfd5abd5fbe2b1c7e6f1d3c87032d739a3d85f25abdfdb8b36f99c8595",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/platform/VitisShim.scala": "71000768223f2f202941a4d8866461609576fdb0170ffabb0bceab73b10401d2",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/platform/xilinx/Clocking.scala": "9ab17fb2858d93f5069cb1b47b02fbcfe702ac32a246bdb8ad9eb37099332752",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/platform/xilinx/ResetSynchronizer.scala": "ba9b0e1c30a54f9b79563d86c42035a9cd62479af2d73a5342791de636fb1d56",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/platform/xilinx/AXI4Crossing.scala": "d2a91af5321215cf16cbbbc0fb07862fcebe5cedb31ebb6f607b772b0b8deff6",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/junctions/Nasti2AXI4.scala": "6bf8ed3ec5f8aee4adc54836c20f0f8492bde1b7a73376008c390d927f9e6190",
+    "/scratch/jfx/fsim-circt/automation/config_matrix/reference/VitisShimReference.scala": "e0a8187da5f4fa6ca551918d5069bc1014efa88c9f5789dc8670893dfab5658e"
+  },
+  "upstream_FPGATop_revision": "9db588176c19e7252ed3027b2028bc21095f863a",
+  "harness_root_inline_hint_disabled": true,
+  "normal_firrtl_dce_enabled": true,
+  "boundary_normalizations": [
+    "Remove empty auto and qsfp ports.",
+    "Remove zero-length memory vector; rename singleton mem[0] to mem_0.",
+    "Resolve FPGATop abstract Reset port to the Boolean synchronizer driver.",
+    "Remove source location strings from captured FIRRTL only."
+  ],
+  "cases": {
+    "memory0-stream0": {
+      "source_chirrtl_sha256": "46cb1cee187eaeb1f7a6ae954606382946ef883bfccd3415ce4c710f82a1f2f0",
+      "source_rtl_sha256": "56687bbd34a88236780fb6c53fa1bf98b1da43292cc73c30c9295b2c70e27308",
+      "captured_inputs": {
+        "memory0-stream0.fir": "d893a688ac169aba8a6e47106ce6f718347aac19de482d7dd905ebb0d1a77ae4",
+        "memory0-stream0.firesim_clocking.ipgen.tcl": "1223a696eae2454690e6b516a7a7955873487759165db2e359021ab21d0707e2",
+        "memory0-stream0.env.tcl": "cf050670639b4c86a95f1da2f027b17c1d3af9965f4bc8760417072bafbac339",
+        "memory0-stream0.ctrl_cdc.ipgen.tcl": "933d59a7bbdeddc766780f66b76ac49330f4b7236dd44ff5bb00cf5b4d514554",
+        "memory0-stream0.defines.vh": "375742880c4a86d0b7e5f0b80a433c3946d7110b59792789977f960653243bad"
+      }
+    },
+    "memory0-stream1": {
+      "source_chirrtl_sha256": "95c3b38f3f2f30c46f04ebdc5cc64ab5e4b6b3cd33f33ce43220bb69099293fa",
+      "source_rtl_sha256": "e91049734b8912c8bf7343405c0e926095987bea0fbd2411cb016d183c6dae6a",
+      "captured_inputs": {
+        "memory0-stream1.fir": "4a6909748f406af594adc0fb85577f519fce64c7b71e38ecc794ee87deb72404",
+        "memory0-stream1.firesim_clocking.ipgen.tcl": "1223a696eae2454690e6b516a7a7955873487759165db2e359021ab21d0707e2",
+        "memory0-stream1.env.tcl": "cf050670639b4c86a95f1da2f027b17c1d3af9965f4bc8760417072bafbac339",
+        "memory0-stream1.ctrl_cdc.ipgen.tcl": "933d59a7bbdeddc766780f66b76ac49330f4b7236dd44ff5bb00cf5b4d514554",
+        "memory0-stream1.defines.vh": "375742880c4a86d0b7e5f0b80a433c3946d7110b59792789977f960653243bad"
+      }
+    },
+    "memory1-stream0": {
+      "source_chirrtl_sha256": "d374c385d0b77fd0849ea92f5093b0beda922397aa7bae87186d096d23e50f68",
+      "source_rtl_sha256": "e138cbc28c613c20fbc35f89178ea7b57fed09cd91f4726d1a3b8b285ce08fed",
+      "captured_inputs": {
+        "memory1-stream0.fir": "d5788e6d21ba43213e801b7cdf8db3bd15b9f87c3ed42c02e612b91a2bf91b28",
+        "memory1-stream0.host_mem_cdc.ipgen.tcl": "ce277b565dfc1494a80d70d87000a50649e16fca91a9a676a064729a638b803a",
+        "memory1-stream0.firesim_clocking.ipgen.tcl": "1223a696eae2454690e6b516a7a7955873487759165db2e359021ab21d0707e2",
+        "memory1-stream0.env.tcl": "cf050670639b4c86a95f1da2f027b17c1d3af9965f4bc8760417072bafbac339",
+        "memory1-stream0.ctrl_cdc.ipgen.tcl": "933d59a7bbdeddc766780f66b76ac49330f4b7236dd44ff5bb00cf5b4d514554",
+        "memory1-stream0.defines.vh": "375742880c4a86d0b7e5f0b80a433c3946d7110b59792789977f960653243bad"
+      }
+    },
+    "memory1-stream1": {
+      "source_chirrtl_sha256": "5329d4b47eedffca0ff96406504cc2daee32af26a8fb83f0972dc3b04063c1d5",
+      "source_rtl_sha256": "9c483ca18d946e6b68f09b88a3cfb8ae6988176b8d1a8afff09151b1de7e467f",
+      "captured_inputs": {
+        "memory1-stream1.fir": "7a7fa5967e25abce2c69edd3e6a803deee85ddd6bd8a88b10ef75e70ffac39cd",
+        "memory1-stream1.host_mem_cdc.ipgen.tcl": "ce277b565dfc1494a80d70d87000a50649e16fca91a9a676a064729a638b803a",
+        "memory1-stream1.firesim_clocking.ipgen.tcl": "1223a696eae2454690e6b516a7a7955873487759165db2e359021ab21d0707e2",
+        "memory1-stream1.env.tcl": "cf050670639b4c86a95f1da2f027b17c1d3af9965f4bc8760417072bafbac339",
+        "memory1-stream1.ctrl_cdc.ipgen.tcl": "933d59a7bbdeddc766780f66b76ac49330f4b7236dd44ff5bb00cf5b4d514554",
+        "memory1-stream1.defines.vh": "375742880c4a86d0b7e5f0b80a433c3946d7110b59792789977f960653243bad"
+      }
+    }
+  }
+}

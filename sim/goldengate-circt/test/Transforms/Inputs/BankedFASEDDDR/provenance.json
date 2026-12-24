@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "upstream_repository": "firesim/firesim",
+  "upstream_commit": "9db588176c19e7252ed3027b2028bc21095f863a",
+  "sources": {
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FASEDMemoryTimingModel.scala": "1591471d74974876ee1502ed20b1fa72ec92c4a6bd68e5b2f73dac0108cfe0ce",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/TimingModel.scala": "f3b658fa42854da493e0a2ba1e8503eb582ac721f2d829f5d540bebb17fe0a97",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/LatencyBandwidthPipe.scala": "cfd38e9299b05ff3f2b74b8dbb00b86a89b5770eb26e9ae4dcd02d94243d9779",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FASEDTargetConfigs.scala": "4b9a695c6d39ec46c61a464eb306b8e8aaa6d59441fd7471c29a44c727984590",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FIFOMASModel.scala": "fc67fb0b0c8f10b461bd6d73c22aa081d56a7cabe2e51550200b1416af2cfba6",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/DramCommon.scala": "bf5b8cacfab9985cca4bda142a0f4a7466b976d47f894aaacc7a1ff983e7462b",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/LastLevelCache.scala": "62752731c3f320a11f4ce61ecf2a3247023521d59d4b43b08365fdbc790999e6",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FRFCFSModel.scala": "0a7d3cc877826061e209abbc5181112994b48503f485743e323b54f775f32e85",
+    "automation/config_matrix/reference/BankedFASEDDDRReference.scala": "807ca1e5c68a79b31634efbe7aebfb4a1670e45341515b9481b46ba6633060a7"
+  },
+  "source_origins": {
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/Widget.scala": "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/Lib.scala": "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FASEDMemoryTimingModel.scala": "/scratch/jfx/fsim-circt/.local/config-matrix/banked-llc/upstream/FASEDMemoryTimingModel.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/TimingModel.scala": "/scratch/jfx/fsim-circt/.local/config-matrix/banked-llc/upstream/TimingModel.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/LatencyBandwidthPipe.scala": "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/models/dram/LatencyBandwidthPipe.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FASEDTargetConfigs.scala": "/scratch/jfx/fsim-circt/.local/config-matrix/upstream/FASEDTargetConfigs.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FIFOMASModel.scala": "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/models/dram/FIFOMASModel.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/DramCommon.scala": "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/models/dram/DramCommon.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/LastLevelCache.scala": "/scratch/jfx/fsim-circt/.local/config-matrix/banked-llc/upstream/LastLevelCache.scala",
+    "sims/firesim/sim/goldengate-circt/test/Transforms/Inputs/BankedFASEDDDR/reference-sources/FRFCFSModel.scala": "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/models/dram/FRFCFSModel.scala"
+  },
+  "cases": [
+    {
+      "filename": "timing-34.v.gz",
+      "size_bits": 34,
+      "models": 2,
+      "banks_per_model": 2,
+      "sha256": "e546e4db3df8c8ad58d2dc6774d65b3a5a64ba57952715d19835bcf1af364214",
+      "uncompressed_sha256": "1949573b55b4d3a8e12d079b02e460bda5882654cd0474f7255915931cc2d1c6"
+    },
+    {
+      "filename": "timing-36.v.gz",
+      "size_bits": 36,
+      "models": 2,
+      "banks_per_model": 2,
+      "sha256": "ac3d395c425a055aa07f0736f5cc2319657bd41a98c21b32391240284c7e43ac",
+      "uncompressed_sha256": "eb5b7e066bca5186823544313c8aed428c82fad26020bde6c9d9ac94a347aae2"
+    }
+  ],
+  "reference_build_receipt_sha256": "30a987effb15a3c9946207b1e9cf4f942dbefff1846d0aed33e159d4192f12af",
+  "model_source_build_receipt_sha256": "47559d93e5793cd48399923fe558e735df610102995d9f01255e8ab640308414",
+  "scope": "Complete upstream two-bank LLC, FRFCFS controller, timing monitor and response releaser at their public timing/functional interfaces. Adapter changes only parameters and clock/reset wiring. Different AXI widths and request limits in each independent model."
+}

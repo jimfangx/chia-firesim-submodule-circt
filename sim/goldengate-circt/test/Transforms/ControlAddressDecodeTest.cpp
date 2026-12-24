@@ -187,6 +187,33 @@ void allocation(MLIRContext &context) {
       allocated[0].size == uint64_t(1) << 63, "full address space allocation failed");
   checkMap(context, 63, allocated);
 
+  // Each FRFCFS + LLC instance needs 68 words rounded to a 512-byte
+  // region. Eight fit exactly in Vitis's default aperture, nine overflow.
+  std::deque<std::string> names;
+  SmallVector<goldengate::ControlMMIOWidget> models;
+  for (unsigned i = 0; i < 9; ++i) {
+    names.push_back("FASEDMemoryTimingModel_" + std::to_string(i));
+    models.push_back({names.back(), 68});
+  }
+  require(succeeded(goldengate::allocateControlMMIORegions(
+              12, ArrayRef(models).take_front(8), allocated, error)), error);
+  require(allocated.size() == 8 && allocated.back().start == 3584,
+          "exact 4 KiB allocation differs");
+  models.push_back({"SimulationMaster_0", 4});
+  require(failed(goldengate::allocateControlMMIORegions(12, models, allocated, error)) &&
+              error.find("4624 bytes required, 4096 available") != std::string::npos &&
+              error.find("--control-address-bits=13") != std::string::npos &&
+              allocated.size() == 8, "missing full allocation diagnostic");
+  require(succeeded(goldengate::allocateControlMMIORegions(13, models, allocated, error)), error);
+  require(allocated[8].start == 4096 && allocated[9].start == 4608,
+          "widened control regions alias");
+  checkMap(context, 13, allocated);
+  const goldengate::ControlMMIOWidget oversized[]{
+      {"full", uint64_t(1) << 61}, {"extra", 1}};
+  require(failed(goldengate::allocateControlMMIORegions(63, oversized, allocated, error)) &&
+              error.find("--control-address-bits") == std::string::npos,
+          "unsupported control width suggested");
+
   for (unsigned bad = 0; bad < 12; ++bad) {
     SmallVector<goldengate::ControlMMIOWidget> invalid{{"widget", 1}};
     unsigned width = 25;

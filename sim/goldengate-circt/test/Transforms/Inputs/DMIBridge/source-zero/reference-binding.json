@@ -1,0 +1,34 @@
+{
+  "all_invocations_finished": true,
+  "inputs_unchanged": true,
+  "cases": [
+    {
+      "name": "addr0-none",
+      "passed": true,
+      "expected_upstream_rejection": false,
+      "widths": [
+        0
+      ],
+      "control_address_bits": 25,
+      "products": {
+        "DMIBridgeReference.v": "043aa26e59d64a272a22583645923aa17603b63557a80e652b1ef864c8d22180",
+        "registers.tsv": "f65377ae725d615b6344042bda5ab2b504214f2cace588735bcf1493f96e856d",
+        "reference.const.h": "1f95e42354d9c46dd2739b5e63555cdadfde6fba62703a840df1f64805655a02",
+        "DMIBridgeReference.fir": "00736d61aed49531bdbe00e69a13ab23af18c2178bdfddb92f4a34f55e99dc68",
+        "DMIBridgeReference.anno.json": "e8e80541ac0f2929eb94d5d2cbf77a6a94eb4185124de0b73c77ebc46dc67a64"
+      }
+    }
+  ],
+  "original_source_sha256": {
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "ff348e40ac6e1184200a2b6c73bc95287ff01c8350f9c02d982afae10c1fe67b",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/src/main/scala/midas/widgets/Bridge.scala": "2edbe587e74fc1a7a3005913e61075f4192f81bd9bce7d5422bb04558923b3f3",
+    "/scratch/jfx/fsim-circt/generators/firechip/bridgeinterfaces/src/main/scala/DMI.scala": "916b707a9e8e837f8b058546a2bcf8fbe738fe77070f6d3a4ecc0f3ff639dda3",
+    "/scratch/jfx/fsim-circt/generators/firechip/goldengateimplementations/src/main/scala/DMIBridge.scala": "e991d7f5ca9f9d1ff945a0559010757d7d2a7afe1947f7917c0e05afe46b7646"
+  },
+  "audit": "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/zero-width-audit/verification.json",
+  "audit_sha256": "ef05fdf05580b39fa2b58eae087a9676350e4a9d50e8d0a8571e2ecb6e013984",
+  "wrapper": "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/zero-width-audit/DMIBridgeReference.scala",
+  "wrapper_sha256": "e17ed3da606868e2917773922bb54694227713e820cf3b50b84f3b0360345681",
+  "scope": "Original DMI source accepts zero-bit address; wrapper lower bound relaxed without altering any original widget source."
+}

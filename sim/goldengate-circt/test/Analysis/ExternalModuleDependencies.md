@@ -43,12 +43,27 @@ the physical blackbox, its state, clocks, resets and wiring unchanged.
 
 Baseline compilation and direct FAME model-graph rewriting also consult
 `KnownExternalModuleDependencies.h` when no explicit catalogue was supplied.
-Its CVA6 records cover the configured generic
-Chipyard/DMI and stock FireSim variants, whose executable/cacheable memory
-apertures differ. Each record still requires the exact preprocessed source
+Its CVA6 records cover the 256 MiB Chipyard/DMI and 4, 8 and 16 GiB FireSim
+memory apertures. Each built-in `parameter_variants` entry overrides a complete
+group of typed parameters together. The executable region spans the full
+aperture. The first cacheable region excludes 4,224 bytes at the start.
+Mixing the cacheable size from one aperture with the executable size from
+another leaves the module opaque. Explicit contract files must supply one
+complete signature per record. Each record still requires the exact preprocessed source
 SHA256, parameter values and types, and complete ordered port signature. A
 different source, unavailable/ambiguous source annotation or unlisted
 parameterization receives no contract and retains opaque-blackbox rejection.
+
+Run the aperture regression with a FireSimCVA6Config input directory containing
+`FireSim.fir`, `FireSim.anno.json` and the retained blackbox source.
+
+```sh
+python3 test/Analysis/CVA6MemoryRegionsTest.py /path/to/goldengate-circt /path/to/inputs
+```
+
+The regression uses the elaborated CVA6 interface in a small FAME model. It
+checks all three matched size pairs in emitted RTL and requires rejection of
+all six mixed pairs and each matched pair with changed source bytes.
 The vendor HLS GCD record binds both the top and flow-control helper files.
 Its original outputs retain combinational paths: `ap_idle` depends on
 `ap_start`, `ap_return` on `x`, and `ap_done`/`ap_ready` on `ap_start` and `y`.
@@ -123,7 +138,7 @@ ports alone never authorize a state cut.
 
 `ExternalModuleDependenciesTest.cpp` checks whole words and selected clock,
 reset and data bits, nested extracts, an explicit no-path constant output,
-serialization, unchanged hardware, fifteen atomic rejection cases, repeat
+serialization, unchanged hardware, sixteen atomic rejection cases, repeat
 rejection and stale installed signatures. The existing combinational dependency
 suite also runs without contracts, retaining opaque-blackbox rejection.
 

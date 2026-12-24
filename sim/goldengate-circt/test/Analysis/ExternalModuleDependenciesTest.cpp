@@ -93,7 +93,7 @@ int main(int argc,char **argv) {
           llvm::json::Object{{"port","zero"},{"ranges",llvm::json::Array{range(0,4,llvm::json::Array{})}}}}}}
     }}};
   unsigned negatives=0;
-  for(unsigned bad=0;bad<15;++bad) {
+  for(unsigned bad=0;bad<16;++bad) {
     auto value=base;auto &records=*value.getAsObject()->getArray("modules");auto &record=*records[0].getAsObject();auto &ranges=*(*record.getArray("outputs"))[0].getAsObject()->getArray("ranges");
     if(bad==0)(*ranges[1].getAsObject())["lo"]=0;
     if(bad==1)(*ranges[0].getAsObject())["width"]=0;
@@ -110,6 +110,9 @@ int main(int argc,char **argv) {
     if(bad==12)(*(*record.getArray("parameters"))[0].getAsObject())["firrtl_type"]="ui64";
     auto annotations=circuit->getAttr("rawAnnotations");
     if(bad==14)circuit->setAttr("rawAnnotations",b.getArrayAttr({b.getDictionaryAttr({b.getNamedAttr("class",b.getStringAttr("firrtl.transforms.BlackBoxPathAnno")),b.getNamedAttr("target",b.getStringAttr("Other.Opaque")),b.getNamedAttr("path",b.getStringAttr(source))})}));
+    if (bad == 15)
+      record["parameter_variants"] = llvm::json::Array{llvm::json::Array{
+          llvm::json::Object{{"name", "FLAG"}, {"value", "8"}, {"firrtl_type", "ui32"}}}};
     writeJSON(contractPath,value);if(bad==13)write(contractPath,"{malformed JSON");
     auto before=dump(root.get());auto oldHandles=handles(root.get());std::string error;
     require(failed(goldengate::installExternalDependencyContracts(circuit,contractPath,error))&&!error.empty(),"malformed external contract accepted");

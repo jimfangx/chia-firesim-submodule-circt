@@ -1,0 +1,234 @@
+{
+  "all_invocations_finished": true,
+  "inputs_unchanged": true,
+  "cases": [
+    {
+      "name": "addr1-none",
+      "widths": [
+        1
+      ],
+      "control_address_bits": 12,
+      "region": null,
+      "memory_offset": 0,
+      "command": [
+        "/scratch/jfx/fsim-circt/.conda-env/lib/jvm/bin/java",
+        "-Xmx2G",
+        "-cp",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/classes:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar",
+        "GenerateDMIBridgeReference",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/addr1-none",
+        "1",
+        "12",
+        "none",
+        "0"
+      ],
+      "returncode": 0,
+      "expected_upstream_rejection": false,
+      "passed": true,
+      "products": {
+        "DMIBridgeReference.v": "cdcf048da95adf3dcb03d47b8af53b4deac4735ae9880b8c11379573780161db",
+        "registers.tsv": "d0299a46510633575d9f6dd23b7cc32b7b70ab9c2c0199f21b6f4636978d571b",
+        "reference.const.h": "1f95e42354d9c46dd2739b5e63555cdadfde6fba62703a840df1f64805655a02",
+        "DMIBridgeReference.fir": "1c264e0d3f3686a2f0e8e37fe3713822763887114c548467b358825e91d691c9",
+        "DMIBridgeReference.anno.json": "3a14cd5640cbdd853f89164f01e9c990d1914168b6225d82e67a8e4aa5244803"
+      },
+      "compressed_file": "addr1-none.v.gz",
+      "compressed_sha256": "61f307b21470d70b17b4e672cd969ff5b5455b4e155c0f92cefce70151bb48c9"
+    },
+    {
+      "name": "addr7-library-memory",
+      "widths": [
+        7
+      ],
+      "control_address_bits": 25,
+      "region": "MainMemory_0",
+      "memory_offset": -2147483648,
+      "command": [
+        "/scratch/jfx/fsim-circt/.conda-env/lib/jvm/bin/java",
+        "-Xmx2G",
+        "-cp",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/classes:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar",
+        "GenerateDMIBridgeReference",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/addr7-library-memory",
+        "7",
+        "25",
+        "MainMemory_0",
+        "-2147483648"
+      ],
+      "returncode": 0,
+      "expected_upstream_rejection": false,
+      "passed": true,
+      "products": {
+        "DMIBridgeReference.v": "8249fd92ac54f4192931bdf291cba7b4ce76a19bb114b8ee5fe82609bab65c1f",
+        "registers.tsv": "4a0b64b63e9780e99fd8b5e4bee3b22cc518883068281b0e274fbdca05a3b36f",
+        "reference.const.h": "9c7c92a4fde4996fdaa80514adeae8bf77a0d7c94f3db7d0b82e2c25d79a09a4",
+        "DMIBridgeReference.fir": "49f8bb16dc166c496ff35ad1fb94fdf228b93c4fd2ad27f7aae8d3e848750d93",
+        "DMIBridgeReference.anno.json": "224b431d24e9ccfb89fa80174f477950a7275ea6d324a4255fc4693bb48282b8"
+      },
+      "compressed_file": "addr7-library-memory.v.gz",
+      "compressed_sha256": "47cb9ffed633f85250a4f7f274b9a18332602b9ba9e99a20a7b59aeb42d5fead"
+    },
+    {
+      "name": "addr12-none",
+      "widths": [
+        12
+      ],
+      "control_address_bits": 32,
+      "region": null,
+      "memory_offset": 0,
+      "command": [
+        "/scratch/jfx/fsim-circt/.conda-env/lib/jvm/bin/java",
+        "-Xmx2G",
+        "-cp",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/classes:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar",
+        "GenerateDMIBridgeReference",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/addr12-none",
+        "12",
+        "32",
+        "none",
+        "0"
+      ],
+      "returncode": 0,
+      "expected_upstream_rejection": false,
+      "passed": true,
+      "products": {
+        "DMIBridgeReference.v": "41d2b838121a3e686a95c443c0a980c599688614505222c4f70d273ddc97d3ca",
+        "registers.tsv": "fe763197aa031a8ba67dacee6872013bcb0fd86c9bfa5a0e5bbfe1c6ae04ecfa",
+        "reference.const.h": "1f95e42354d9c46dd2739b5e63555cdadfde6fba62703a840df1f64805655a02",
+        "DMIBridgeReference.fir": "a681bb037cf11735b88484dbf48f1fa28f3db7d6d5c78cd19591e07c99eecf05",
+        "DMIBridgeReference.anno.json": "0c9871b9258180d6e58e4b83a79de2b515b5a570f39eb5621b1a8cf5e5329bb7"
+      },
+      "compressed_file": "addr12-none.v.gz",
+      "compressed_sha256": "fd55b82743d5cf1b0ed6b27c51e7500cea85b606cc444bb8e8201b5c41745258"
+    },
+    {
+      "name": "addr32-positive-offset",
+      "widths": [
+        32
+      ],
+      "control_address_bits": 32,
+      "region": "MainMemory_0",
+      "memory_offset": 4294967296,
+      "command": [
+        "/scratch/jfx/fsim-circt/.conda-env/lib/jvm/bin/java",
+        "-Xmx2G",
+        "-cp",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/classes:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar",
+        "GenerateDMIBridgeReference",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/addr32-positive-offset",
+        "32",
+        "32",
+        "MainMemory_0",
+        "4294967296"
+      ],
+      "returncode": 0,
+      "expected_upstream_rejection": false,
+      "passed": true,
+      "products": {
+        "DMIBridgeReference.v": "060219f72b5ecd002bd34908b16f7b86dffbadb920d931739bfe649b2376444d",
+        "registers.tsv": "8ae36f98fb757f05e47576b806bff75a607f2afdf929696b3029a17cc25601db",
+        "reference.const.h": "8ef8d2a34b13e3ff0a7c6c300401c9f1461b78b0d99e0c39f5ac36d60479909b",
+        "DMIBridgeReference.fir": "cf9992adb84e131102e2f7dfae65e69d2112b38afd92e4454e0367cc477e1928",
+        "DMIBridgeReference.anno.json": "cc73232ee5a87a3f97676a6274fe31dd514bc24fb5a2e7b9761a8e83258ddeea"
+      },
+      "compressed_file": "addr32-positive-offset.v.gz",
+      "compressed_sha256": "d9ebb05eacc8f4268cf3bfc7526fd01d8e910a2a007274c6409ff91568c8d07a"
+    },
+    {
+      "name": "mixed-four",
+      "widths": [
+        1,
+        7,
+        12,
+        32
+      ],
+      "control_address_bits": 25,
+      "region": "MainMemory_0",
+      "memory_offset": -2147483648,
+      "command": [
+        "/scratch/jfx/fsim-circt/.conda-env/lib/jvm/bin/java",
+        "-Xmx2G",
+        "-cp",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/classes:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar",
+        "GenerateDMIBridgeReference",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/mixed-four",
+        "1,7,12,32",
+        "25",
+        "MainMemory_0",
+        "-2147483648"
+      ],
+      "returncode": 0,
+      "expected_upstream_rejection": false,
+      "passed": true,
+      "products": {
+        "DMIBridgeReference.v": "db9dd8bb3836ae68c3cf83ca133bde0bcdfe8cf62ab61caae617bb2f55987af7",
+        "registers.tsv": "b3833e3cd948105474749e896c1a3cf6d8ec26a68bcd04486025a760e91c6820",
+        "reference.const.h": "559d09d118d913c459875619eec74b02e9759aa1bc02721c51a6d1f49698bf11",
+        "DMIBridgeReference.fir": "52cc7a00ed607c81ee2f0d546af383101816e9ee8e1aac22712fa01717694064",
+        "DMIBridgeReference.anno.json": "b009c7733d034a3fc5b13490b2f50068089f8c3d52228862148de32451e70392"
+      },
+      "compressed_file": "mixed-four.v.gz",
+      "compressed_sha256": "fb4f22aedc7f1abe29ece65a8f2a6f9b145837b422882ae403db3e6be30d4ad4"
+    },
+    {
+      "name": "two-none",
+      "widths": [
+        7,
+        7
+      ],
+      "control_address_bits": 12,
+      "region": null,
+      "memory_offset": 0,
+      "command": [
+        "/scratch/jfx/fsim-circt/.conda-env/lib/jvm/bin/java",
+        "-Xmx2G",
+        "-cp",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/classes:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar:/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar:/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar",
+        "GenerateDMIBridgeReference",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/dmi-bridge/reference/two-none",
+        "7,7",
+        "12",
+        "none",
+        "0"
+      ],
+      "returncode": 0,
+      "expected_upstream_rejection": false,
+      "passed": true,
+      "products": {
+        "DMIBridgeReference.v": "3efae5544a255391c01891124acae15485aff6591a43123c1b85973586f2e25a",
+        "registers.tsv": "b89cc7793acba3ce0556c0d01d5e576ba1813d36d2f2cb4648a3b660ce07988d",
+        "reference.const.h": "3728ba6eb123b52ee8004455e7a362d47b6c88ee583ea1c50ea38a4c389eb103",
+        "DMIBridgeReference.fir": "ec94621f6ced13868d4f0b0d42467f3eb6ad73db8d50fe08c4ee1753b180eaab",
+        "DMIBridgeReference.anno.json": "49efcd674a5114be8dec6f1196f905c0c86eb0a085610d233e710ec57b2a67ce"
+      },
+      "compressed_file": "two-none.v.gz",
+      "compressed_sha256": "a838936ac079a3d8f9c37e94a1416debabfd0e11ba4c59babdb4171c559cb35c"
+    },
+    {
+      "name": "addr0-none",
+      "passed": true,
+      "expected_upstream_rejection": false,
+      "widths": [
+        0
+      ],
+      "control_address_bits": 25,
+      "products": {
+        "DMIBridgeReference.v": "043aa26e59d64a272a22583645923aa17603b63557a80e652b1ef864c8d22180",
+        "registers.tsv": "f65377ae725d615b6344042bda5ab2b504214f2cace588735bcf1493f96e856d",
+        "reference.const.h": "1f95e42354d9c46dd2739b5e63555cdadfde6fba62703a840df1f64805655a02",
+        "DMIBridgeReference.fir": "00736d61aed49531bdbe00e69a13ab23af18c2178bdfddb92f4a34f55e99dc68",
+        "DMIBridgeReference.anno.json": "e8e80541ac0f2929eb94d5d2cbf77a6a94eb4185124de0b73c77ebc46dc67a64"
+      },
+      "compressed_file": "addr0-none.v.gz",
+      "compressed_sha256": "6d61594fe804427d6f34d380e3170d591604fe35a62dc25ae0d16b4543ec933b",
+      "source_audit": "ef05fdf05580b39fa2b58eae087a9676350e4a9d50e8d0a8571e2ecb6e013984"
+    }
+  ],
+  "upstream_rejection": {
+    "address_bits": 33,
+    "file": "addr33-rejection.log",
+    "sha256": "fa744d4ba8bca3b3dac523732f47940867a326f45abfb37c390811710629cc9d",
+    "reason": "Widget.genAndAttachReg requires width <= 32-bit control bus"
+  },
+  "scope": "Complete unchanged original DMI widgets and actual MCRFile; generation and schema proof only, native support is separate."
+}

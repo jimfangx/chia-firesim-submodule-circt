@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "original_source": "generators/rocket-chip/src/main/resources/vsrc/RoccBlackBox.v",
+  "source_sha256": "1af097895fd88442fb82447864af802e26e8962870c2d10005dbd5cd584ecda7",
+  "original_frontend_inline_source_matches": true,
+  "parameter_signature": "Original freechips.rocketchip.system.RoccExampleConfig, 64-bit Rocket, all13parameters and151groundports pinned by catalogue.",
+  "semantics": {
+    "constant_outputs": 8,
+    "positive_edge_state_outputs": 3,
+    "original_undriven_outputs": 40,
+    "combinational_input_paths": 0,
+    "undriven_outputs_not_assigned_values": true
+  },
+  "verification": {
+    "source_sensitivity_checks": 34557952,
+    "source_state_cycles": 4096,
+    "native_fame_target_cycles": 6000,
+    "native_fame_host_cycles": 67538,
+    "native_fame_compared_samples": 148544,
+    "native_physical_target_edges": 6000,
+    "bad_gate_mutation_rejected": true
+  },
+  "fixture_sha256": {
+    "RoccBlackBox.v": "1af097895fd88442fb82447864af802e26e8962870c2d10005dbd5cd584ecda7",
+    "RoccBlackBox.mlir": "7dfaf261bbb0b240dd1676655743fb22d78ed0e2cba544c49125307eb8547c4c"
+  },
+  "evidence": ".local/config-matrix/rocc-blackbox-dependencies",
+  "scope": "Source/signature-bound combinational dependency metadata only. Original RTL and physical state are retained. Unlisted sources and parameter signatures receive no contract."
+}

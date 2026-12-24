@@ -1,0 +1,542 @@
+[
+  {
+    "name": "transactionQueueDepth",
+    "offset": 0,
+    "properties": {
+      "width": 3,
+      "writeable": true,
+      "initial": "8"
+    }
+  },
+  {
+    "name": "schedulerWindowSize",
+    "offset": 4,
+    "properties": {
+      "width": 3,
+      "writeable": true,
+      "initial": "8"
+    }
+  },
+  {
+    "name": "rankPower_0_numACT",
+    "offset": 8,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_0_numCASW",
+    "offset": 12,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_0_numCASR",
+    "offset": 16,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_0_allPreCycles",
+    "offset": 20,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_1_numACT",
+    "offset": 24,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_1_numCASW",
+    "offset": 28,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_1_numCASR",
+    "offset": 32,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_1_allPreCycles",
+    "offset": 36,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_2_numACT",
+    "offset": 40,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_2_numCASW",
+    "offset": 44,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_2_numCASR",
+    "offset": 48,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_2_allPreCycles",
+    "offset": 52,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_3_numACT",
+    "offset": 56,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_3_numCASW",
+    "offset": 60,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_3_numCASR",
+    "offset": 64,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rankPower_3_allPreCycles",
+    "offset": 68,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "dramTimings_tWTR",
+    "offset": 72,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "8"
+    }
+  },
+  {
+    "name": "dramTimings_tWR",
+    "offset": 76,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "15"
+    }
+  },
+  {
+    "name": "dramTimings_tRTRS",
+    "offset": 80,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "2"
+    }
+  },
+  {
+    "name": "dramTimings_tRTP",
+    "offset": 84,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "8"
+    }
+  },
+  {
+    "name": "dramTimings_tRP",
+    "offset": 88,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "14"
+    }
+  },
+  {
+    "name": "dramTimings_tRRD",
+    "offset": 92,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "8"
+    }
+  },
+  {
+    "name": "dramTimings_tRFC",
+    "offset": 96,
+    "properties": {
+      "width": 10,
+      "writeable": true,
+      "initial": "160"
+    }
+  },
+  {
+    "name": "dramTimings_tRCD",
+    "offset": 100,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "14"
+    }
+  },
+  {
+    "name": "dramTimings_tRC",
+    "offset": 104,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "47"
+    }
+  },
+  {
+    "name": "dramTimings_tREFI",
+    "offset": 108,
+    "properties": {
+      "width": 14,
+      "writeable": true,
+      "initial": "7800"
+    }
+  },
+  {
+    "name": "dramTimings_tRAS",
+    "offset": 112,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "33"
+    }
+  },
+  {
+    "name": "dramTimings_tFAW",
+    "offset": 116,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "25"
+    }
+  },
+  {
+    "name": "dramTimings_tCCD",
+    "offset": 120,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "4"
+    }
+  },
+  {
+    "name": "dramTimings_tCWD",
+    "offset": 124,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "10"
+    }
+  },
+  {
+    "name": "dramTimings_tCMD",
+    "offset": 128,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "1"
+    }
+  },
+  {
+    "name": "dramTimings_tCAS",
+    "offset": 132,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "14"
+    }
+  },
+  {
+    "name": "dramTimings_tAL",
+    "offset": 136,
+    "properties": {
+      "width": 7,
+      "writeable": true,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "backendLatency",
+    "offset": 140,
+    "properties": {
+      "width": 12,
+      "writeable": true,
+      "initial": "2"
+    }
+  },
+  {
+    "name": "openPagePolicy",
+    "offset": 144,
+    "properties": {
+      "width": 1,
+      "writeable": true,
+      "initial": "1"
+    }
+  },
+  {
+    "name": "rowAddr_mask",
+    "offset": 148,
+    "properties": {
+      "width": 28,
+      "writeable": true,
+      "initial": "262143"
+    }
+  },
+  {
+    "name": "rowAddr_offset",
+    "offset": 152,
+    "properties": {
+      "width": 32,
+      "writeable": true,
+      "initial": "18"
+    }
+  },
+  {
+    "name": "rankAddr_mask",
+    "offset": 156,
+    "properties": {
+      "width": 2,
+      "writeable": true,
+      "initial": "3"
+    }
+  },
+  {
+    "name": "rankAddr_offset",
+    "offset": 160,
+    "properties": {
+      "width": 32,
+      "writeable": true,
+      "initial": "16"
+    }
+  },
+  {
+    "name": "bankAddr_mask",
+    "offset": 164,
+    "properties": {
+      "width": 3,
+      "writeable": true,
+      "initial": "7"
+    }
+  },
+  {
+    "name": "bankAddr_offset",
+    "offset": 168,
+    "properties": {
+      "width": 32,
+      "writeable": true,
+      "initial": "13"
+    }
+  },
+  {
+    "name": "writeOutstandingHistogram_0",
+    "offset": 172,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "writeOutstandingHistogram_1",
+    "offset": 176,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "writeOutstandingHistogram_2",
+    "offset": 180,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "writeOutstandingHistogram_3",
+    "offset": 184,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "writeOutstandingHistogram_4",
+    "offset": 188,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "readOutstandingHistogram_0",
+    "offset": 192,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "readOutstandingHistogram_1",
+    "offset": 196,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "readOutstandingHistogram_2",
+    "offset": 200,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "readOutstandingHistogram_3",
+    "offset": 204,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "readOutstandingHistogram_4",
+    "offset": 208,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "totalWriteBeats",
+    "offset": 212,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "totalReadBeats",
+    "offset": 216,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "totalWrites",
+    "offset": 220,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "totalReads",
+    "offset": 224,
+    "properties": {
+      "width": 32,
+      "writeable": false,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "relaxFunctionalModel",
+    "offset": 228,
+    "properties": {
+      "width": 1,
+      "writeable": true,
+      "initial": "0"
+    }
+  },
+  {
+    "name": "rrespError",
+    "offset": 232,
+    "properties": {
+      "width": 2,
+      "writeable": false,
+      "initial": 0
+    }
+  },
+  {
+    "name": "brespError",
+    "offset": 236,
+    "properties": {
+      "width": 2,
+      "writeable": false,
+      "initial": 0
+    }
+  }
+]

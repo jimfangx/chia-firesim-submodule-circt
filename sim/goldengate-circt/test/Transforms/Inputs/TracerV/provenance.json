@@ -1,0 +1,194 @@
+{
+  "source_files": {
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Widget.scala": "bcab9a853a0ceff1ecae0286cf0d008d6ecd5ede3e44c7e841b0d3f31998d40e",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Lib.scala": "1dd150874a1c3498041f20c5763ad9423d0f4c20063732ac1ef2081f658dc541",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/Bridge.scala": "2edbe587e74fc1a7a3005913e61075f4192f81bd9bce7d5422bb04558923b3f3",
+    "sims/firesim/sim/midas/src/main/scala/midas/widgets/UsesBridgeStreams.scala": "8a127cb4c3b90f5523e803eaedfd50575dd0a121f1bf59dc90c4b06353e204c2",
+    "sims/firesim/sim/firesim-lib/src/main/scala/bridgeutils/HostPort.scala": "09ed82ffe4bef216b2689b55e06fd591ee5dde3bf9e976401922fa33415802db",
+    "generators/firechip/bridgeinterfaces/src/main/scala/TileTraceIO.scala": "55bcdad24170f69c82eb8a9646100061cb5b841efe4bc371f6df22af3d47df6b",
+    "generators/firechip/bridgeinterfaces/src/main/scala/TracerV.scala": "b0056ff6df3e35cb766d24118f855019de4ebf1e796cf368cce2b2525d9fa360",
+    "generators/firechip/goldengateimplementations/src/main/scala/TracerVBridge.scala": "1f902737acfa9ed1129c589744742ff3e87288fcc0eebccef8cb5e17f0c4a154",
+    "automation/config_matrix/reference/TracerVReference.scala": "68536caec332e202842af0d8a801f85876f42c6e120cd96028f806ee92d0cf01"
+  },
+  "fixtures": {
+    "tracer-2-32-32-32-32-0.sv": "886b284b0fa5dab16e5291f3c0bdddb125efa6b00983062b3ce8f52ad88e39b0",
+    "tracer-1-34-32-64-34-0.sv": "9189f0ad35eb4fa064a9cfb9caf3ad54e22f7bbb764c4ae9360ab8e4e2e5f011",
+    "tracer-1-40-32-64-40-0.sv": "909ea3e00e4865d9ac98458ed822f141608d82df77dd1b9e80e74307690bdd89",
+    "tracer-7-63-16-64-63-64.sv": "02076009a2d8d442bd3a5c5dc3149b28952ffe1c6c80dd39315b56151f1fcaf2",
+    "tracer-8-32-32-32-32-0.sv": "097d5a000f2356699df85c779055fd36e3e4f48a9575d591e0cdbb59799d596c",
+    "tracer-14-40-32-64-40-0.sv": "e7eebc0b4c33832b8ddcca25339a2221f1c7ae9e61c4b54d45dc4224a080aa6b",
+    "tracer-15-63-32-64-63-64.sv": "05b6c9cb5625366a83d977787a4479041da665c8c40978b20d29bd6656ac93b9",
+    "tracer-22-34-32-64-34-0.sv": "b9830ca81a43d7f586e14ecef0afc7cef55f3a3c5b0e7670bc857120a8964412",
+    "tracer-3-16-64-32-16-64.sv": "7c401de55c16d6a5bfbe5524ee618ef87dd4d3401e87d8fba854f711838496d6",
+    "tracer-3-40-32-64-40-64.sv": "47483a5ec0b0af5b640c469db58c71eecd4670b8b739400a9ae8316d0319176a"
+  },
+  "cases": [
+    {
+      "file": "tracer-2-32-32-32-32-0.sv",
+      "parameters": [
+        2,
+        32,
+        32,
+        32,
+        32,
+        0
+      ]
+    },
+    {
+      "file": "tracer-1-34-32-64-34-0.sv",
+      "parameters": [
+        1,
+        34,
+        32,
+        64,
+        34,
+        0
+      ]
+    },
+    {
+      "file": "tracer-1-40-32-64-40-0.sv",
+      "parameters": [
+        1,
+        40,
+        32,
+        64,
+        40,
+        0
+      ]
+    },
+    {
+      "file": "tracer-7-63-16-64-63-64.sv",
+      "parameters": [
+        7,
+        63,
+        16,
+        64,
+        63,
+        64
+      ]
+    },
+    {
+      "file": "tracer-8-32-32-32-32-0.sv",
+      "parameters": [
+        8,
+        32,
+        32,
+        32,
+        32,
+        0
+      ]
+    },
+    {
+      "file": "tracer-14-40-32-64-40-0.sv",
+      "parameters": [
+        14,
+        40,
+        32,
+        64,
+        40,
+        0
+      ]
+    },
+    {
+      "file": "tracer-15-63-32-64-63-64.sv",
+      "parameters": [
+        15,
+        63,
+        32,
+        64,
+        63,
+        64
+      ]
+    },
+    {
+      "file": "tracer-22-34-32-64-34-0.sv",
+      "parameters": [
+        22,
+        34,
+        32,
+        64,
+        34,
+        0
+      ]
+    },
+    {
+      "file": "tracer-3-16-64-32-16-64.sv",
+      "parameters": [
+        3,
+        16,
+        64,
+        32,
+        16,
+        64
+      ]
+    },
+    {
+      "file": "tracer-3-40-32-64-40-64.sv",
+      "parameters": [
+        3,
+        40,
+        32,
+        64,
+        40,
+        64
+      ]
+    }
+  ],
+  "note": "Current-source bridge/interfaces, Widget, MCR, Bridge, stream mixins and HostPort rebuilt with Scala2.13.10/Chisel3.6.1. Multi-arm trace-disabled capture now permits token progress. All single-arm fixtures remain byte-identical to d90. Test-only oracles; no production Scala fallback.",
+  "dependency_jars": {
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/target/scala-2.13/midas_2.13-1.0-SNAPSHOT.jar": "374658c2bff409d9d9735e995c97e251a3eb4693ac3ff44d8d514722f711f394",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/target/scala-2.13/rocketchip_2.13-1.0.jar": "4ca14302e1830b58ba04b29654160df4dc407b91a81feacaa1d2fa0ec83ca5f4",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/berkeley-hardfloat/hardfloat/target/scala-2.13/hardfloat_2.13-1.0.jar": "b127ba83ed22afff5db3618a91d109de11b9a5500f14b536920d7d0ae5355251",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/rocket-chip/macros/target/scala-2.13/rocketmacros_2.13-1.0.jar": "2f176ac74826f1f035030a3386ecccf31d059a97dcf4415a9927390b3ff90eec",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/diplomacy/diplomacy/target/scala-2.13/diplomacy_2.13-1.0.jar": "10bcfa990c0883f29161623302a8c696591e62c3957a14fc43c1a88e50ae7d5d",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/cde/target/scala-2.13/cde_2.13-1.0.jar": "9025891da37ce8217a9968e187727714a34911ad5da70b31aeebb06a59b5ad02",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/midas/targetutils/target/scala-2.13/midas-targetutils_2.13-1.0-SNAPSHOT.jar": "243e686e9ea1936f6e47d929b982770f6d9a917e4523edc38e7d62ddf9aa0186",
+    "/scratch/jfx/fsim-circt/sims/firesim/sim/firesim-lib/target/scala-2.13/firesimlib_2.13-1.0.jar": "cc27de538a1dd2e4c8c222ebec2ed9015fe8d103ea235424ef3954ba3c2e0188",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar": "e6ca607c3fce03e8fa38af3374ce1f8bb098e316e8bf6f6d27331360feddb1c1",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native_2.13/4.0.6/json4s-native_2.13-4.0.6.jar": "f7089df299f43c6f76cfa2876d3a9cf9fd4d983e952f6ecfe11ed4b5f129e0c6",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar": "62bd7a7198193c5373a992c122990279e413af3307162472a5d3cbb8ecadb35e",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3_2.13/3.6.1/chisel3_2.13-3.6.1.jar": "78e7555f009446a090be0c96da79c869c1b5b6b0c28ad9c21d4331876a2aba80",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/sourcecode_2.13/0.3.1/sourcecode_2.13-0.3.1.jar": "0e663be9a6c81e9515bdd07c04831397e38ea648a211e85ad005300fe840a03d",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar": "d919d904486c037f8d193412da0c92e22a9fa24230b9d67a57855c5c31c7e94e",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/apache/commons/commons-text/1.10.0/commons-text-1.10.0.jar": "770cd903fa7b604d1f7ef7ba17f84108667294b2b478be8ed1af3bffb4ae0018",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/mainargs_2.13/0.5.0/mainargs_2.13-0.5.0.jar": "3996a85d1aca908d5779e7df669de67509e4f743b92a7e7edb7a401adfe00d6d",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson_2.13/4.0.5/json4s-jackson_2.13-4.0.5.jar": "e1cdd6101b1c46347ada36cc0432e93799f1d47c679dc4f382b7c1e26e29ebd3",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-graph/graph-core_2.13/1.13.5/graph-core_2.13-1.13.5.jar": "5e6142ce2755730b406ae0ff60e00ce9171ec7834cfc760d75d599cd2b0eeb28",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-core_2.13/4.0.6/json4s-core_2.13-4.0.6.jar": "7f7a6b7802a05d75a7612d0f5c54832bd473a7c60118192713f45d80d1d51e71",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-native-core_2.13/4.0.6/json4s-native-core_2.13-4.0.6.jar": "e51e542f5c5ef25495918dfe15bfebb417cee6a56f13b188e8088f2d50df1c65",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/firrtl_2.13/1.6.0/firrtl_2.13-1.6.0.jar": "825dd9ac4a53083a9cfaa3e5f33cb96b51c9a1112762fcaecabc67b718236ec4",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle_2.13/2.0.0/upickle_2.13-2.0.0.jar": "e372ec234360a794eca87124a52a7bfbea4c13556ba3c5eada5243733b6bb77f",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/os-lib_2.13/0.8.1/os-lib_2.13-0.8.1.jar": "5036c31a889a702a107f30124efb5fd8ca462818723db001e96494c4360ff96f",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-collection-compat_2.13/2.8.1/scala-collection-compat_2.13-2.8.1.jar": "9b8cc6028dab5813fe751950382499d655fe8777e2c4b07368eaa9d1116e049c",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-jackson-core_2.13/4.0.5/json4s-jackson-core_2.13-4.0.5.jar": "6138ef6fa90d1ecdd706651ba47c49fa7b9bdf04243fb183476b6b57b384baab",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-ast_2.13/4.0.6/json4s-ast_2.13-4.0.6.jar": "c9fa3c4799615ebf299f616e4817efd16dcff341e1ee04e51e741d8add68bb43",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/json4s/json4s-scalap_2.13/4.0.6/json4s-scalap_2.13-4.0.6.jar": "4ff2f359e2a6595d7b709ca1de43ed6da8c2cf67fe8b78f334e10f27c21c4361",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/thoughtworks/paranamer/paranamer/2.8/paranamer-2.8.jar": "688cb118a6021d819138e855208c956031688be4b47a24bb615becc63acedf07",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/antlr/antlr4-runtime/4.9.3/antlr4-runtime-4.9.3.jar": "131a6594969bc4f321d652ea2a33bc0e378ca312685ef87791b2c60b29d01ea5",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/google/protobuf/protobuf-java/3.18.3/protobuf-java-3.18.3.jar": "2bd7d0ebda1c5cf3f9d51d1cbb6435249585c83206c3ecee61b65d11970389b1",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/scopt/scopt_2.13/3.7.1/scopt_2.13-3.7.1.jar": "6592cd15368f6e26d1d73f81ed5bc93cf0dea713b8b2936a8f2f0edd3b392820",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/net/jcazevedo/moultingyaml_2.13/0.4.2/moultingyaml_2.13-0.4.2.jar": "a304da2389f760f1a36513d8b10ba546d50243cf0b94415ea2a76906114d7197",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/io/github/alexarchambault/data-class_2.13/0.2.5/data-class_2.13-0.2.5.jar": "debdf4eca3430173c5af8300276e194437b2c6c6608aca3a285fd3d98be54ce7",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/modules/scala-parallel-collections_2.13/1.0.4/scala-parallel-collections_2.13-1.0.4.jar": "68f266c4fa37cb20a76e905ad940e241190ce288b7e4a9877f1dd1261cd1a9a7",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/ujson_2.13/2.0.0/ujson_2.13-2.0.0.jar": "21fa44570919e40d1d2c2e4bd81fada751c41cd0454fb56ba94db9c6a8e9b775",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upack_2.13/2.0.0/upack_2.13-2.0.0.jar": "156fb9e2f67ca9bfb9c01b1480e85a45fe69f62f279222e09c8e77c67c1127eb",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-implicits_2.13/2.0.0/upickle-implicits_2.13-2.0.0.jar": "9bc804610cab6b1c1b82404200548782e283a305e93adaa9bf73dcd49708e390",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/geny_2.13/0.7.1/geny_2.13-0.7.1.jar": "fc01dab696f7b84ba5ac28bbf2e60d8bcbd9ab96717e50fdbeb4e8acf3452a56",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.12.6.1/jackson-databind-2.12.6.1.jar": "eb60e494ba8c23e653da4db8e29af0342927fc7e1c60501bf99e93145738c696",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/github/nscala-time/nscala-time_2.13/2.22.0/nscala-time_2.13-2.22.0.jar": "7fcdf69482982f0dd3f48b7dac27f091e3f1e3cb80eae4c7ac73890d51095c9c",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/yaml/snakeyaml/1.26/snakeyaml-1.26.jar": "d87d607e500885356c03c1cae61e8c2e05d697df8787d5aba13484c2eb76a844",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/lihaoyi/upickle-core_2.13/2.0.0/upickle-core_2.13-2.0.0.jar": "be2180a140bfb0bf54b661f600042dc8b6986f704ba86d0f76e12010c0d8f108",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.12.6/jackson-annotations-2.12.6.jar": "ddf46e401a7d9ea3b481c263fa192285d13c50982a5882b22f806639b9645ee4",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.12.6/jackson-core-2.12.6.jar": "0026cff293bdba389fbbbc67a20fdd5f73e091554ab46671efa654c25c807ee6",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/joda-time/joda-time/2.10.1/joda-time-2.10.1.jar": "d269671656767e05a58dd634cbafc36ed70d417220b058d11c0d88dfd281616d",
+    "/home/ubuntu/.cache/coursier/v1/https/repo1.maven.org/maven2/org/joda/joda-convert/2.2.0/joda-convert-2.2.0.jar": "6d9c8050943dce3e6e6cfb028a7cbd5fd46555c7edf89bf0d829061ff5d2ade6"
+  },
+  "tools": {
+    "/scratch/jfx/fsim-circt/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-compiler/2.13.10/scala-compiler-2.13.10.jar": "2cd4a964ea48e78c91a2a7b19c4fc67a9868728ace5ee966b1d498270b3c3aa7",
+    "/scratch/jfx/fsim-circt/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-library/2.13.10/scala-library-2.13.10.jar": "e6ca607c3fce03e8fa38af3374ce1f8bb098e316e8bf6f6d27331360feddb1c1",
+    "/scratch/jfx/fsim-circt/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scala-lang/scala-reflect/2.13.10/scala-reflect-2.13.10.jar": "62bd7a7198193c5373a992c122990279e413af3307162472a5d3cbb8ecadb35e",
+    "/scratch/jfx/fsim-circt/.cache/coursier/v1/https/repo1.maven.org/maven2/edu/berkeley/cs/chisel3-plugin_2.13.10/3.6.1/chisel3-plugin_2.13.10-3.6.1.jar": "8b024c1ddc6ad1860f9afe32f5efa6509107b73bea52b665df3fe91f9de9158e",
+    "/scratch/jfx/fsim-circt/.conda-env/riscv-tools/bin/firtool": "cd4a5be2461207f2d1261f8cfba7ddb8c74648ddc3f2bf64a4a1a23abe11726a"
+  },
+  "generator_main": "GenerateTracerVReference OUTPUT.fir RETIRE PC INSN CAUSE TVAL WDATA"
+}

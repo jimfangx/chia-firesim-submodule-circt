@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "scope": "Original-target typed header projections. Control wrapper bodies, register/catalog metadata, MCRFile and live instance paths are retained. Engine/register-bank interfaces retain their original types and constructors; their datapath bodies and unrelated module bodies are omitted. Every projected fixture verifies and emits exactly the same header as the complete original snapshot. This validates the software header contract, not functional RTL behavior or a complete simulator. External RTL paths in retained annotations are historical and are not read.",
+  "fixtures": [
+    {
+      "label": "chiplets",
+      "original_target": "chipyard.MultiSimMultiLinkSymmetricChipletRocketConfig",
+      "models": 2,
+      "file": "chiplets.mlir.gz",
+      "sha256": "c612165690249e2aacd6cdc88893fa84fd53dc916cd7b5f1870c3f898cd024ff",
+      "uncompressed_sha256": "7ce5c4882bc4544de84947baaf0ce28f43a6d8cbda4873fa1694ae0cfa66af9c",
+      "constructors": "chiplets.anno.json",
+      "constructors_sha256": "15da7e7d6315a6ce38947408239d046d5a4058f35cf68cea506cb12943a2c8c9",
+      "original_snapshot": "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-xbar/validated/progress/chipyard.MultiSimMultiLinkSymmetricChipletRocketConfig-u250-default/candidate/post-fame-fpga-top.mlir",
+      "original_source_annotations_sha256": "45569bf39ecaebb1099f33c3ed42aa4fa728b0eddf2103e4b53de4d0e481e77d",
+      "original_compile_receipt_sha256": "c02ff9e9adafa2f4d6fb258a3ce45f3c6f86a54c67154a24215704245ab128fc",
+      "snapshot_producer_compiler_sha256": "40563bf6fa6b8099fac9ad1ee53c44446587bc93d2188f62d56e61c2867d5f9e",
+      "original_snapshot_sha256": "55a6e6845366ecd08519ba12270887f523cbf9d24d1e192152165664b20629b5",
+      "projection_command": [
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/native-test-44d88310e5faef4186fa8eceaf6a6496cb7c00fe70c25824815851f404aae3a4",
+        "--project-fixture",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-xbar/validated/progress/chipyard.MultiSimMultiLinkSymmetricChipletRocketConfig-u250-default/candidate/post-fame-fpga-top.mlir",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/projected-fixtures/chiplets/input.mlir"
+      ],
+      "validation_command": [
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/native-test-44d88310e5faef4186fa8eceaf6a6496cb7c00fe70c25824815851f404aae3a4",
+        "--multi",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/projected-fixtures/chiplets/input.mlir",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/projected-fixtures/chiplets/fased.const.h"
+      ],
+      "expected_header_sha256": "24173a6884e776bb527a9ab50c5455b5889aebc990ea89fe00ef9a17b1922112",
+      "projection_tool_sha256": "44d88310e5faef4186fa8eceaf6a6496cb7c00fe70c25824815851f404aae3a4"
+    },
+    {
+      "label": "mempress",
+      "original_target": "chipyard.MempressRocketConfig",
+      "models": 4,
+      "file": "mempress.mlir.gz",
+      "sha256": "55ba3b13a4399125b0facb3e1c8d306233b77b1ad17cb87968ab4240b98eac33",
+      "uncompressed_sha256": "6e5fd8379d6a302d51191a96f56eb0a5036edd7c3f381f7c2b510ce18064bbd9",
+      "constructors": "mempress.anno.json",
+      "constructors_sha256": "13bb8519624eccc0a3d8c00dfe3b819591691076764becc163d975d806daf840",
+      "original_snapshot": "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-xbar/validated/progress/chipyard.MempressRocketConfig-u250-default/candidate/post-fame-fpga-top.mlir",
+      "original_source_annotations_sha256": "0fb9d343365be06604b453dc32fdef121cc93c064fa5a888dddd962c43d63143",
+      "original_compile_receipt_sha256": "bd33c520032363170cf9bc19097dcc17ec15fd001041040f6e6d927820c6f4e1",
+      "snapshot_producer_compiler_sha256": "40563bf6fa6b8099fac9ad1ee53c44446587bc93d2188f62d56e61c2867d5f9e",
+      "original_snapshot_sha256": "59edb0af91fa7e91c16d44f4a788a86eef13acb5e9b8a85c163fdf59467f4632",
+      "projection_command": [
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/native-test-44d88310e5faef4186fa8eceaf6a6496cb7c00fe70c25824815851f404aae3a4",
+        "--project-fixture",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-xbar/validated/progress/chipyard.MempressRocketConfig-u250-default/candidate/post-fame-fpga-top.mlir",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/projected-fixtures/mempress/input.mlir"
+      ],
+      "validation_command": [
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/native-test-44d88310e5faef4186fa8eceaf6a6496cb7c00fe70c25824815851f404aae3a4",
+        "--multi",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/projected-fixtures/mempress/input.mlir",
+        "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-headers/projected-fixtures/mempress/fased.const.h"
+      ],
+      "expected_header_sha256": "69e6b68c40b2d93f141145e92c1fe7779f349c63372eeb145232647d384ed3db",
+      "projection_tool_sha256": "44d88310e5faef4186fa8eceaf6a6496cb7c00fe70c25824815851f404aae3a4"
+    }
+  ]
+}

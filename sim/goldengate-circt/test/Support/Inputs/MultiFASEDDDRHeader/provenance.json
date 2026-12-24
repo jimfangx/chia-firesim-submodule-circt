@@ -1,0 +1,70 @@
+{
+  "generated_utc": "2026-11-19T15:06:27.280146+00:00",
+  "fixtures": [
+    {
+      "label": "quad-fcfs",
+      "file": "quad-fcfs.mlir.gz",
+      "sha256": "c7f5489f10f29199e55f3dc9d1f3b9e1508f101d60636a0df7d819f46fb6e119",
+      "uncompressed_sha256": "bfa8ad76f28d85135a3ae98b02baa753797ae7abd4df62d02fa5a1ed1509e880",
+      "constructors": "quad-fcfs.anno.json",
+      "constructors_sha256": "86f627a3749945a9815a5cd52e2e833c9be835f9720f363952ce6fe3b3938e53",
+      "models": 4,
+      "register_schema": "quad-fcfs.registers.json",
+      "register_schema_sha256": "3492f7270337ca203a4038c318382dff9b9679cc3dad20d2ef57618d6dae6168",
+      "expected_header_sha256": "f705484a46042108f5867939b175ffe13d906459eff29558733f528ae3cdc241",
+      "source_receipt": "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/validated/progress/chipyard.QuadChannelRocketConfig-corigin-FCFS16GBQuadRank/result.json",
+      "source_receipt_sha256": "25dee7d30957a870064875ea1d8ac59039d44bb8ab9ceb1f921c793c053875c2",
+      "source_snapshot_sha256": "e0fde9bdd668714280d5cb2508e3f5acd164f0d56d333d5b0d0ae8595c0d4f0e",
+      "source_constructor_file_sha256": "fbcc5959d17a88850a8ef86b11fbe971432dd2f68de9536c614e5c04d931220e",
+      "source_register_schema_sha256": "3492f7270337ca203a4038c318382dff9b9679cc3dad20d2ef57618d6dae6168",
+      "projection_commands": [
+        [
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-test-f1f8751c535de8f9969511ad415ebc26afdb36471aa09b4a9e165308e9d94441",
+          "--project-fixture",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/validated/progress/chipyard.QuadChannelRocketConfig-corigin-FCFS16GBQuadRank/candidate/post-fame-fpga-top.mlir",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-fixtures/quad-fcfs/projected.mlir"
+        ],
+        [
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-test-f1f8751c535de8f9969511ad415ebc26afdb36471aa09b4a9e165308e9d94441",
+          "--multi",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-fixtures/quad-fcfs/projected.mlir",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-fixtures/quad-fcfs/fased.const.h"
+        ]
+      ],
+      "header_test_sha256": "f1f8751c535de8f9969511ad415ebc26afdb36471aa09b4a9e165308e9d94441"
+    },
+    {
+      "label": "chiplet-frfcfs-llc",
+      "file": "chiplet-frfcfs-llc.mlir.gz",
+      "sha256": "093f027771688a27e1908e55ea28b1b91fe2a8276c28abd6d4e21116de4f0535",
+      "uncompressed_sha256": "0f37cbd2e6e8c32fb2c51a05bf667e38b12f9327670e4a84f0cbe46e7763d9a7",
+      "constructors": "chiplet-frfcfs-llc.anno.json",
+      "constructors_sha256": "15da7e7d6315a6ce38947408239d046d5a4058f35cf68cea506cb12943a2c8c9",
+      "models": 2,
+      "register_schema": "chiplet-frfcfs-llc.registers.json",
+      "register_schema_sha256": "02a0459dd51e719daedbe603307e9fca827d882a786365881c85d4d51b9a48c0",
+      "expected_header_sha256": "09161d784137a09234d9379719cce1d01ac6ef43affc30f4d39bc675befba449",
+      "source_receipt": "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/validated/progress/chipyard.MultiSimSymmetricChipletRocketConfig-f2-FRFCFS64GBQuadRankLLC4MB/result.json",
+      "source_receipt_sha256": "78ede24cec0f55953eace38dadd467f72dcecd2a7fb19da1461e32a87a37cc6c",
+      "source_snapshot_sha256": "007b00f032ba6c6f85968b1dd5196a20ee42c190ffd042939a1c13223a2361ce",
+      "source_constructor_file_sha256": "4765db55d594cb0bfe296962c12ee7ea709c729d598cff9497217ba7a92d3eb8",
+      "source_register_schema_sha256": "02a0459dd51e719daedbe603307e9fca827d882a786365881c85d4d51b9a48c0",
+      "projection_commands": [
+        [
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-test-f1f8751c535de8f9969511ad415ebc26afdb36471aa09b4a9e165308e9d94441",
+          "--project-fixture",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/validated/progress/chipyard.MultiSimSymmetricChipletRocketConfig-f2-FRFCFS64GBQuadRankLLC4MB/candidate/post-fame-fpga-top.mlir",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-fixtures/chiplet-frfcfs-llc/projected.mlir"
+        ],
+        [
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-test-f1f8751c535de8f9969511ad415ebc26afdb36471aa09b4a9e165308e9d94441",
+          "--multi",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-fixtures/chiplet-frfcfs-llc/projected.mlir",
+          "/scratch/jfx/fsim-circt/.local/config-matrix/multi-fased-ddr-mmio/header-fixtures/chiplet-frfcfs-llc/fased.const.h"
+        ]
+      ],
+      "header_test_sha256": "f1f8751c535de8f9969511ad415ebc26afdb36471aa09b4a9e165308e9d94441"
+    }
+  ],
+  "scope": "Two original-target typed DDR header interface projections. Preserve all checked control hierarchy, per-model identities, registries, clock/reset and constructor metadata. Uninspected datapath bodies are removed. Projected header output is byte identical to the verified full original snapshot; constructor annotation fixtures retain exact original FASED rows in source order. Original Scala register schemas are retained without alteration. No datapath simulation is claimed by these fixtures."
+}
