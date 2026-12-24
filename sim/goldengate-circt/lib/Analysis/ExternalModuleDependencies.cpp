@@ -8,6 +8,7 @@
 #include "llvm/Support/SHA256.h"
 #include <map>
 #include <set>
+#include <vector>
 using namespace mlir;
 using namespace circt::firrtl;
 
@@ -82,17 +83,44 @@ LogicalResult install(CircuitOp circuit, llvm::StringRef contents,
       if (sourceFileSetDigest(expectedFiles) != *digest)
         return reject("external dependency source_files aggregate SHA256 differs");
     }
-    std::map<std::string, std::pair<std::string, std::string>> expectedParameters;
-    for (auto &entry : *parameters) {
-      auto *parameter = entry.getAsObject();
-      auto key = parameter ? parameter->getString("name") : std::nullopt;
-      auto initial = parameter ? parameter->getString("value") : std::nullopt;
-      auto type = parameter ? parameter->getString("firrtl_type") : std::nullopt;
-      if (!key || key->empty() || !initial || initial->empty() || !type ||
-          type->empty() ||
-          !expectedParameters.emplace(key->str(),
-              std::make_pair(initial->str(), type->str())).second)
-        return reject("external dependency parameter signature is malformed");
+    using Signature = std::map<std::string, std::pair<std::string, std::string>>;
+    auto readSignature = [](llvm::json::Array &entries, Signature &result) {
+      for (auto &entry : entries) {
+        auto *parameter = entry.getAsObject();
+        auto key = parameter ? parameter->getString("name") : std::nullopt;
+        auto initial = parameter ? parameter->getString("value") : std::nullopt;
+        auto type = parameter ? parameter->getString("firrtl_type") : std::nullopt;
+        if (!key || key->empty() || !initial || initial->empty() || !type ||
+            type->empty() || !result.emplace(key->str(),
+                std::make_pair(initial->str(), type->str())).second)
+          return false;
+      }
+      return true;
+    };
+    std::vector<Signature> signatures(1);
+    if (!readSignature(*parameters, signatures.front()))
+      return reject("external dependency parameter signature is malformed");
+    // Only the built-in catalogue may share a verified path table between
+    // signatures. Keep each set of overrides together, e.g. CVA6's cacheable
+    // and executable regions must describe the same memory aperture.
+    if (auto *variants = record->get("parameter_variants")) {
+      auto *sets = variants->getAsArray();
+      if (!knownOnly || !sets || sets->empty())
+        return reject("parameter variants require a built-in dependency record");
+      for (auto &set : *sets) {
+        Signature overrides;
+        auto *entries = set.getAsArray();
+        if (!entries || entries->empty() || !readSignature(*entries, overrides))
+          return reject("invalid external dependency parameter variant");
+        auto variant = signatures.front();
+        for (auto &[key, replacement] : overrides) {
+          auto it = variant.find(key);
+          if (it == variant.end())
+            return reject("unknown external dependency variant parameter");
+          it->second = replacement;
+        }
+        signatures.push_back(std::move(variant));
+      }
     }
     SmallVector<Attribute> paths;
     for (auto &entry : *outputs) {
@@ -126,7 +154,7 @@ LogicalResult install(CircuitOp circuit, llvm::StringRef contents,
     bool found = false;
     for (auto external : circuit.getOps<FExtModuleOp>()) {
       if (external.getDefname().value_or(external.getName()) != *name || external.getNumPorts() != ports->size() ||
-          external.getParameters().size() != expectedParameters.size()) continue;
+          external.getParameters().size() != signatures.front().size()) continue;
       bool signatureMatches = true;
       for (auto [i, port] : llvm::enumerate(external.getPorts())) {
         auto *expected = (*ports)[i].getAsObject();
@@ -146,6 +174,7 @@ LogicalResult install(CircuitOp circuit, llvm::StringRef contents,
             type && !typeName.empty() && *type == typeName && width && *width > 0 &&
             actualWidth && *actualWidth == uint64_t(*width);
       }
+      Signature actual;
       for (auto attr : external.getParameters()) {
         auto parameter = dyn_cast<ParamDeclAttr>(attr);
         auto integer = parameter ? dyn_cast_or_null<IntegerAttr>(parameter.getValue()) : IntegerAttr();
@@ -155,12 +184,10 @@ LogicalResult install(CircuitOp circuit, llvm::StringRef contents,
         std::string type;
         llvm::raw_string_ostream typeStream(type);
         integer.getType().print(typeStream);
-        auto expected = expectedParameters.find(parameter.getName().str());
-        signatureMatches &= expected != expectedParameters.end() &&
-            expected->second.first == number.str() &&
-            expected->second.second == typeStream.str();
+        actual.emplace(parameter.getName().str(),
+                       std::make_pair(number.str().str(), typeStream.str()));
       }
-      if (!signatureMatches) continue;
+      if (!signatureMatches || !llvm::is_contained(signatures, actual)) continue;
       std::set<std::string> sources;
       std::set<std::pair<std::string, std::string>> inlineSources;
       for (auto attr : raw) if (auto annotation = dyn_cast<DictionaryAttr>(attr)) {

@@ -1456,6 +1456,16 @@ inline constexpr llvm::StringLiteral externalModuleDependencyCatalog = R"ggjson(
           "firrtl_type": "ui32"
         }
       ],
+      "parameter_variants": [
+        [
+          {"name": "CACHE_REG_SZ_0", "value": "4294963072", "firrtl_type": "ui40"},
+          {"name": "EXEC_REG_SZ_0", "value": "4294967296", "firrtl_type": "ui40"}
+        ],
+        [
+          {"name": "CACHE_REG_SZ_0", "value": "8589930368", "firrtl_type": "ui40"},
+          {"name": "EXEC_REG_SZ_0", "value": "8589934592", "firrtl_type": "ui40"}
+        ]
+      ],
       "outputs": [
         {
           "port": "trace_o",

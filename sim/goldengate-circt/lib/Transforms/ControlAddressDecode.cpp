@@ -720,10 +720,20 @@ LogicalResult goldengate::allocateControlMMIORegions(unsigned addressBits,
       [](const auto &a, const auto &b) { return a.size > b.size; });
   uint64_t start = 0;
   for (auto &region : allocated) {
-    if (region.size > limit - start)
-      return reject("control widgets collectively exceed the address space");
+    // Compute the complete rounded footprint before suggesting an override.
+    // Never wrap or recommend an address width the compiler cannot accept.
+    if (region.size > (uint64_t(1) << 63) - start)
+      return reject("control widgets collectively exceed the address space "
+                    "even with 63 control address bits");
     region.start = start;
     start += region.size;
+  }
+  if (start > limit) {
+    error = "control widgets collectively exceed the address space (" +
+            std::to_string(start) + " bytes required, " + std::to_string(limit) +
+            " available). Minimum --control-address-bits=" +
+            std::to_string(llvm::Log2_64_Ceil(start));
+    return failure();
   }
   regions.assign(allocated.begin(), allocated.end());
   return success();
